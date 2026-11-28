@@ -282,6 +282,23 @@ final class HermesReader: SpeedSourceReader {
         }
     }
 
+    func completedSpeedSamples(now: Date = Date()) -> [SpeedHistorySample] {
+        var seen = Set<String>()
+        return completedBySession.values.flatMap { $0 }.compactMap { entry in
+            guard seen.insert(entry.key).inserted else { return nil }
+            let basis: SpeedHistorySample.Basis
+            switch entry.basis {
+            case .stream: basis = .streamEstimate
+            case .hook: basis = .hook
+            case .log: basis = .log
+            }
+            let speed = Self.speed(entry.sample)
+            let duration = speed > 0 ? Double(entry.sample.output) / speed : 0
+            return SpeedHistorySample(source: source, sampleID: "hermes:" + entry.key,
+                sample: entry.sample, basis: basis, duration: duration, speed: speed)
+        }
+    }
+
     func snapshot(now: Date = Date()) -> SourceSnapshot {
         let last = samples.last.map(Self.speed)
         let completed = samples.last?.completedAt

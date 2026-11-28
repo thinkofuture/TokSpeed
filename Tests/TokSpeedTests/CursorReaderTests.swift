@@ -208,6 +208,10 @@ private func testCursorReaderFile() throws {
     precondition(reader.samples[0].cachedInput == 5)
     precondition(abs(reader.samples[0].elapsed - 2) < 0.001 && abs(reader.samples[0].effectiveTPS - 50) < 0.001)
     precondition(reader.samples[0].model == "fixture-model")
+    let history = reader.completedSpeedSamples()
+    precondition(history.count == 1 && history[0].basis == .turn &&
+        history[0].sampleID.hasPrefix("cursor:") && history[0].speed == 50,
+        "Completed Cursor turns keep a stable whole-turn history sample")
 
     try append([record("afterAgentResponse", "g1", 2_000, output: 100, input: 20, status: "completed")])
     poll()

@@ -266,6 +266,15 @@ final class CodexMultiReader: SpeedSourceReader {
         )
     }
 
+    func completedSpeedSamples(now: Date = Date()) -> [SpeedHistorySample] {
+        readers.values.flatMap { reader in
+            zip(reader.samples, reader.sampleIDs).compactMap { sample, id in
+                SpeedHistorySample(source: source, sampleID: id, sample: sample, basis: .e2e,
+                                   duration: sample.elapsed, speed: sample.effectiveTPS)
+            }
+        }
+    }
+
     func onceLines(now: Date = Date()) -> [String] {
         var lines = [
             "rollout:   \(primaryPath.isEmpty ? "-" : primaryPath)",
@@ -291,6 +300,7 @@ final class CodexMultiReader: SpeedSourceReader {
 
 final class RolloutReader {
     private(set) var samples: [Sample] = []
+    private(set) var sampleIDs: [String] = []
     private(set) var model = ""
     private(set) var sessionID = ""
     private(set) var firstUserMessage = ""
@@ -364,6 +374,7 @@ final class RolloutReader {
     private func reset(_ url: URL) {
         path = url.path
         samples.removeAll()
+        sampleIDs.removeAll()
         remainder = Data()
         skipPartialLeadingLine = false
         offset = 0
@@ -503,8 +514,12 @@ final class RolloutReader {
                         reasoning: reasoning,
                         total: usage.int64("total_tokens")
                     ))
+                    // The token_count event is the only stable per-call marker in rollout JSONL.
+                    sampleIDs.append(HistoryStore.digest(
+                        "codex|\(sessionID)|\(ts.timeIntervalSince1970)|\(model)|\(output)"))
                     if samples.count > maxSamples {
                         samples.removeFirst(samples.count - maxSamples)
+                        sampleIDs.removeFirst(sampleIDs.count - maxSamples)
                     }
                     turnOutput += output
                     turnGenSeconds += elapsed

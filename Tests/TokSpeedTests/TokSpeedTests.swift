@@ -13,6 +13,7 @@ final class TokSpeedTests: XCTestCase {
     func testSQLiteReaders() throws {
         try testAntigravityReader()
         try testOpenCodeReader()
+        try testHistoryStorePersistence()
     }
 
     func testLocalIntegrations() throws {

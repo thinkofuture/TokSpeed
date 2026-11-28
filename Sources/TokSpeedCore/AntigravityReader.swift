@@ -2,6 +2,7 @@ import Foundation
 import SQLite3
 
 struct AntigravitySample {
+    let sampleID: String
     let completedAt: Date
     let recordedCompletion: Date?
     let model: String
@@ -140,6 +141,19 @@ final class AntigravityReader: SpeedSourceReader {
         var seen = Set<String>()
         return roots.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
             .filter { seen.insert($0).inserted }
+    }
+
+    func completedSpeedSamples(now: Date = Date()) -> [SpeedHistorySample] {
+        samples.compactMap { sample -> SpeedHistorySample? in
+            // A start-only fallback is not a reliable completion timestamp.
+            guard let completed = sample.recordedCompletion else { return nil }
+            let measured = sample.measurement
+            let duration = measured.tps > 0 ? Double(sample.output) / measured.tps : 0
+            return SpeedHistorySample(source: source, sampleID: sample.sampleID,
+                completedAt: completed, output: sample.output, duration: duration,
+                speed: measured.tps, basis: measured.basis == .stream ? SpeedHistorySample.Basis.stream : .e2e,
+                model: sample.model, firstToken: sample.ttft)
+        }
     }
 
     var summary: SpeedSummary {
@@ -423,12 +437,13 @@ final class AntigravityReader: SpeedSourceReader {
         var found: [Generation] = []
         do {
             var query: OpaquePointer?
-            guard sqlite3_prepare_v2(db, "SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 300", -1, &query, nil) == SQLITE_OK else { return nil }
+            guard sqlite3_prepare_v2(db, "SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT 300", -1, &query, nil) == SQLITE_OK else { return nil }
             defer { sqlite3_finalize(query) }
             var result = sqlite3_step(query)
             while result == SQLITE_ROW {
                 defer { result = sqlite3_step(query) }
-                guard let data = blob(query, 0), let entry = ProtoFields(data),
+                let rowID = sqlite3_column_int64(query, 0)
+                guard let data = blob(query, 1), let entry = ProtoFields(data),
                       let chat = entry.message(GenField.chat), let usage = chat.message(ChatField.usage),
                       let output = usage.integer(UsageField.outputTokens), output > 0, output <= UInt64(Int64.max),
                       let first = chat.generationDuration(ChatField.ttft),
@@ -438,7 +453,10 @@ final class AntigravityReader: SpeedSourceReader {
                 let modelStep = indices.compactMap { steps[$0] }.filter { $0.type == StepType.model }.max { $0.index < $1.index } ?? step
                 let model = chat.bytes(ChatField.model).flatMap { String(data: $0, encoding: .utf8) } ?? ""
                 // The start-only fallback remains useful for session selection, but is not a history timestamp.
-                let sample = AntigravitySample(completedAt: end, recordedCompletion: modelStep.end,
+                let conversationID = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+                let sample = AntigravitySample(
+                    sampleID: "antigravity:\(conversationID):\(rowID):\(modelStep.index)",
+                    completedAt: end, recordedCompletion: modelStep.end,
                     model: model, output: Int64(output), ttft: first, stream: stream)
                 found.append(Generation(sample: sample, stepIndex: modelStep.index, pending: modelStep.pending))
             }

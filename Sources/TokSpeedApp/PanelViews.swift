@@ -418,7 +418,7 @@ final class PanelActionButton: NSButton {
         imageScaling = .scaleNone
         setButtonType(.momentaryChange)
         imagePosition = .imageOnly
-        toolTip = "\(item.title) (\(shortcut))"
+        toolTip = shortcut.isEmpty ? item.title : "\(item.title) (\(shortcut))"
         target = self
         action = #selector(activateItem(_:))
         setAccessibilityLabel(item.title)
@@ -473,11 +473,12 @@ final class PanelFooterView: NSView {
     static let height = height(for: .chart)
     override var allowsVibrancy: Bool { false }
 
-    init(settings: NSMenuItem, quit: NSMenuItem, layout: PanelLayout = .chart) {
+    init(history: NSMenuItem, settings: NSMenuItem, quit: NSMenuItem, layout: PanelLayout = .chart) {
         super.init(frame: NSRect(x: 0, y: 0, width: PanelStyle.width, height: Self.height(for: layout)))
         autoresizingMask = [.width]
         setAccessibilityElement(false)
-        let buttons = [PanelActionButton(item: settings, symbol: "gearshape", shortcut: "⌘,"),
+        let buttons = [PanelActionButton(item: history, symbol: "clock.arrow.circlepath", shortcut: ""),
+                       PanelActionButton(item: settings, symbol: "gearshape", shortcut: "⌘,"),
                        PanelActionButton(item: quit, symbol: "power", shortcut: "⌘Q")]
         let gap: CGFloat = 4
         var right = bounds.maxX - PanelStyle.inset

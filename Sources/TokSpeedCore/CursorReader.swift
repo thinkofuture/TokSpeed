@@ -10,6 +10,7 @@ final class CursorReader: SpeedSourceReader {
     let source: SourceMode = .cursor
 
     private(set) var samples: [Sample] = []
+    private(set) var sampleIDs: [String] = []
     private(set) var sessionID = ""
     private(set) var readable = false
     private(set) var inFlightStart: Date?
@@ -176,9 +177,13 @@ final class CursorReader: SpeedSourceReader {
                                 input: input, cachedInput: cached, output: output,
                                 reasoning: reasoning, total: input + output)
             samples.append(sample)
+            sampleIDs.append("cursor:" + identity)
             conversationSamples[conversation] = sample
             samples.sort { $0.completedAt < $1.completedAt }
-            if samples.count > maxSamples { samples.removeFirst(samples.count - maxSamples) }
+            if samples.count > maxSamples {
+                samples.removeFirst(samples.count - maxSamples)
+                sampleIDs.removeFirst(sampleIDs.count - maxSamples)
+            }
             sessionID = conversation
         default:
             break
@@ -217,6 +222,13 @@ final class CursorReader: SpeedSourceReader {
                 activityAt: activityAt,
                 inFlightStart: activePending?.start
             )
+        }
+    }
+
+    func completedSpeedSamples(now: Date = Date()) -> [SpeedHistorySample] {
+        zip(samples, sampleIDs).compactMap { sample, id in
+            SpeedHistorySample(source: source, sampleID: id, sample: sample, basis: .turn,
+                               duration: sample.elapsed, speed: sample.effectiveTPS)
         }
     }
 
@@ -270,6 +282,7 @@ final class CursorReader: SpeedSourceReader {
 
     private func clear() {
         samples = []
+        sampleIDs = []
         sessionID = ""
         readable = false
         inFlightStart = nil

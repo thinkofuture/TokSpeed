@@ -1,0 +1,261 @@
+import AppKit
+
+private final class HistoryWindow: NSWindow {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           event.charactersIgnoringModifiers?.lowercased() == "w" {
+            performClose(nil)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+enum HistoryPage: Int, CaseIterable {
+    case speed, usage
+
+    var label: String {
+        switch self {
+        case .speed: return L10n.text("Token speed")
+        case .usage: return L10n.text("Token usage")
+        }
+    }
+}
+
+enum HistoryRange: Int, CaseIterable {
+    case today, week, month, all
+
+    var label: String {
+        switch self {
+        case .today: return L10n.text("Today")
+        case .week: return L10n.text("Last 7 days")
+        case .month: return L10n.text("Last 30 days")
+        case .all: return L10n.text("All time")
+        }
+    }
+
+    /// The start of the first local day included, in the machine's time zone.
+    func from(now: Date = Date(), calendar: Calendar = .current) -> Date? {
+        let midnight = calendar.startOfDay(for: now)
+        switch self {
+        case .today: return midnight
+        case .week: return calendar.date(byAdding: .day, value: -6, to: midnight)
+        case .month: return calendar.date(byAdding: .day, value: -29, to: midnight)
+        case .all: return nil
+        }
+    }
+}
+
+private enum BasisFilter: Int, CaseIterable {
+    case all, streaming, endToEnd, turn
+
+    var label: String {
+        switch self {
+        case .all: return L10n.text("All bases")
+        case .streaming: return L10n.text("Streaming")
+        case .endToEnd: return L10n.text("End to end")
+        case .turn: return L10n.text("Whole turn")
+        }
+    }
+
+    var bases: Set<SpeedHistorySample.Basis>? {
+        switch self {
+        case .all: return nil
+        case .streaming: return [.stream, .streamEstimate]
+        case .endToEnd: return [.e2e, .hook, .log]
+        case .turn: return [.turn]
+        }
+    }
+}
+
+final class HistoryTrendView: NSView {
+    var points: [(day: Date, average: Double, count: Int)] = [] {
+        didSet { needsDisplay = true }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !points.isEmpty else { return }
+        let plot = bounds.insetBy(dx: 8, dy: 8)
+        let peak = max(points.map(\.average).max() ?? 1, 0.001)
+        let step = plot.width / CGFloat(points.count)
+        let accent = NSColor.controlAccentColor.withAlphaComponent(0.75)
+        for (index, point) in points.enumerated() {
+            let height = CGFloat(point.average / peak) * plot.height * 0.88
+            let bar = NSRect(x: plot.minX + CGFloat(index) * step + 2, y: plot.minY,
+                             width: max(1, step - 4), height: height)
+            accent.setFill()
+            NSBezierPath(roundedRect: bar, xRadius: 2, yRadius: 2).fill()
+        }
+        NSColor.separatorColor.setStroke()
+        let baseline = NSBezierPath()
+        baseline.move(to: NSPoint(x: plot.minX, y: plot.minY))
+        baseline.line(to: NSPoint(x: plot.maxX, y: plot.minY))
+        baseline.stroke()
+    }
+}
+
+final class HistoryWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate {
+    let store: HistoryStore
+    let pagePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    let toolPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    let rangePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    let basisPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    let modelPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    let summaryLabel = NSTextField(labelWithString: "")
+    let trend = HistoryTrendView()
+    let tableView = NSTableView(frame: .zero)
+    let usageLabel = NSTextField(labelWithString: L10n.text("Local usage appears here after the collectors run"))
+    private let trendCaption = NSTextField(labelWithString: L10n.text("Daily average"))
+    private let scrollView = NSScrollView(frame: .zero)
+
+    private var samples: [SpeedHistorySample] = []
+    private static let timeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .short
+        formatter.timeStyle = .short
+        return formatter
+    }()
+
+    init(store: HistoryStore = HistoryStore()) {
+        self.store = store
+        let window = HistoryWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 520),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        window.title = L10n.text("History")
+        window.isReleasedWhenClosed = false
+        window.minSize = NSSize(width: 560, height: 380)
+        super.init(window: window)
+        buildUI()
+        reload()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    private func buildUI() {
+        pagePopup.addItems(withTitles: HistoryPage.allCases.map(\.label))
+        rangePopup.addItems(withTitles: HistoryRange.allCases.map(\.label))
+        rangePopup.selectItem(at: HistoryRange.week.rawValue)
+        basisPopup.addItems(withTitles: BasisFilter.allCases.map(\.label))
+        toolPopup.addItems(withTitles: [L10n.text("All tools")] + SourceMode.allTools.map(\.label))
+        modelPopup.addItem(withTitle: L10n.text("All models"))
+        for popup in [pagePopup, toolPopup, rangePopup, basisPopup, modelPopup] {
+            popup.target = self
+            popup.action = #selector(controlChanged(_:))
+        }
+
+        summaryLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        summaryLabel.lineBreakMode = .byWordWrapping
+        summaryLabel.maximumNumberOfLines = 0
+        trendCaption.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+        usageLabel.font = .systemFont(ofSize: 13)
+        usageLabel.alignment = .center
+        usageLabel.isHidden = true
+
+        tableView.style = .inset
+        tableView.rowHeight = 24
+        tableView.headerView = NSTableHeaderView()
+        tableView.usesAlternatingRowBackgroundColors = true
+        tableView.dataSource = self
+        tableView.delegate = self
+        let titles = [L10n.text("Time"), L10n.text("Tool"), L10n.text("Model"),
+                      L10n.text("Speed"), L10n.text("Basis"), L10n.text("First token")]
+        let widths: [CGFloat] = [140, 110, 150, 90, 110, 100]
+        for (index, title) in titles.enumerated() {
+            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(rawValue: "history-\(index)"))
+            column.title = title
+            column.width = widths[index]
+            tableView.addTableColumn(column)
+        }
+        scrollView.documentView = tableView
+        scrollView.hasVerticalScroller = true
+        scrollView.drawsBackground = true
+
+        guard let content = window?.contentView else { return }
+        let controls = NSStackView(views: [pagePopup, toolPopup, rangePopup, basisPopup, modelPopup])
+        controls.orientation = .horizontal
+        controls.spacing = 8
+        let body = NSStackView(views: [summaryLabel, trendCaption, trend, usageLabel, scrollView])
+        body.orientation = .vertical
+        body.spacing = 8
+        let root = NSStackView(views: [controls, body])
+        root.orientation = .vertical
+        root.spacing = 12
+        root.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(root)
+        NSLayoutConstraint.activate([
+            root.topAnchor.constraint(equalTo: content.topAnchor, constant: 16),
+            root.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            root.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+            root.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16),
+            trend.heightAnchor.constraint(equalToConstant: 110),
+            scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 220)
+        ])
+    }
+
+    @objc private func controlChanged(_ sender: Any?) {
+        reload()
+    }
+
+    func reload() {
+        let page = HistoryPage(rawValue: pagePopup.indexOfSelectedItem) ?? .speed
+        let isSpeed = page == .speed
+        basisPopup.isHidden = !isSpeed
+        trendCaption.isHidden = !isSpeed
+        trend.isHidden = !isSpeed
+        scrollView.isHidden = !isSpeed
+        usageLabel.isHidden = isSpeed
+        summaryLabel.isHidden = !isSpeed
+        guard isSpeed else { return }
+
+        let selectedTool = toolPopup.indexOfSelectedItem - 1
+        let sources: Set<SourceMode>? = selectedTool >= 0 && selectedTool < SourceMode.allTools.count
+            ? [SourceMode.allTools[selectedTool]] : nil
+        refreshModels(sources: sources)
+        let range = HistoryRange(rawValue: rangePopup.indexOfSelectedItem) ?? .week
+        var query = SpeedHistoryQuery()
+        query.sources = sources
+        query.from = range.from()
+        if modelPopup.indexOfSelectedItem > 0 {
+            query.model = modelPopup.titleOfSelectedItem
+        }
+        query.basis = BasisFilter(rawValue: basisPopup.indexOfSelectedItem)?.bases
+        let stats = store.speedStats(query: query)
+        samples = stats.samples
+        trend.points = stats.byDay
+        let pieces = [L10n.text("Samples: %d", stats.count),
+                      stats.median.map { L10n.text("Median: %@ tok/s", Fmt.tps($0)) },
+                      stats.p90.map { L10n.text("P90: %@ tok/s", Fmt.tps($0)) },
+                      stats.medianFirstToken.map { L10n.text("First token median: %@", Fmt.secs($0)) }]
+        summaryLabel.stringValue = pieces.compactMap { $0 }.joined(separator: " · ")
+        if pieces.isEmpty { summaryLabel.stringValue = L10n.text("No history samples yet") }
+        tableView.reloadData()
+    }
+
+    private func refreshModels(sources: Set<SourceMode>?) {
+        let models = store.distinctModels(sources: sources)
+        let selected = modelPopup.indexOfSelectedItem > 0 ? modelPopup.titleOfSelectedItem : nil
+        modelPopup.removeAllItems()
+        modelPopup.addItem(withTitle: L10n.text("All models"))
+        modelPopup.addItems(withTitles: models)
+        if let selected, let index = models.firstIndex(of: selected) {
+            modelPopup.selectItem(at: index + 1)
+        }
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { samples.count }
+
+    func tableView(_ tableView: NSTableView, objectValueFor column: NSTableColumn?, row: Int) -> Any? {
+        guard let identifier = column?.identifier.rawValue,
+              let index = Int(identifier.replacingOccurrences(of: "history-", with: "")),
+              samples.indices.contains(row) else { return nil }
+        let sample = samples[row]
+        switch index {
+        case 0: return Self.timeFormatter.string(from: sample.completedAt)
+        case 1: return sample.source.label
+        case 2: return sample.model
+        case 3: return Fmt.tps(sample.speed)
+        case 4: return sample.basis.label
+        case 5: return sample.firstToken.map(Fmt.secs) ?? "—"
+        default: return nil
+        }
+    }
+}

@@ -413,6 +413,16 @@ final class OpenCodeReader: SpeedSourceReader {
         )
     }
 
+    func completedSpeedSamples(now: Date = Date()) -> [SpeedHistorySample] {
+        samples.compactMap { sample in
+            SpeedHistorySample(source: source, sampleID: "opencode:" + sample.messageID,
+                completedAt: sample.completedAt, output: sample.output,
+                duration: sample.measurementSeconds, speed: sample.effectiveTPS,
+                basis: sample.streamSeconds == nil ? .e2e : .stream,
+                model: sample.model, firstToken: sample.ttft)
+        }
+    }
+
     func onceLines(now: Date = Date()) -> [String] { onceLines }
 
     var onceLines: [String] {

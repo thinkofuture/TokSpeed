@@ -65,6 +65,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private weak var speedPanel: SpeedPanelView?
     private weak var panelMenuItem: NSMenuItem?
     private var settingsController: SettingsWindowController?
+    private var historyController: HistoryWindowController?
+    private let historyStore: HistoryStore
+    private var persistedSampleKeys: Set<String>
     private var launchAtLoginOverride: Bool?
 
     var settingsState: SettingsState {
@@ -88,13 +91,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     init(defaults: UserDefaults = .standard,
-         detectInstalledTools: (() -> Set<SourceMode>)? = nil) {
+         detectInstalledTools: (() -> Set<SourceMode>)? = nil,
+         historyStore: HistoryStore? = nil) {
         self.defaults = defaults
         self.detectInstalledTools = detectInstalledTools ?? { InstalledTools.detect() }
         let initialInstalled = detectInstalledTools?() ?? []
         self.cachedInstalledSources = initialInstalled
         self.installedSources = initialInstalled
         self.latestSnapshot = .empty(installedSources: initialInstalled)
+        self.historyStore = historyStore ?? HistoryStore()
+        self.persistedSampleKeys = self.historyStore.allSpeedSampleKeys()
         super.init()
     }
 
@@ -287,6 +293,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             snapshots[source] = reader.snapshot(now: now)
         }
 
+        // Persist completed calls once per poll, independent of UI snapshots.
+        // The in-memory key set avoids rewriting old samples on every tick.
+        let candidates = ToolOrder.popular.compactMap { readers[$0] }
+            .flatMap { $0.completedSpeedSamples(now: now) }
+            .filter { !persistedSampleKeys.contains($0.source.rawValue + ":" + $0.sampleID) }
+        if !candidates.isEmpty, historyStore.saveSpeedSamples(candidates) > 0 {
+            persistedSampleKeys.formUnion(candidates.map { $0.source.rawValue + ":" + $0.sampleID })
+        }
+
         if slowDue {
             cachedCursorHookStatus = CursorHookInstaller.status()
             cachedHermesPluginStatus = HermesPluginInstaller.status()
@@ -433,16 +448,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         renderPanel(panel)
         let settings = NSMenuItem(title: L10n.text("Settings") + "…", action: #selector(showSettings(_:)), keyEquivalent: ",")
         settings.target = self
+        let history = NSMenuItem(title: L10n.text("History"), action: #selector(showHistory(_:)), keyEquivalent: "")
+        history.target = self
         let quit = NSMenuItem(title: L10n.text("Quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
         // Keep native menu shortcut dispatch without adding visible text rows.
-        for action in [settings, quit] {
+        for action in [settings, history, quit] {
             action.isHidden = true
             action.allowsKeyEquivalentWhenHidden = true
             menu.addItem(action)
         }
         let footer = header("")
-        footer.view = PanelFooterView(settings: settings, quit: quit, layout: panelLayout)
+        footer.view = PanelFooterView(history: history, settings: settings, quit: quit, layout: panelLayout)
         menu.addItem(footer)
     }
 
@@ -493,6 +510,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func showSettings(_ sender: Any?) {
         scheduleRefresh(forceScan: true)
         let controller = prepareSettings()
+        NSApp.activate(ignoringOtherApps: true)
+        controller.showWindow(sender)
+        controller.window?.makeKeyAndOrderFront(sender)
+    }
+
+    func prepareHistory() -> HistoryWindowController {
+        if let controller = historyController {
+            controller.reload()
+            return controller
+        }
+        let controller = HistoryWindowController(store: historyStore)
+        historyController = controller
+        return controller
+    }
+
+    @objc private func showHistory(_ sender: Any?) {
+        scheduleRefresh(forceScan: true)
+        let controller = prepareHistory()
         NSApp.activate(ignoringOtherApps: true)
         controller.showWindow(sender)
         controller.window?.makeKeyAndOrderFront(sender)
@@ -717,5 +752,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lastStatusSymbol = nil
     }
     var testSettingsController: SettingsWindowController? { settingsController }
+    var testHistoryController: HistoryWindowController? { historyController }
     var testTimerIsActive: Bool { timer != nil && !isSleeping }
 }

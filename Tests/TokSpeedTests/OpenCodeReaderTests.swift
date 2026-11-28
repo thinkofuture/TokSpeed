@@ -82,6 +82,10 @@ func testOpenCodeReader() throws {
     precondition(reader.summary.recent.map(\.completedAt) == reader.samples.map(\.completedAt))
     precondition(reader.onceLines.contains("last:      50 tok/s  (\(L10n.text("E2E fallback")))"))
     precondition(reader.onceLines.contains("live:      60 tok/s  turn output 300"))
+    let history = reader.completedSpeedSamples()
+    precondition(history.count == 13 && history.allSatisfy { $0.sampleID.hasPrefix("opencode:") })
+    precondition(history.first { $0.sampleID == "opencode:no-first" }?.basis == .e2e)
+    precondition(history.first { $0.sampleID == "opencode:at-limits" }?.basis == .stream)
 
     // Active state must expire after 900s even on a cache hit.
     reader.poll(now: Date(timeIntervalSince1970: Double(epoch + 101000) / 1000 + 901))

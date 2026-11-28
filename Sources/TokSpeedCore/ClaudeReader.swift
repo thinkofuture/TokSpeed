@@ -24,6 +24,7 @@ final class ClaudeReader: SpeedSourceReader {
         var seen: Set<String> = []
         var seenOrder: [String] = []
         var samples: [Sample] = []
+        var sampleIDs: [String] = []
         var turnStarted = false
         var turnOutput: Int64 = 0
         var turnGenSeconds = 0.0
@@ -100,6 +101,7 @@ final class ClaudeReader: SpeedSourceReader {
             seen.removeAll()
             seenOrder.removeAll()
             samples.removeAll()
+            sampleIDs.removeAll()
             turnStarted = false
             turnOutput = 0
             turnGenSeconds = 0
@@ -271,9 +273,11 @@ final class ClaudeReader: SpeedSourceReader {
                     model: message["model"] as? String ?? "", input: input,
                     cachedInput: usage.int64("cache_read_input_tokens"), output: output,
                     reasoning: details.int64("thinking_tokens"), total: input + output))
+                sampleIDs.append(messageID)
                 samples.sort { $0.completedAt < $1.completedAt }
                 if samples.count > maxSamples {
                     samples.removeFirst(samples.count - maxSamples)
+                    sampleIDs.removeFirst(sampleIDs.count - maxSamples)
                 }
                 if turnStarted {
                     turnOutput += output
@@ -288,6 +292,7 @@ final class ClaudeReader: SpeedSourceReader {
     private let homePath: String
     private var fileStates: [String: SessionFileState] = [:]
     private(set) var samples: [Sample] = []
+    private(set) var sampleIDs: [String] = []
     private(set) var sessionID = ""
     private(set) var inFlightStart: Date?
     private(set) var path = ""
@@ -367,6 +372,7 @@ final class ClaudeReader: SpeedSourceReader {
         path = primary.path
         sessionID = primary.sessionID
         samples = primary.samples
+        sampleIDs = primary.sampleIDs
         inFlightStart = primary.inFlightStart(at: now)
         turnOutput = primary.turnOutput
         turnGenSeconds = primary.turnGenSeconds
@@ -397,6 +403,7 @@ final class ClaudeReader: SpeedSourceReader {
         sessionID = ""
         path = ""
         samples = []
+        sampleIDs = []
         inFlightStart = nil
         turnOutput = 0
         turnGenSeconds = 0
@@ -434,6 +441,13 @@ final class ClaudeReader: SpeedSourceReader {
             hasData: !samples.isEmpty || active,
             diagnostic: SourceDiagnostic(source: source, path: diagPath, status: status, sampleCount: samples.count)
         )
+    }
+
+    func completedSpeedSamples(now: Date = Date()) -> [SpeedHistorySample] {
+        zip(samples, sampleIDs).compactMap { sample, id in
+            SpeedHistorySample(source: source, sampleID: "claude:" + id, sample: sample,
+                               basis: .e2e, duration: sample.elapsed, speed: sample.effectiveTPS)
+        }
     }
 
     func onceLines(now: Date = Date()) -> [String] {

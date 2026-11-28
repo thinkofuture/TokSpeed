@@ -279,10 +279,11 @@ func testMenuPreferences(delegate: AppDelegate, defaults: UserDefaults) {
         precondition(!menu.items.contains(where: \.isSeparatorItem))
         let footer = menu.items.last!.view as! PanelFooterView
         let buttons = footer.subviews.compactMap { $0 as? NSButton }
-        precondition(buttons.count == 2 && buttons.allSatisfy { $0.title.isEmpty && $0.image != nil && $0.imagePosition == .imageOnly })
+        precondition(buttons.count == 3 && buttons.allSatisfy { $0.title.isEmpty && $0.image != nil && $0.imagePosition == .imageOnly })
         precondition(buttons[0].frame.minX > footer.bounds.midX &&
             buttons[0].frame.maxX < buttons[1].frame.minX &&
-            buttons[1].frame.maxX == footer.bounds.maxX - PanelStyle.inset)
+            buttons[1].frame.maxX < buttons[2].frame.minX &&
+            buttons[2].frame.maxX == footer.bounds.maxX - PanelStyle.inset)
         let expectedTopPadding = PanelFooterView.topPadding(for: delegate.panelLayout)
         precondition(buttons.allSatisfy { footer.bounds.maxY - $0.frame.maxY == expectedTopPadding })
         return buttons
@@ -295,7 +296,25 @@ func testMenuPreferences(delegate: AppDelegate, defaults: UserDefaults) {
     precondition(menu.items.allSatisfy { $0.submenu == nil })
     let settings = menu.items.first { $0.title == L10n.text("Settings") + "…" }!
     precondition(settings.keyEquivalent == "," && settings.isHidden && settings.allowsKeyEquivalentWhenHidden)
+    let history = menu.items.first { $0.title == L10n.text("History") }!
+    precondition(history.isHidden && history.allowsKeyEquivalentWhenHidden)
     send(buttons[0])
+    let historyController = delegate.testHistoryController!
+    precondition(historyController.window?.isVisible == true)
+    precondition(historyController.pagePopup.numberOfItems == HistoryPage.allCases.count)
+    precondition(historyController.toolPopup.numberOfItems == SourceMode.allTools.count + 1)
+    precondition(historyController.rangePopup.numberOfItems == HistoryRange.allCases.count)
+    let historyClose = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+        timestamp: 0, windowNumber: historyController.window!.windowNumber, context: nil,
+        characters: "w", charactersIgnoringModifiers: "w", isARepeat: false, keyCode: 13)!
+    precondition(historyController.window!.performKeyEquivalent(with: historyClose))
+    precondition(historyController.window?.isVisible == false, "Command-W closes History, not the app")
+    send(buttons[0])
+    precondition(delegate.testHistoryController === historyController && historyController.window?.isVisible == true,
+                 "Reuse the history window")
+    historyController.window?.close()
+
+    send(buttons[1])
     let controller = delegate.testSettingsController!
     precondition(controller.window?.isVisible == true)
     let closeEvent = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
@@ -760,6 +779,7 @@ func testPanel(previewDirectory: String?) throws {
         })
         panel.update(sampleSummaries, pinnedSource: .claude)
         let footer = PanelFooterView(
+            history: NSMenuItem(title: L10n.text("History"), action: nil, keyEquivalent: ""),
             settings: NSMenuItem(title: L10n.text("Settings") + "…", action: nil, keyEquivalent: ","),
             quit: NSMenuItem(title: L10n.text("Quit"), action: nil, keyEquivalent: "q"))
         footer.frame.origin.y = 6
@@ -789,6 +809,7 @@ func testPanel(previewDirectory: String?) throws {
         classicPreview.frame.origin.y = classicFooterHeight + 6
         classicRoot.addSubview(classicPreview)
         let classicFooter = PanelFooterView(
+            history: NSMenuItem(title: L10n.text("History"), action: nil, keyEquivalent: ""),
             settings: NSMenuItem(title: L10n.text("Settings") + "…", action: nil, keyEquivalent: ","),
             quit: NSMenuItem(title: L10n.text("Quit"), action: nil, keyEquivalent: "q"),
             layout: .classic)
