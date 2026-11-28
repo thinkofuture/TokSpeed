@@ -413,10 +413,12 @@ final class HistoryStore {
             WHERE excluded.quality > usage_buckets.quality
             """
         let statements: [(OpaquePointer) -> Bool] = [{ db in
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(db, upsertSQL, -1, &statement, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(statement) }
             for bucket in valid {
-                var statement: OpaquePointer?
-                guard sqlite3_prepare_v2(db, upsertSQL, -1, &statement, nil) == SQLITE_OK else { return false }
-                defer { sqlite3_finalize(statement) }
+                sqlite3_reset(statement)
+                sqlite3_clear_bindings(statement)
                 let values: [Bind] = [
                     .text(bucket.source.rawValue), .text(bucket.scope), .text(bucket.model),
                     .text(bucket.kind.rawValue), .real(bucket.start.timeIntervalSince1970),
@@ -564,7 +566,17 @@ final class HistoryStore {
             let position = Int32(index + 1)
             let status: Int32
             switch value {
-            case .text(let text): status = text.withCString { sqlite3_bind_text(statement, position, $0, -1, historyTransient) }
+            case .text(let text):
+                var copy = text
+                status = copy.withUTF8 { buffer in
+                    guard buffer.count <= Int(Int32.max) else { return SQLITE_TOOBIG }
+                    guard let base = buffer.baseAddress else {
+                        return "".withCString { sqlite3_bind_text(statement, position, $0, 0, historyTransient) }
+                    }
+                    return base.withMemoryRebound(to: CChar.self, capacity: buffer.count) { pointer in
+                        sqlite3_bind_text(statement, position, pointer, Int32(buffer.count), historyTransient)
+                    }
+                }
             case .integer(let number): status = sqlite3_bind_int64(statement, position, number)
             case .optionalInteger(let number):
                 status = number.map { sqlite3_bind_int64(statement, position, $0) } ?? sqlite3_bind_null(statement, position)
@@ -579,6 +591,8 @@ final class HistoryStore {
 
     private func text(_ statement: OpaquePointer?, _ column: Int32) -> String? {
         guard let pointer = sqlite3_column_text(statement, column) else { return nil }
-        return String(cString: pointer)
+        let count = Int(sqlite3_column_bytes(statement, column))
+        guard count > 0 else { return "" }
+        return String(decoding: UnsafeBufferPointer(start: pointer, count: count), as: UTF8.self)
     }
 }
