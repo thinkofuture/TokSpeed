@@ -108,3 +108,13 @@
 "Local usage appears here after the collectors run" = "採集器執行後，這裡會顯示本機用量";
 "Daily average" = "每日平均";
 "Close" = "關閉";
+"Daily tokens" = "每日 Token";
+"Calls: %d" = "呼叫：%d";
+"Input: %@" = "輸入：%@";
+"Cached: %@" = "快取：%@";
+"Output: %@" = "輸出：%@";
+"Total: %@" = "總計：%@";
+"Reasoning: %@" = "推理：%@";
+"Input: missing" = "輸入：缺失";
+"Cached: missing" = "快取：缺失";
+"Missing" = "缺失";

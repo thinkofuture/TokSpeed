@@ -108,3 +108,13 @@
 "Local usage appears here after the collectors run" = "Local usage appears here after the collectors run";
 "Daily average" = "Daily average";
 "Close" = "Close";
+"Daily tokens" = "Daily tokens";
+"Calls: %d" = "Calls: %d";
+"Input: %@" = "Input: %@";
+"Cached: %@" = "Cached: %@";
+"Output: %@" = "Output: %@";
+"Total: %@" = "Total: %@";
+"Reasoning: %@" = "Reasoning: %@";
+"Input: missing" = "Input: missing";
+"Cached: missing" = "Cached: missing";
+"Missing" = "Missing";

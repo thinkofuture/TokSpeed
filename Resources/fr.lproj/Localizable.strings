@@ -108,3 +108,13 @@
 "Local usage appears here after the collectors run" = "L'utilisation locale apparaîtra ici après la collecte";
 "Daily average" = "Moyenne quotidienne";
 "Close" = "Fermer";
+"Daily tokens" = "Jetons par jour";
+"Calls: %d" = "Appels : %d";
+"Input: %@" = "Entrée : %@";
+"Cached: %@" = "En cache : %@";
+"Output: %@" = "Sortie : %@";
+"Total: %@" = "Total : %@";
+"Reasoning: %@" = "Raisonnement : %@";
+"Input: missing" = "Entrée : absente";
+"Cached: missing" = "Cache : absent";
+"Missing" = "Absent";

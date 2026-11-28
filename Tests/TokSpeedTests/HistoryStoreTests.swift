@@ -77,3 +77,63 @@ func testHistoryStorePersistence() throws {
 
     print("history store tests: passed (dedupe, filters, percentiles, checkpoints, restart)")
 }
+
+func testUsageStorePersistence() throws {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("TokSpeedUsage-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let path = directory.appendingPathComponent("history.sqlite").path
+
+    let calendar = Calendar.current
+    let now = Date()
+    let today = calendar.startOfDay(for: now)
+    let yesterday = calendar.date(byAdding: .day, value: -1, to: today)!
+
+    func bucket(scope: String, model: String, at date: Date, source: SourceMode = .codex,
+                input: Int64, inputReported: Bool = true, cached: Int64? = nil,
+                output: Int64, reasoning: Int64 = 0) -> UsageBucket {
+        UsageBucket(source: source, scope: scope, model: model, kind: .call, start: date,
+            input: input, inputReported: inputReported, cachedInput: cached, output: output,
+            reasoning: reasoning, total: nil, complete: true)
+    }
+
+    let store = HistoryStore(path: path)
+    let full = bucket(scope: "call:1", model: "m1", at: now,
+                      input: 100, cached: 20, output: 50, reasoning: 5)
+    let partialCopy = bucket(scope: "call:1", model: "m1", at: now, input: 1, output: 0)
+    precondition(store.saveUsage([full]) == 1)
+    precondition(store.saveUsage([partialCopy]) == 0,
+                 "A lower-quality copy must not replace a complete call")
+    precondition(store.usageBuckets().first?.input == 100)
+
+    // A token-only call belongs in usage, but it has no speed measurement.
+    let tokenOnly = bucket(scope: "call:2", model: "m2", at: yesterday, source: .claude,
+                           input: 0, inputReported: false, output: 30)
+    precondition(store.saveUsage([tokenOnly]) == 1)
+    precondition(store.speedSamples().isEmpty, "Usage ingestion creates no speed samples")
+
+    let stats = store.usageStats()
+    precondition(stats.count == 2 && stats.input == 100 && stats.cachedInput == 20,
+                  "Missing cache fields stay nil instead of becoming zero")
+    precondition(stats.output == 80 && stats.reasoning == 5 && stats.total == 180)
+    precondition(stats.byDay.count == 2, "Usage trends use local day boundaries")
+    let tokenOnlyDay = stats.byDay.first { calendar.isDate($0.day, inSameDayAs: yesterday) }
+    precondition(tokenOnlyDay?.input == nil && tokenOnlyDay?.cached == nil)
+    precondition(store.usageStats(query: .init(model: "m2")).count == 1)
+    precondition(store.usageStats(query: .init(sources: [.claude])).count == 1)
+    precondition(store.distinctUsageModels() == ["m1", "m2"])
+
+    let cp = IngestCheckpoint(source: "codex", location: "/logs/session.jsonl",
+        progress: "500", parserVersion: "1", complete: true, updatedAt: now)
+    precondition(store.saveUsageCommit([], checkpoint: cp))
+    precondition(store.checkpoint(source: cp.source, location: cp.location)?.progress == "500")
+    let bad = IngestCheckpoint(source: cp.source, location: cp.location,
+        progress: "999", parserVersion: "2", complete: true, updatedAt: now)
+    precondition(!store.commit([{ _ in false }, store.saveCheckpointStatement(bad)]),
+                 "A failed statement rolls the checkpoint back")
+
+    let reopened = HistoryStore(path: path)
+    precondition(reopened.usageBuckets().count == 2, "Usage survives restarts without duplication")
+    precondition(reopened.saveUsage([full]) == 0, "Re-reading a call does not duplicate it")
+    print("usage store tests: passed (quality, missing fields, dedupe, checkpoints, restart)")
+}

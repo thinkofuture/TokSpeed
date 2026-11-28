@@ -82,6 +82,17 @@ Cursor remains a whole-turn measurement: recorded output tokens divided by the t
 
 TokSpeed never modifies `~/.cursor/hooks.json` without explicit user action: enable or remove the hook in **Settings → Integrations** or via `--install-cursor-hook` / `--uninstall-cursor-hook`. The hook invokes the lightweight `tokspeed-cursor-hook` helper binary (no AppKit UI dependencies) and rotates `events.jsonl` at 4 MB to `events.jsonl.1` so recent history is preserved.
 
+## History: token usage and speed
+
+The menu-bar panel's **History** button opens a local window with two pages:
+
+- **Token Usage** — input, output, reasoning and cache tokens, daily totals and call details, with tool/date/model filters. A field the source log does not report stays *missing* instead of becoming zero.
+- **Token Speed** — sample count, median, P90, trend and optional first-token time. Streaming, end-to-end and whole-turn bases are kept separate.
+
+Both pages read only `~/Library/Application Support/TokSpeed/history.sqlite`. Usage collectors run in the background from the tools' own local logs/databases/Hooks; they need no API key, make no network requests, and do not modify the source data. A call with token counts but no usable timing contributes to usage without creating a speed sample.
+
+Local parsing rules follow the Vibe Usage project; TokSpeed implements them in Swift and does not bundle its collectors, Node runtime, configuration or sync state. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for the MIT notice. Codex `fork`/sub-agent rollouts that replay parent usage are skipped to avoid double counting; Codex `.jsonl.zst` rollouts are read only after Codex restores their plain `.jsonl` sibling, because Apple's Compression framework has no Zstandard decoder and TokSpeed does not depend on a Homebrew binary.
+
 ## License
 
-[MIT License](LICENSE)
+[MIT License](LICENSE). Third-party notices are in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

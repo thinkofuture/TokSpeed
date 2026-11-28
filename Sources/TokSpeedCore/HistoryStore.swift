@@ -173,11 +173,13 @@ final class HistoryStore {
                 bucket_kind TEXT NOT NULL,
                 bucket_start REAL NOT NULL,
                 input_tokens INTEGER NOT NULL DEFAULT 0,
+                input_reported INTEGER NOT NULL DEFAULT 1,
                 cached_input_tokens INTEGER,
                 output_tokens INTEGER NOT NULL DEFAULT 0,
                 reasoning_tokens INTEGER NOT NULL DEFAULT 0,
                 total_tokens INTEGER NOT NULL DEFAULT 0,
                 complete INTEGER NOT NULL DEFAULT 1,
+                quality INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (source, scope, model, bucket_kind, bucket_start)
             );
             CREATE INDEX IF NOT EXISTS usage_buckets_by_time ON usage_buckets(bucket_start);
@@ -192,6 +194,32 @@ final class HistoryStore {
             );
             """
         _ = exec(schema, on: db)
+        // Databases created before input presence was tracked get the safe
+        // default: existing values are treated as reported.
+        var hasInputReported = false
+        var columns: OpaquePointer?
+        if sqlite3_prepare_v2(db, "PRAGMA table_info(usage_buckets)", -1, &columns, nil) == SQLITE_OK {
+            while sqlite3_step(columns) == SQLITE_ROW {
+                if let name = sqlite3_column_text(columns, 1),
+                   String(cString: name) == "input_reported" { hasInputReported = true }
+            }
+        }
+        sqlite3_finalize(columns)
+        if !hasInputReported {
+            _ = exec("ALTER TABLE usage_buckets ADD COLUMN input_reported INTEGER NOT NULL DEFAULT 1", on: db)
+        }
+        var hasQuality = false
+        var qualityColumns: OpaquePointer?
+        if sqlite3_prepare_v2(db, "PRAGMA table_info(usage_buckets)", -1, &qualityColumns, nil) == SQLITE_OK {
+            while sqlite3_step(qualityColumns) == SQLITE_ROW {
+                if let name = sqlite3_column_text(qualityColumns, 1),
+                   String(cString: name) == "quality" { hasQuality = true }
+            }
+        }
+        sqlite3_finalize(qualityColumns)
+        if !hasQuality {
+            _ = exec("ALTER TABLE usage_buckets ADD COLUMN quality INTEGER NOT NULL DEFAULT 0", on: db)
+        }
     }
 
     /// Runs the supplied statements in one transaction, so data and its
@@ -341,6 +369,149 @@ final class HistoryStore {
         return result
     }
 
+    /// Writes parsed usage and its checkpoint together: an interrupted scan
+    /// can never advance past data that failed to commit.
+    @discardableResult
+    func saveUsage(_ buckets: [UsageBucket], checkpoint: IngestCheckpoint? = nil) -> Int {
+        let written = UsageWriteCount()
+        var statements = usageStatements(buckets, written: written)
+        if let checkpoint { statements.append(saveCheckpointStatement(checkpoint)) }
+        return commit(statements) ? written.value : 0
+    }
+
+    /// Same atomic write, with an explicit success result for collector loops.
+    func saveUsageCommit(_ buckets: [UsageBucket], checkpoint: IngestCheckpoint) -> Bool {
+        var statements = usageStatements(buckets, written: UsageWriteCount())
+        statements.append(saveCheckpointStatement(checkpoint))
+        return commit(statements)
+    }
+
+    private final class UsageWriteCount { var value = 0 }
+
+    private func usageStatements(_ buckets: [UsageBucket], written: UsageWriteCount) -> [(OpaquePointer) -> Bool] {
+        let valid = buckets.filter(\.isValid)
+        guard !valid.isEmpty else { return [] }
+        let columns = """
+            (source, scope, model, bucket_kind, bucket_start, input_tokens,
+             input_reported, cached_input_tokens, output_tokens, reasoning_tokens,
+             total_tokens, complete, quality)
+            """
+        // One stable key names one call. A copy with a lower completeness rank
+        // never displaces a richer record, which keeps a zeroed transcript copy
+        // or a partial streaming line from replacing the complete entry.
+        let upsertSQL = """
+            INSERT INTO usage_buckets \(columns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source, scope, model, bucket_kind, bucket_start) DO UPDATE SET
+                input_tokens=excluded.input_tokens,
+                input_reported=excluded.input_reported,
+                cached_input_tokens=excluded.cached_input_tokens,
+                output_tokens=excluded.output_tokens,
+                reasoning_tokens=excluded.reasoning_tokens,
+                total_tokens=excluded.total_tokens,
+                complete=excluded.complete,
+                quality=excluded.quality
+            WHERE excluded.quality > usage_buckets.quality
+            """
+        let statements: [(OpaquePointer) -> Bool] = [{ db in
+            for bucket in valid {
+                var statement: OpaquePointer?
+                guard sqlite3_prepare_v2(db, upsertSQL, -1, &statement, nil) == SQLITE_OK else { return false }
+                defer { sqlite3_finalize(statement) }
+                let values: [Bind] = [
+                    .text(bucket.source.rawValue), .text(bucket.scope), .text(bucket.model),
+                    .text(bucket.kind.rawValue), .real(bucket.start.timeIntervalSince1970),
+                    .integer(bucket.input), .integer(bucket.inputReported ? 1 : 0),
+                    .optionalInteger(bucket.cachedInput), .integer(bucket.output),
+                    .integer(bucket.reasoning), .integer(bucket.total ?? 0),
+                    .integer(bucket.complete ? 1 : 0), .integer(bucket.quality)
+                ]
+                guard self.bind(values, to: statement) && sqlite3_step(statement) == SQLITE_DONE else { return false }
+                written.value += Int(sqlite3_changes(db))
+            }
+            return true
+        }]
+        return statements
+    }
+
+    func usageBuckets(query: UsageQuery = .init()) -> [UsageBucket] {
+        guard let db = open() else { return [] }
+        defer { sqlite3_close_v2(db) }
+        var conditions: [String] = []
+        var bindings: [Bind] = []
+        if let sources = query.sources, !sources.isEmpty {
+            conditions.append("source IN (\(sources.map { _ in "?" }.joined(separator: ",")))")
+            bindings += sources.sorted { $0.rawValue < $1.rawValue }.map { Bind.text($0.rawValue) }
+        }
+        if let from = query.from {
+            conditions.append("bucket_start >= ?")
+            bindings.append(.real(from.timeIntervalSince1970))
+        }
+        if let to = query.to {
+            conditions.append("bucket_start < ?")
+            bindings.append(.real(to.timeIntervalSince1970))
+        }
+        if let model = query.model, !model.isEmpty {
+            conditions.append("model = ?")
+            bindings.append(.text(model))
+        }
+        let whereClause = conditions.isEmpty ? "" : " WHERE " + conditions.joined(separator: " AND ")
+        let sql = """
+            SELECT source, scope, model, bucket_kind, bucket_start, input_tokens,
+                   input_reported, cached_input_tokens, output_tokens, reasoning_tokens,
+                   total_tokens, complete
+            FROM usage_buckets\(whereClause) ORDER BY bucket_start ASC
+            """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(statement) }
+        guard bind(bindings, to: statement) else { return [] }
+        var result: [UsageBucket] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let source = text(statement, 0).flatMap({ SourceMode(rawValue: $0) }),
+                  let scope = text(statement, 1),
+                  let kind = text(statement, 3).flatMap({ UsageBucket.Kind(rawValue: $0) }) else { continue }
+            func optionalInt(_ column: Int32) -> Int64? {
+                sqlite3_column_type(statement, column) == SQLITE_NULL ? nil : sqlite3_column_int64(statement, column)
+            }
+            let bucket = UsageBucket(
+                source: source, scope: scope, model: text(statement, 2) ?? "",
+                kind: kind, start: Date(timeIntervalSince1970: sqlite3_column_double(statement, 4)),
+                input: sqlite3_column_int64(statement, 5),
+                inputReported: sqlite3_column_int(statement, 6) != 0,
+                cachedInput: optionalInt(7), output: sqlite3_column_int64(statement, 8),
+                reasoning: sqlite3_column_int64(statement, 9),
+                total: optionalInt(10).flatMap { $0 > 0 ? $0 : nil },
+                complete: sqlite3_column_int(statement, 11) != 0)
+            if bucket.isValid { result.append(bucket) }
+        }
+        return result
+    }
+
+    func usageStats(query: UsageQuery = .init()) -> UsageStats {
+        UsageStats(buckets: usageBuckets(query: query))
+    }
+
+    func distinctUsageModels(sources: Set<SourceMode>? = nil) -> [String] {
+        guard let db = open() else { return [] }
+        defer { sqlite3_close_v2(db) }
+        var sql = "SELECT DISTINCT model FROM usage_buckets"
+        var bindings: [Bind] = []
+        if let sources, !sources.isEmpty {
+            sql += " WHERE source IN (\(sources.map { _ in "?" }.joined(separator: ",")))"
+            bindings += sources.sorted { $0.rawValue < $1.rawValue }.map { Bind.text($0.rawValue) }
+        }
+        sql += " ORDER BY model"
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(statement) }
+        guard bind(bindings, to: statement) else { return [] }
+        var result: [String] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            if let model = text(statement, 0), !model.isEmpty { result.append(model) }
+        }
+        return result
+    }
+
     func checkpoint(source: String, location: String) -> IngestCheckpoint? {
         guard let db = open() else { return nil }
         defer { sqlite3_close_v2(db) }
@@ -383,6 +554,7 @@ final class HistoryStore {
     private enum Bind {
         case text(String)
         case integer(Int64)
+        case optionalInteger(Int64?)
         case real(Double)
         case optionalReal(Double?)
     }
@@ -394,6 +566,8 @@ final class HistoryStore {
             switch value {
             case .text(let text): status = text.withCString { sqlite3_bind_text(statement, position, $0, -1, historyTransient) }
             case .integer(let number): status = sqlite3_bind_int64(statement, position, number)
+            case .optionalInteger(let number):
+                status = number.map { sqlite3_bind_int64(statement, position, $0) } ?? sqlite3_bind_null(statement, position)
             case .real(let number): status = sqlite3_bind_double(statement, position, number)
             case .optionalReal(let number):
                 status = number.map { sqlite3_bind_double(statement, position, $0) } ?? sqlite3_bind_null(statement, position)

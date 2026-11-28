@@ -108,3 +108,13 @@
 "Local usage appears here after the collectors run" = "수집기가 실행되면 로컬 사용량이 여기에 표시됩니다";
 "Daily average" = "일일 평균";
 "Close" = "닫기";
+"Daily tokens" = "일일 토큰";
+"Calls: %d" = "호출: %d";
+"Input: %@" = "입력: %@";
+"Cached: %@" = "캐시: %@";
+"Output: %@" = "출력: %@";
+"Total: %@" = "합계: %@";
+"Reasoning: %@" = "추론: %@";
+"Input: missing" = "입력: 없음";
+"Cached: missing" = "캐시: 없음";
+"Missing" = "없음";

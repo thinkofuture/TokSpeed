@@ -108,3 +108,13 @@
 "Local usage appears here after the collectors run" = "Lokaler Verbrauch erscheint hier nach dem Sammeln";
 "Daily average" = "Tagesdurchschnitt";
 "Close" = "Schließen";
+"Daily tokens" = "Token pro Tag";
+"Calls: %d" = "Aufrufe: %d";
+"Input: %@" = "Eingabe: %@";
+"Cached: %@" = "Zwischengespeichert: %@";
+"Output: %@" = "Ausgabe: %@";
+"Total: %@" = "Gesamt: %@";
+"Reasoning: %@" = "Denken: %@";
+"Input: missing" = "Eingabe: fehlt";
+"Cached: missing" = "Zwischenspeicher: fehlt";
+"Missing" = "Fehlt";

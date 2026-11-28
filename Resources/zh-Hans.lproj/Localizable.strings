@@ -108,3 +108,13 @@
 "Local usage appears here after the collectors run" = "采集器运行后，这里会显示本地用量";
 "Daily average" = "每日平均";
 "Close" = "关闭";
+"Daily tokens" = "每日 Token";
+"Calls: %d" = "调用：%d";
+"Input: %@" = "输入：%@";
+"Cached: %@" = "缓存：%@";
+"Output: %@" = "输出：%@";
+"Total: %@" = "总计：%@";
+"Reasoning: %@" = "推理：%@";
+"Input: missing" = "输入：缺失";
+"Cached: missing" = "缓存：缺失";
+"Missing" = "缺失";

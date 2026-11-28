@@ -8,12 +8,14 @@ final class TokSpeedTests: XCTestCase {
         try testClaudeIncrementalAndErrors()
         try testMultiSessionReaders()
         try testCodexPartitionScan()
+        try testUsageCollectorIncrementalScan()
     }
 
     func testSQLiteReaders() throws {
         try testAntigravityReader()
         try testOpenCodeReader()
         try testHistoryStorePersistence()
+        try testUsageStorePersistence()
     }
 
     func testLocalIntegrations() throws {

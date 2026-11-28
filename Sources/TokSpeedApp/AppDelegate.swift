@@ -67,6 +67,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var settingsController: SettingsWindowController?
     private var historyController: HistoryWindowController?
     private let historyStore: HistoryStore
+    private let usageCollector: UsageCollector
     private var persistedSampleKeys: Set<String>
     private var launchAtLoginOverride: Bool?
 
@@ -92,16 +93,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     init(defaults: UserDefaults = .standard,
          detectInstalledTools: (() -> Set<SourceMode>)? = nil,
-         historyStore: HistoryStore? = nil) {
+         historyStore: HistoryStore? = nil,
+         usageCollector: UsageCollector? = nil) {
         self.defaults = defaults
         self.detectInstalledTools = detectInstalledTools ?? { InstalledTools.detect() }
         let initialInstalled = detectInstalledTools?() ?? []
         self.cachedInstalledSources = initialInstalled
         self.installedSources = initialInstalled
         self.latestSnapshot = .empty(installedSources: initialInstalled)
-        self.historyStore = historyStore ?? HistoryStore()
-        self.persistedSampleKeys = self.historyStore.allSpeedSampleKeys()
+        let store = historyStore ?? HistoryStore()
+        self.historyStore = store
+        let collector = usageCollector ?? UsageCollector(store: store)
+        self.usageCollector = collector
+        self.persistedSampleKeys = store.allSpeedSampleKeys()
         super.init()
+        collector.onChange = { [weak self] in self?.historyController?.reload() }
     }
 
     deinit {
@@ -250,6 +256,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pollQueue.async { [weak self] in
             guard let self else { return }
             let snapshot = self.collectSnapshot(forceScan: shouldForce, now: Date())
+            // Usage scans run on their own queue and keep going while the
+            // history window is closed; they never block the one-second panel.
+            self.usageCollector.schedule(now: Date())
             DispatchQueue.main.async {
                 self.isPolling = false
                 self.applySnapshot(snapshot)

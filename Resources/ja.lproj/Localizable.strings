@@ -108,3 +108,13 @@
 "Local usage appears here after the collectors run" = "コレクターの実行後にローカル使用量がここに表示されます";
 "Daily average" = "1 日あたりの平均";
 "Close" = "閉じる";
+"Daily tokens" = "1日あたりのトークン";
+"Calls: %d" = "呼び出し: %d";
+"Input: %@" = "入力: %@";
+"Cached: %@" = "キャッシュ: %@";
+"Output: %@" = "出力: %@";
+"Total: %@" = "合計: %@";
+"Reasoning: %@" = "推論: %@";
+"Input: missing" = "入力: なし";
+"Cached: missing" = "キャッシュ: なし";
+"Missing" = "不明";

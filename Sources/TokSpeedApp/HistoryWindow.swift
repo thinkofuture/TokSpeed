@@ -94,6 +94,32 @@ final class HistoryTrendView: NSView {
     }
 }
 
+final class HistoryUsageTrendView: NSView {
+    var points: [(day: Date, total: Double, count: Int)] = [] {
+        didSet { needsDisplay = true }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !points.isEmpty else { return }
+        let plot = bounds.insetBy(dx: 8, dy: 8)
+        let peak = max(points.map(\.total).max() ?? 1, 1)
+        let step = plot.width / CGFloat(points.count)
+        let accent = NSColor.controlAccentColor.withAlphaComponent(0.75)
+        for (index, point) in points.enumerated() {
+            let height = CGFloat(point.total / peak) * plot.height * 0.88
+            let bar = NSRect(x: plot.minX + CGFloat(index) * step + 2, y: plot.minY,
+                             width: max(1, step - 4), height: height)
+            accent.setFill()
+            NSBezierPath(roundedRect: bar, xRadius: 2, yRadius: 2).fill()
+        }
+        NSColor.separatorColor.setStroke()
+        let baseline = NSBezierPath()
+        baseline.move(to: NSPoint(x: plot.minX, y: plot.minY))
+        baseline.line(to: NSPoint(x: plot.maxX, y: plot.minY))
+        baseline.stroke()
+    }
+}
+
 final class HistoryWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate {
     let store: HistoryStore
     let pagePopup = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -104,11 +130,17 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
     let summaryLabel = NSTextField(labelWithString: "")
     let trend = HistoryTrendView()
     let tableView = NSTableView(frame: .zero)
+    let usageSummaryLabel = NSTextField(labelWithString: "")
+    let usageTrend = HistoryUsageTrendView()
+    let usageTableView = NSTableView(frame: .zero)
     let usageLabel = NSTextField(labelWithString: L10n.text("Local usage appears here after the collectors run"))
     private let trendCaption = NSTextField(labelWithString: L10n.text("Daily average"))
+    private let usageTrendCaption = NSTextField(labelWithString: L10n.text("Daily tokens"))
     private let scrollView = NSScrollView(frame: .zero)
+    private let usageScrollView = NSScrollView(frame: .zero)
 
     private var samples: [SpeedHistorySample] = []
+    private var usageRows: [UsageBucket] = []
     private static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateStyle = .short
@@ -145,7 +177,11 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
         summaryLabel.font = .systemFont(ofSize: 12, weight: .medium)
         summaryLabel.lineBreakMode = .byWordWrapping
         summaryLabel.maximumNumberOfLines = 0
+        usageSummaryLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        usageSummaryLabel.lineBreakMode = .byWordWrapping
+        usageSummaryLabel.maximumNumberOfLines = 0
         trendCaption.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+        usageTrendCaption.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
         usageLabel.font = .systemFont(ofSize: 13)
         usageLabel.alignment = .center
         usageLabel.isHidden = true
@@ -169,11 +205,33 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
         scrollView.hasVerticalScroller = true
         scrollView.drawsBackground = true
 
+        usageTableView.style = .inset
+        usageTableView.rowHeight = 24
+        usageTableView.headerView = NSTableHeaderView()
+        usageTableView.usesAlternatingRowBackgroundColors = true
+        usageTableView.dataSource = self
+        usageTableView.delegate = self
+        let usageTitles = [L10n.text("Time"), L10n.text("Tool"), L10n.text("Model"),
+                           L10n.text("Input"), L10n.text("Cached"), L10n.text("Output"),
+                           L10n.text("Total")]
+        let usageWidths: [CGFloat] = [130, 100, 130, 90, 90, 90, 90]
+        for (index, title) in usageTitles.enumerated() {
+            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(rawValue: "usage-\(index)"))
+            column.title = title
+            column.width = usageWidths[index]
+            usageTableView.addTableColumn(column)
+        }
+        usageScrollView.documentView = usageTableView
+        usageScrollView.hasVerticalScroller = true
+        usageScrollView.drawsBackground = true
+
         guard let content = window?.contentView else { return }
         let controls = NSStackView(views: [pagePopup, toolPopup, rangePopup, basisPopup, modelPopup])
         controls.orientation = .horizontal
         controls.spacing = 8
-        let body = NSStackView(views: [summaryLabel, trendCaption, trend, usageLabel, scrollView])
+        let body = NSStackView(views: [summaryLabel, trendCaption, trend, scrollView,
+                                       usageSummaryLabel, usageTrendCaption, usageTrend,
+                                       usageLabel, usageScrollView])
         body.orientation = .vertical
         body.spacing = 8
         let root = NSStackView(views: [controls, body])
@@ -187,7 +245,9 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
             root.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
             root.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16),
             trend.heightAnchor.constraint(equalToConstant: 110),
-            scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 220)
+            usageTrend.heightAnchor.constraint(equalToConstant: 110),
+            scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 220),
+            usageScrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 220)
         ])
     }
 
@@ -202,36 +262,69 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
         trendCaption.isHidden = !isSpeed
         trend.isHidden = !isSpeed
         scrollView.isHidden = !isSpeed
-        usageLabel.isHidden = isSpeed
         summaryLabel.isHidden = !isSpeed
-        guard isSpeed else { return }
+        usageSummaryLabel.isHidden = isSpeed
+        usageTrendCaption.isHidden = isSpeed
+        usageTrend.isHidden = isSpeed
+        usageScrollView.isHidden = isSpeed
+        if isSpeed { usageLabel.isHidden = true }
 
         let selectedTool = toolPopup.indexOfSelectedItem - 1
         let sources: Set<SourceMode>? = selectedTool >= 0 && selectedTool < SourceMode.allTools.count
             ? [SourceMode.allTools[selectedTool]] : nil
-        refreshModels(sources: sources)
-        let range = HistoryRange(rawValue: rangePopup.indexOfSelectedItem) ?? .week
-        var query = SpeedHistoryQuery()
-        query.sources = sources
-        query.from = range.from()
-        if modelPopup.indexOfSelectedItem > 0 {
-            query.model = modelPopup.titleOfSelectedItem
+        if isSpeed {
+            refreshModels(sources: sources, usage: false)
+        } else {
+            refreshModels(sources: sources, usage: true)
         }
-        query.basis = BasisFilter(rawValue: basisPopup.indexOfSelectedItem)?.bases
-        let stats = store.speedStats(query: query)
-        samples = stats.samples
-        trend.points = stats.byDay
-        let pieces = [L10n.text("Samples: %d", stats.count),
-                      stats.median.map { L10n.text("Median: %@ tok/s", Fmt.tps($0)) },
-                      stats.p90.map { L10n.text("P90: %@ tok/s", Fmt.tps($0)) },
-                      stats.medianFirstToken.map { L10n.text("First token median: %@", Fmt.secs($0)) }]
-        summaryLabel.stringValue = pieces.compactMap { $0 }.joined(separator: " · ")
-        if pieces.isEmpty { summaryLabel.stringValue = L10n.text("No history samples yet") }
-        tableView.reloadData()
+        let model = modelPopup.indexOfSelectedItem > 0 ? modelPopup.titleOfSelectedItem : nil
+        let range = HistoryRange(rawValue: rangePopup.indexOfSelectedItem) ?? .week
+        if isSpeed {
+            var query = SpeedHistoryQuery()
+            query.sources = sources
+            query.from = range.from()
+            query.model = model
+            query.basis = BasisFilter(rawValue: basisPopup.indexOfSelectedItem)?.bases
+            let stats = store.speedStats(query: query)
+            samples = stats.samples
+            trend.points = stats.byDay
+            let pieces = [L10n.text("Samples: %d", stats.count),
+                          stats.median.map { L10n.text("Median: %@ tok/s", Fmt.tps($0)) },
+                          stats.p90.map { L10n.text("P90: %@ tok/s", Fmt.tps($0)) },
+                          stats.medianFirstToken.map { L10n.text("First token median: %@", Fmt.secs($0)) }]
+            summaryLabel.stringValue = pieces.compactMap { $0 }.joined(separator: " · ")
+            if pieces.isEmpty { summaryLabel.stringValue = L10n.text("No history samples yet") }
+            tableView.reloadData()
+        } else {
+            var query = UsageQuery()
+            query.sources = sources
+            query.from = range.from()
+            query.model = model
+            let stats = store.usageStats(query: query)
+            usageRows = Array(stats.buckets.suffix(200))
+            usageTrend.points = stats.byDay.map { ($0.day, Double($0.output + ($0.input ?? 0)), $0.count) }
+            var pieces = [L10n.text("Calls: %d", stats.count),
+                          stats.input.map { L10n.text("Input: %@", Fmt.int($0)) }
+                              ?? L10n.text("Input: missing"),
+                          stats.cachedInput.map { L10n.text("Cached: %@", Fmt.int($0)) }
+                              ?? L10n.text("Cached: missing"),
+                          L10n.text("Output: %@", Fmt.int(stats.output)),
+                          L10n.text("Total: %@", Fmt.int(stats.total))]
+            if stats.reasoning > 0 {
+                pieces.append(L10n.text("Reasoning: %@", Fmt.int(stats.reasoning)))
+            }
+            usageSummaryLabel.stringValue = pieces.joined(separator: " · ")
+            usageLabel.isHidden = !usageRows.isEmpty
+            usageScrollView.isHidden = usageRows.isEmpty
+            usageTrendCaption.isHidden = usageRows.isEmpty
+            usageTrend.isHidden = usageRows.isEmpty
+            usageTableView.reloadData()
+        }
     }
 
-    private func refreshModels(sources: Set<SourceMode>?) {
-        let models = store.distinctModels(sources: sources)
+    private func refreshModels(sources: Set<SourceMode>?, usage: Bool) {
+        let models = usage ? store.distinctUsageModels(sources: sources)
+                           : store.distinctModels(sources: sources)
         let selected = modelPopup.indexOfSelectedItem > 0 ? modelPopup.titleOfSelectedItem : nil
         modelPopup.removeAllItems()
         modelPopup.addItem(withTitle: L10n.text("All models"))
@@ -241,11 +334,28 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
         }
     }
 
-    func numberOfRows(in tableView: NSTableView) -> Int { samples.count }
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        tableView === usageTableView ? usageRows.count : samples.count
+    }
 
     func tableView(_ tableView: NSTableView, objectValueFor column: NSTableColumn?, row: Int) -> Any? {
-        guard let identifier = column?.identifier.rawValue,
-              let index = Int(identifier.replacingOccurrences(of: "history-", with: "")),
+        guard let identifier = column?.identifier.rawValue else { return nil }
+        if tableView === usageTableView {
+            guard let index = Int(identifier.replacingOccurrences(of: "usage-", with: "")),
+                  usageRows.indices.contains(row) else { return nil }
+            let bucket = usageRows[row]
+            switch index {
+            case 0: return Self.timeFormatter.string(from: bucket.start)
+            case 1: return bucket.source.label
+            case 2: return bucket.model
+            case 3: return bucket.inputReported ? Fmt.int(bucket.input) : L10n.text("Missing")
+            case 4: return bucket.cachedInput.map(Fmt.int) ?? L10n.text("Missing")
+            case 5: return Fmt.int(bucket.output)
+            case 6: return Fmt.int(bucket.effectiveTotal)
+            default: return nil
+            }
+        }
+        guard let index = Int(identifier.replacingOccurrences(of: "history-", with: "")),
               samples.indices.contains(row) else { return nil }
         let sample = samples[row]
         switch index {

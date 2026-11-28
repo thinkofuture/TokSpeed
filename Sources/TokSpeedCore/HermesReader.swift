@@ -226,7 +226,7 @@ final class HermesReader: SpeedSourceReader {
                     for line in lines.dropLast().dropFirst(offset > 0 ? 1 : 0) {
                         guard line.count <= 512,
                               let row = try? decoder.decode(ActivityRow.self, from: Data(line)),
-                              row.v == 1, Self.validID(row.session), Self.validID(row.request),
+                              row.v == 1, Self.isValidID(row.session), Self.isValidID(row.request),
                               Self.isEpoch(row.started_at) else { continue }
                         let key = row.session + row.request
                         let storedStart = pending[key]?.started_at ?? 0
@@ -347,15 +347,15 @@ final class HermesReader: SpeedSourceReader {
         SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", Int($0)) }.joined()
     }
 
-    private static func validID(_ value: String) -> Bool {
+    static func isValidID(_ value: String) -> Bool {
         value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
-    private static func isEpoch(_ value: Double) -> Bool { (946_684_800..<4_102_444_800).contains(value) }
+    static func isEpoch(_ value: Double) -> Bool { (946_684_800..<4_102_444_800).contains(value) }
 
     private func parseHook(_ data: Data, decoder: JSONDecoder) -> Entry? {
         guard data.count <= 4096, let row = try? decoder.decode(HookRow.self, from: data), row.v == 1,
-              Self.validID(row.session), Self.validID(row.request), Self.isEpoch(row.started_at), Self.isEpoch(row.ended_at),
+              Self.isValidID(row.session), Self.isValidID(row.request), Self.isEpoch(row.started_at), Self.isEpoch(row.ended_at),
               (0.001...86_400).contains(row.ended_at - row.started_at),
               (1...100_000_000).contains(row.output), (0...100_000_000).contains(row.input) else { return nil }
         var first: Date?
