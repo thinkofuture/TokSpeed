@@ -534,6 +534,19 @@ final class UsageHistoryBugfixTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
         XCTAssertEqual(controller.numberOfRows(in: controller.usageTableView), 1,
                        "Closed history window must not query SQLite on background onChange")
+
+        // Reopening via prepareHistory() must reload and display newly persisted records.
+        _ = delegate.prepareHistory()
+        let reopenExpectation = expectation(description: "HistoryWindowController refreshes on reopen")
+        let reopenDeadline = Date().addingTimeInterval(3)
+        Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { timer in
+            if controller.numberOfRows(in: controller.usageTableView) == 2 || Date() > reopenDeadline {
+                timer.invalidate()
+                reopenExpectation.fulfill()
+            }
+        }
+        wait(for: [reopenExpectation], timeout: 4)
+        XCTAssertEqual(controller.numberOfRows(in: controller.usageTableView), 2)
     }
 
     // Bug 6: Token accumulation saturates at Int64.max instead of trapping on arithmetic overflow.
@@ -610,5 +623,296 @@ final class UsageHistoryBugfixTests: XCTestCase {
         let hermesBucket = store.usageBuckets(query: .init(sources: [.hermes])).first
         XCTAssertEqual(hermesBucket?.total, Int64.max)
         XCTAssertEqual(hermesBucket?.effectiveTotal, Int64.max)
+    }
+
+    // Blocker 1: Upgrading Claude scope format migrates legacy truncated rows without double-counting
+    // and preserves orphaned historical rows whose local transcripts were deleted.
+    func testClaudeUpgradeMigratesLegacyTruncatedScopesWithoutDoubleCount() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TokSpeedBlocker1-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = root.appendingPathComponent("claude/projects/demo", isDirectory: true)
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+
+        let t1 = ISO8601DateParser.parse("2026-01-01T00:10:00Z")!
+        let tStreamPartial = ISO8601DateParser.parse("2026-01-01T00:11:00Z")!
+        let tStreamFinal = ISO8601DateParser.parse("2026-01-01T00:11:02Z")!
+        let tEmpty = ISO8601DateParser.parse("2026-01-01T00:12:00Z")!
+        let tDeleted = ISO8601DateParser.parse("2025-12-01T00:00:00Z")!
+
+        let logPath = project.appendingPathComponent("legacy.jsonl").path
+        func claudeLine(stamp: String, messageID: String, requestID: String,
+                        input: Int, output: Int, complete: Bool) throws -> String {
+            try jsonLine([
+                "timestamp": stamp,
+                "type": "assistant",
+                "requestId": requestID,
+                "message": [
+                    "id": messageID,
+                    "model": "claude-test",
+                    "stop_reason": complete ? "end_turn" : NSNull(),
+                    "usage": ["input_tokens": input, "output_tokens": output]
+                ]
+            ])
+        }
+        try writeLines([
+            try claudeLine(stamp: "2026-01-01T00:10:00Z", messageID: "msg-1", requestID: "req-1", input: 120, output: 25, complete: true),
+            try claudeLine(stamp: "2026-01-01T00:12:00Z", messageID: "", requestID: "req-alpha", input: 100, output: 20, complete: true),
+            try claudeLine(stamp: "2026-01-01T00:12:00Z", messageID: "", requestID: "req-beta", input: 200, output: 40, complete: true)
+        ], to: logPath)
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: logPath)
+        let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let mtime = Int64((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
+
+        // Seed store with pre-upgrade truncated rows and a v2 checkpoint already at EOF.
+        let store = HistoryStore(path: root.appendingPathComponent("history.sqlite").path)
+        let legacyRows: [UsageBucket] = [
+            UsageBucket(source: .claude, scope: "call:msg-1", model: "claude-test", kind: .call, start: t1,
+                        input: 120, inputReported: true, cachedInput: nil, output: 25, reasoning: 0, total: nil, complete: true),
+            UsageBucket(source: .claude, scope: "call:", model: "claude-test", kind: .call, start: tEmpty,
+                        input: 200, inputReported: true, cachedInput: nil, output: 40, reasoning: 0, total: nil, complete: true),
+            UsageBucket(source: .claude, scope: "call:msg-stream", model: "claude-test", kind: .call, start: tStreamPartial,
+                        input: 30, inputReported: true, cachedInput: nil, output: 5, reasoning: 0, total: nil, complete: false),
+            UsageBucket(source: .claude, scope: "call:deleted-msg", model: "claude-old", kind: .call, start: tDeleted,
+                        input: 999, inputReported: true, cachedInput: nil, output: 99, reasoning: 0, total: nil, complete: true),
+            UsageBucket(source: .claude, scope: "call:", model: "claude-old", kind: .call, start: tDeleted,
+                        input: 55, inputReported: true, cachedInput: nil, output: 11, reasoning: 0, total: nil, complete: true)
+        ]
+        let oldCheckpoint = IngestCheckpoint(source: "claude", location: logPath,
+            progress: "\(inode):\(size):\(mtime):legacy-digest", parserVersion: "2", complete: true, updatedAt: t1)
+        XCTAssertTrue(store.saveUsageCommit(legacyRows, checkpoint: oldCheckpoint))
+        XCTAssertEqual(store.usageBuckets(query: .init(sources: [.claude])).count, 5)
+
+        // Simulate streaming continuation after upgrade: final line for msg-stream arrives with later timestamp.
+        let streamPath = project.appendingPathComponent("stream.jsonl").path
+        try writeLines([
+            try claudeLine(stamp: "2026-01-01T00:11:02Z", messageID: "msg-stream", requestID: "req-stream", input: 180, output: 35, complete: true)
+        ], to: streamPath)
+
+        let collector = ClaudeUsageCollector(home: root.appendingPathComponent("claude").path)
+        collector.collect(store: store, now: tStreamFinal)
+
+        // Upgraded collector must use independent parserVersion "3" and re-scan the v2 file.
+        let updatedCP = store.checkpoint(source: "claude", location: logPath)
+        XCTAssertEqual(updatedCP?.parserVersion, "3")
+        XCTAssertEqual(updatedCP?.complete, true)
+
+        let buckets = store.usageBuckets(query: .init(sources: [.claude]))
+        let scopes = Set(buckets.map(\.scope))
+        XCTAssertFalse(scopes.contains("call:msg-1"), "Legacy truncated call:msg-1 must be replaced, not double-counted")
+        XCTAssertFalse(scopes.contains("call:msg-stream"), "Legacy partial streaming call:msg-stream must be replaced")
+        XCTAssertTrue(scopes.contains("call:5:msg-1:req-1"))
+        XCTAssertTrue(scopes.contains("call:10:msg-stream:req-stream"))
+        XCTAssertTrue(scopes.contains("call:0::req-alpha"))
+        XCTAssertTrue(scopes.contains("call:0::req-beta"))
+        XCTAssertTrue(scopes.contains("call:deleted-msg"), "Orphaned row from deleted log must be preserved")
+        XCTAssertEqual(buckets.filter { $0.scope == "call:" }.count, 1,
+                       "Collided call: at rescanned slot must be removed while unrelated deleted-log call: survives")
+        XCTAssertEqual(buckets.first { $0.scope == "call:" }?.start, tDeleted)
+        XCTAssertEqual(buckets.count, 6)
+        let totalInput: Int64 = buckets.reduce(0) { $0 + $1.input }
+        let totalOutput: Int64 = buckets.reduce(0) { $0 + $1.output }
+        XCTAssertEqual(totalInput, 1654) // 120 + 180 + 100 + 200 + 999 + 55
+        XCTAssertEqual(totalOutput, 230) // 25 + 35 + 20 + 40 + 99 + 11
+    }
+
+    // Blocker 2a: Same-inode truncation where afterSize == newOffset < original size must be treated as rotation.
+    func testScanJSONLDetectsSameInodeTruncationEqualToNewOffset() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TokSpeedBlocker2a-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let logPath = root.appendingPathComponent("truncated.jsonl").path
+        let line1 = "{\"id\":\"first\",\"n\":1}\n"
+        // Make total file > 4 MiB so scanJSONL consumes line1 (newOffset = line1.utf8.count) while original size > 4 MiB.
+        let filler = String(repeating: "a", count: 5 * 1024 * 1024) + "\n"
+        try (line1 + filler).write(toFile: logPath, atomically: true, encoding: .utf8)
+
+        let store = HistoryStore(path: root.appendingPathComponent("history.sqlite").path)
+        let now = Date(timeIntervalSince1970: 1_770_000_000)
+        var didTruncate = false
+        scanJSONL(path: logPath, checkpointSource: "test", store: store, parserVersion: "2", now: now) { data in
+            // Truncate the same inode to exact size == newOffset (< original 5 MiB size) mid-scan!
+            if !didTruncate {
+                didTruncate = true
+                XCTAssertEqual(truncate(logPath, off_t(line1.utf8.count)), 0)
+            }
+            guard !data.isEmpty else { return nil }
+            return UsageBucket(source: .claude, scope: "call:stale", model: "m", kind: .call, start: now,
+                               input: 10, inputReported: true, cachedInput: nil, output: 5,
+                               reasoning: 0, total: nil, complete: true)
+        }
+
+        XCTAssertTrue(didTruncate)
+        XCTAssertTrue(store.usageBuckets().isEmpty, "Mid-scan same-inode truncation must discard stale parsed buckets")
+        let cp = store.checkpoint(source: "test", location: logPath)
+        XCTAssertEqual(cp?.complete, false)
+        XCTAssertTrue(cp?.progress.contains(":0:") == true,
+                      "Checkpoint must reset to offset 0 instead of advancing to truncated file size")
+
+        // Next scan reads the truncated file cleanly from byte 0.
+        scanJSONL(path: logPath, checkpointSource: "test", store: store, parserVersion: "2", now: now.addingTimeInterval(60)) { data in
+            guard !data.isEmpty else { return nil }
+            return UsageBucket(source: .claude, scope: "call:fresh", model: "m", kind: .call, start: now,
+                               input: 42, inputReported: true, cachedInput: nil, output: 7,
+                               reasoning: 0, total: nil, complete: true)
+        }
+        let buckets = store.usageBuckets()
+        XCTAssertEqual(buckets.count, 1)
+        XCTAssertEqual(buckets.first?.scope, "call:fresh")
+    }
+
+    // Blocker 2b: A single line exceeding maxSkipBudget advances incrementally across runs without
+    // exceeding budget, never parses mid-line fragments, and collects subsequent valid lines.
+    func testScanJSONLOversizedLineRespectsSkipBudgetAcrossPasses() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TokSpeedBlocker2b-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = root.appendingPathComponent("claude/projects/demo", isDirectory: true)
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+
+        let logPath = project.appendingPathComponent("giant.jsonl").path
+        let budget: Int64 = 5 * 1024 * 1024
+        // Embed a fake valid JSON fragment right at the 5 MiB pause boundary inside an 11 MiB single line.
+        let fakeEmbedded = try jsonLine([
+            "timestamp": "2026-01-01T00:10:00Z",
+            "type": "assistant",
+            "requestId": "req-fake-fragment",
+            "message": [
+                "id": "msg-fake-fragment",
+                "model": "claude-fake",
+                "stop_reason": "end_turn",
+                "usage": ["input_tokens": 9999, "output_tokens": 9999]
+            ]
+        ])
+        let prefixPad = String(repeating: "x", count: Int(budget))
+        let suffixPad = String(repeating: "y", count: 6 * 1024 * 1024)
+        let giantLine = prefixPad + fakeEmbedded + suffixPad
+        let validLine = try jsonLine([
+            "timestamp": "2026-01-01T00:20:00Z",
+            "type": "assistant",
+            "requestId": "req-after-giant",
+            "message": [
+                "id": "msg-after-giant",
+                "model": "claude-real",
+                "stop_reason": "end_turn",
+                "usage": ["input_tokens": 333, "output_tokens": 77]
+            ]
+        ])
+        try writeLines([giantLine, validLine], to: logPath)
+
+        let store = HistoryStore(path: root.appendingPathComponent("history.sqlite").path)
+        let collector = ClaudeUsageCollector(home: root.appendingPathComponent("claude").path, maxSkipBudget: budget)
+        let t0 = Date(timeIntervalSince1970: 1_770_000_000)
+
+        func savedOffset() -> Int64 {
+            let parts = (store.checkpoint(source: "claude", location: logPath)?.progress ?? "").split(separator: ":")
+            return parts.count >= 2 ? (Int64(parts[1]) ?? -1) : -1
+        }
+
+        // Pass 1: advances exactly up to 5 MiB budget, stays in :skip mode, incomplete, 0 buckets.
+        collector.collect(store: store, now: t0)
+        let cp1 = store.checkpoint(source: "claude", location: logPath)
+        XCTAssertEqual(cp1?.complete, false)
+        XCTAssertTrue(cp1?.progress.hasSuffix(":skip") == true)
+        XCTAssertEqual(savedOffset(), budget)
+        XCTAssertTrue(store.usageBuckets(query: .init(sources: [.claude])).isEmpty)
+
+        // Pass 2: advances by another 5 MiB (to 10 MiB), still in :skip mode, never parses fakeEmbedded.
+        collector.collect(store: store, now: t0.addingTimeInterval(60))
+        let cp2 = store.checkpoint(source: "claude", location: logPath)
+        XCTAssertEqual(cp2?.complete, false)
+        XCTAssertTrue(cp2?.progress.hasSuffix(":skip") == true)
+        XCTAssertEqual(savedOffset(), budget * 2)
+        XCTAssertTrue(store.usageBuckets(query: .init(sources: [.claude])).isEmpty)
+
+        // Pass 3: crosses the newline at ~11 MiB, exits :skip mode, and parses validLine.
+        collector.collect(store: store, now: t0.addingTimeInterval(120))
+        let cp3 = store.checkpoint(source: "claude", location: logPath)
+        XCTAssertEqual(cp3?.complete, true)
+        XCTAssertFalse(cp3?.progress.hasSuffix(":skip") == true)
+        let buckets = store.usageBuckets(query: .init(sources: [.claude]))
+        XCTAssertEqual(buckets.count, 1, "Only the valid line after the giant line must be collected")
+        XCTAssertEqual(buckets.first?.model, "claude-real")
+        XCTAssertEqual(buckets.first?.input, 333)
+        XCTAssertEqual(buckets.first?.output, 77)
+    }
+
+    // Blocker 3: Transient SQLITE_BUSY must not cache a stableStamp or mark complete;
+    // releasing the lock lets the next run ingest cleanly.
+    func testAntigravityCollectorDoesNotCacheStampOnSQLiteBusy() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TokSpeedBlocker3-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let convDir = root.appendingPathComponent("conversations", isDirectory: true)
+        try FileManager.default.createDirectory(at: convDir, withIntermediateDirectories: true)
+
+        func exec(_ db: OpaquePointer?, _ sql: String) throws {
+            guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+                throw NSError(domain: "AntigravityBusyFixture", code: 1)
+            }
+        }
+        func varint(_ input: UInt64) -> Data {
+            var value = input
+            var bytes = Data()
+            while value >= 128 {
+                bytes.append(UInt8(value & 0x7f) | 0x80)
+                value >>= 7
+            }
+            bytes.append(UInt8(value))
+            return bytes
+        }
+        func fieldInt(_ number: UInt64, _ value: UInt64) -> Data { varint(number << 3) + varint(value) }
+        func fieldBytes(_ number: UInt64, _ data: Data) -> Data {
+            varint((number << 3) | 2) + varint(UInt64(data.count)) + data
+        }
+        func hex(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
+        func stepBlob(endSec: UInt64, input: UInt64, output: UInt64, responseID: String) -> String {
+            let endDuration = fieldBytes(7, fieldInt(1, endSec))
+            let usage = fieldInt(2, input) + fieldInt(3, output) + fieldBytes(11, Data(responseID.utf8))
+            let modelInfo = fieldBytes(24, fieldBytes(12, Data("gemini-busy".utf8)))
+            return "X'\(hex(endDuration + fieldBytes(9, usage) + modelInfo))'"
+        }
+
+        let convID = "55555555-5555-4555-8555-555555555555"
+        let summaryPath = root.appendingPathComponent("conversation_summaries.db").path
+        let convPath = convDir.appendingPathComponent("\(convID).db").path
+
+        var summaryDB: OpaquePointer?
+        var convDB: OpaquePointer?
+        defer { sqlite3_close_v2(summaryDB); sqlite3_close_v2(convDB) }
+        XCTAssertEqual(sqlite3_open(summaryPath, &summaryDB), SQLITE_OK)
+        XCTAssertEqual(sqlite3_open(convPath, &convDB), SQLITE_OK)
+        try exec(summaryDB, """
+            CREATE TABLE conversation_summaries (conversation_id TEXT);
+            INSERT INTO conversation_summaries VALUES ('\(convID)');
+            """)
+        try exec(convDB, """
+            CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+            INSERT INTO steps VALUES (0, \(stepBlob(endSec: 1_770_000_010, input: 88, output: 22, responseID: "resp-busy-1")));
+            """)
+
+        // Hold an EXCLUSIVE transaction on convDB so read-only queries hit SQLITE_BUSY.
+        try exec(convDB, "BEGIN EXCLUSIVE;")
+        let store = HistoryStore(path: root.appendingPathComponent("history.sqlite").path)
+        let collector = AntigravityUsageCollector(roots: { [root.path] })
+        let t1 = Date(timeIntervalSince1970: 1_770_000_100)
+        collector.collect(store: store, now: t1)
+
+        XCTAssertTrue(store.usageBuckets(query: .init(sources: [.antigravity])).isEmpty)
+        XCTAssertNil(store.checkpoint(source: "antigravity", location: convPath),
+                     "SQLITE_BUSY failure must not write a cached stableStamp checkpoint")
+
+        // Release lock and retry: next collect must succeed and persist usage + complete checkpoint.
+        try exec(convDB, "COMMIT;")
+        collector.collect(store: store, now: t1.addingTimeInterval(60))
+        let buckets = store.usageBuckets(query: .init(sources: [.antigravity]))
+        XCTAssertEqual(buckets.count, 1)
+        XCTAssertEqual(buckets.first?.input, 88)
+        XCTAssertEqual(buckets.first?.output, 22)
+        XCTAssertEqual(store.checkpoint(source: "antigravity", location: convPath)?.complete, true)
     }
 }
