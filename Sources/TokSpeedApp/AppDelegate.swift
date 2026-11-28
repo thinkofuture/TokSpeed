@@ -107,7 +107,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.usageCollector = collector
         self.persistedSampleKeys = store.allSpeedSampleKeys()
         super.init()
-        collector.onChange = { [weak self] in self?.historyController?.reload() }
+        collector.onChange = { [weak self] in
+            guard let controller = self?.historyController, controller.window?.isVisible == true else { return }
+            controller.reload()
+        }
     }
 
     deinit {
