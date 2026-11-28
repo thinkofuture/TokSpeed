@@ -23,8 +23,9 @@ final class ClaudeReader: SpeedSourceReader {
         var activeRequests: [String: Date] = [:]
         var seen: Set<String> = []
         var seenOrder: [String] = []
-        var samples: [Sample] = []
-        var sampleIDs: [String] = []
+        var entries: [(sample: Sample, id: String)] = []
+        var samples: [Sample] { entries.map(\.sample) }
+        var sampleIDs: [String] { entries.map(\.id) }
         var turnStarted = false
         var turnOutput: Int64 = 0
         var turnGenSeconds = 0.0
@@ -100,8 +101,7 @@ final class ClaudeReader: SpeedSourceReader {
             activeRequests.removeAll()
             seen.removeAll()
             seenOrder.removeAll()
-            samples.removeAll()
-            sampleIDs.removeAll()
+            entries.removeAll()
             turnStarted = false
             turnOutput = 0
             turnGenSeconds = 0
@@ -269,18 +269,17 @@ final class ClaudeReader: SpeedSourceReader {
                 activeRequests.removeValue(forKey: ref)
                 let details = usage["output_tokens_details"] as? [String: Any] ?? [:]
                 let input = usage.int64("input_tokens")
-                samples.append(Sample(startedAt: start, completedAt: ts, firstOutputAt: nil,
+                let sample = Sample(startedAt: start, completedAt: ts, firstOutputAt: nil,
                     model: message["model"] as? String ?? "", input: input,
                     cachedInput: usage.int64("cache_read_input_tokens"), output: output,
-                    reasoning: details.int64("thinking_tokens"), total: input + output))
-                sampleIDs.append(messageID)
-                samples.sort { $0.completedAt < $1.completedAt }
-                if samples.count > maxSamples {
-                    samples.removeFirst(samples.count - maxSamples)
-                    sampleIDs.removeFirst(sampleIDs.count - maxSamples)
+                    reasoning: details.int64("thinking_tokens"), total: clampedAdd(input, output))
+                entries.append((sample, messageID))
+                entries.sort { $0.sample.completedAt < $1.sample.completedAt }
+                if entries.count > maxSamples {
+                    entries.removeFirst(entries.count - maxSamples)
                 }
                 if turnStarted {
-                    turnOutput += output
+                    turnOutput = clampedAdd(turnOutput, output)
                     turnGenSeconds += ts.timeIntervalSince(start)
                 }
             default:
@@ -365,8 +364,8 @@ final class ClaudeReader: SpeedSourceReader {
         }
         guard !parsed.isEmpty else { return }
         let primary = parsed.filter { $0.inFlightStart(at: now) != nil }.max(by: { $0.lastEventAt < $1.lastEventAt })
-            ?? parsed.filter { !$0.samples.isEmpty }.max(by: {
-                ($0.samples.last?.completedAt ?? .distantPast) < ($1.samples.last?.completedAt ?? .distantPast)
+            ?? parsed.filter { !$0.entries.isEmpty }.max(by: {
+                ($0.entries.last?.sample.completedAt ?? .distantPast) < ($1.entries.last?.sample.completedAt ?? .distantPast)
             })
             ?? parsed[0]
         path = primary.path
@@ -383,7 +382,7 @@ final class ClaudeReader: SpeedSourceReader {
             guard seen.insert(sid).inserted else { return nil }
             let activeStart = entry.inFlightStart(at: now)
             let isActive = activeStart != nil
-            let lastSample = entry.samples.last
+            let lastSample = entry.entries.last?.sample
             let activityAt = max(isActive ? max(activeStart ?? .distantPast, entry.lastEventAt) : .distantPast,
                                  lastSample?.completedAt ?? .distantPast)
             guard isActive || (lastSample != nil && activityAt >= cutoff) else { return nil }
