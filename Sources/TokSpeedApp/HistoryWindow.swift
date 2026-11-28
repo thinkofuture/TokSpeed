@@ -142,7 +142,21 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
     private var samples: [SpeedHistorySample] = []
     private var usageRows: [UsageBucket] = []
     private let queryQueue = DispatchQueue(label: "io.github.thinkofuture.tokspeed.history-query", qos: .userInitiated)
+    private let generationLock = NSLock()
     private var reloadGeneration: UInt64 = 0
+
+    private func nextReloadGeneration() -> UInt64 {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        reloadGeneration &+= 1
+        return reloadGeneration
+    }
+
+    private func currentReloadGeneration() -> UInt64 {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        return reloadGeneration
+    }
     private static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateStyle = .short
@@ -279,12 +293,13 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
         let from = range.from()
         let basis = BasisFilter(rawValue: basisPopup.indexOfSelectedItem)?.bases
 
-        reloadGeneration &+= 1
-        let generation = reloadGeneration
+        let generation = nextReloadGeneration()
         let store = self.store
         queryQueue.async { [weak self] in
+            guard let self, self.currentReloadGeneration() == generation else { return }
             let models = isSpeed ? store.distinctModels(sources: sources)
                                  : store.distinctUsageModels(sources: sources)
+            guard self.currentReloadGeneration() == generation else { return }
             let effectiveModel = selectedModel.flatMap { models.contains($0) ? $0 : nil }
             if isSpeed {
                 var query = SpeedHistoryQuery()
@@ -294,7 +309,7 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
                 query.basis = basis
                 let stats = store.speedStats(query: query)
                 DispatchQueue.main.async {
-                    guard let self, self.reloadGeneration == generation else { return }
+                    guard self.currentReloadGeneration() == generation else { return }
                     self.applyModels(models, selected: effectiveModel)
                     self.applySpeedStats(stats)
                 }
@@ -305,7 +320,7 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
                 query.model = effectiveModel
                 let stats = store.usageStats(query: query)
                 DispatchQueue.main.async {
-                    guard let self, self.reloadGeneration == generation else { return }
+                    guard self.currentReloadGeneration() == generation else { return }
                     self.applyModels(models, selected: effectiveModel)
                     self.applyUsageStats(stats)
                 }
