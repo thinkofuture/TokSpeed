@@ -508,8 +508,7 @@ final class UsageHistoryBugfixTests: XCTestCase {
         let delegate = AppDelegate(defaults: defaults, detectInstalledTools: { [] }, historyStore: store, usageCollector: collector)
 
         let controller = delegate.prepareHistory()
-        controller.pagePopup.selectItem(at: HistoryPage.usage.rawValue)
-        controller.reload()
+        controller.configure(page: .usage)
 
         let loadedExpectation = expectation(description: "HistoryWindowController finishes async reload")
         let deadline = Date().addingTimeInterval(3)
@@ -521,7 +520,8 @@ final class UsageHistoryBugfixTests: XCTestCase {
         }
         wait(for: [loadedExpectation], timeout: 4)
         XCTAssertEqual(controller.numberOfRows(in: controller.usageTableView), 1)
-        XCTAssertTrue(controller.usageSummaryLabel.stringValue.contains("500"))
+        XCTAssertEqual(controller.kpiStrip.cards[0].valueText, "580")
+        XCTAssertTrue(controller.kpiStrip.cards[1].valueText.contains("500"))
 
         // Close window (hidden) -> adding new data and firing collector.onChange must NOT trigger reload while hidden.
         controller.window?.close()
