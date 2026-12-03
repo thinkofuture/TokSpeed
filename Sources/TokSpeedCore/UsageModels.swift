@@ -59,12 +59,137 @@ struct UsageBucket: Equatable {
     }
 }
 
-struct UsageQuery {
+struct UsageQuery: Equatable {
     var sources: Set<SourceMode>?
     var from: Date?
     /// Exclusive upper bound.
     var to: Date?
     var model: String?
+}
+
+enum SortDirection: String, Equatable {
+    case ascending
+    case descending
+}
+
+struct HistoryPageRequest: Equatable {
+    var limit: Int = 200
+    var offset: Int = 0
+}
+
+struct HistoryPageResult<Item: Equatable>: Equatable {
+    let items: [Item]
+    let offset: Int
+    let limit: Int
+    let hasMore: Bool
+}
+
+struct UsageSummary: Equatable {
+    static let empty = UsageSummary(
+        count: 0,
+        input: nil,
+        inputReportedCount: 0,
+        cachedInput: nil,
+        cachedReportedCount: 0,
+        output: 0,
+        reasoning: 0,
+        total: 0,
+        cacheRateNumerator: 0,
+        cacheRateDenominator: 0,
+        cacheRateRowCount: 0,
+        reasoningRateNumerator: 0,
+        reasoningRateDenominator: 0,
+        reasoningPositiveRowCount: 0
+    )
+
+    let count: Int
+    let input: Int64?
+    let inputReportedCount: Int
+    let cachedInput: Int64?
+    let cachedReportedCount: Int
+    let output: Int64
+    let reasoning: Int64
+    let total: Int64
+    let cacheRateNumerator: Int64
+    let cacheRateDenominator: Int64
+    let cacheRateRowCount: Int
+    let reasoningRateNumerator: Int64
+    let reasoningRateDenominator: Int64
+    let reasoningPositiveRowCount: Int
+
+    var cacheHitRate: Double? {
+        guard cacheRateRowCount > 0, cacheRateDenominator > 0 else { return nil }
+        return min(1, max(0, Double(cacheRateNumerator) / Double(cacheRateDenominator)))
+    }
+
+    var reasoningRate: Double? {
+        guard (reasoningPositiveRowCount > 0 || reasoning > 0), reasoningRateDenominator > 0 else { return nil }
+        return min(1, max(0, Double(reasoningRateNumerator) / Double(reasoningRateDenominator)))
+    }
+}
+
+struct UsageDailyPoint: Equatable {
+    let day: Date
+    let dayKey: String
+    let input: Int64?
+    let cachedInput: Int64?
+    let output: Int64
+    let reasoning: Int64
+    let total: Int64
+    let count: Int
+}
+
+enum UsageDailyGroupBy: String, CaseIterable, Equatable {
+    case day
+    case source
+    case model
+}
+
+struct UsageDailySeriesPoint: Equatable {
+    let day: Date
+    let dayKey: String
+    let source: SourceMode?
+    let model: String?
+    let input: Int64?
+    let cachedInput: Int64?
+    let output: Int64
+    let reasoning: Int64
+    let total: Int64
+    let count: Int
+}
+
+struct UsageSourceSummary: Equatable {
+    let source: SourceMode
+    let input: Int64?
+    let cachedInput: Int64?
+    let output: Int64
+    let reasoning: Int64
+    let total: Int64
+    let count: Int
+    let cacheRateNumerator: Int64
+    let cacheRateDenominator: Int64
+    let cacheRateRowCount: Int
+
+    var cacheHitRate: Double? {
+        guard cacheRateRowCount > 0, cacheRateDenominator > 0 else { return nil }
+        return min(1, max(0, Double(cacheRateNumerator) / Double(cacheRateDenominator)))
+    }
+}
+
+enum UsageSortColumn: String, CaseIterable, Equatable {
+    case time
+    case source
+    case model
+    case input
+    case cached
+    case output
+    case reasoning
+    case total
+}
+
+struct UsageSort: Equatable {
+    var column: UsageSortColumn = .time
+    var direction: SortDirection = .descending
 }
 
 struct UsageStats {

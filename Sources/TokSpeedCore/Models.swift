@@ -270,6 +270,20 @@ enum Fmt {
         f.numberStyle = .decimal
         return f
     }()
+    private static let compactFormatter: NumberFormatter = {
+        let f = NumberFormatter()
+        f.numberStyle = .decimal
+        f.usesGroupingSeparator = false
+        f.minimumFractionDigits = 0
+        f.maximumFractionDigits = 1
+        f.roundingMode = .halfUp
+        return f
+    }()
+    private static let byteFormatter: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        return f
+    }()
     private static let clockFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
@@ -285,10 +299,98 @@ enum Fmt {
         return integerFormatter.string(from: NSNumber(value: v)) ?? "\(v)"
     }
 
+    static func compact(_ v: Int64, locale: Locale = Locale(identifier: L10n.language)) -> String {
+        compact(Double(v), locale: locale)
+    }
+
+    static func compact(_ v: Double, locale: Locale = Locale(identifier: L10n.language)) -> String {
+        guard v.isFinite else { return "—" }
+        let negative = v < 0
+        let absVal = abs(v)
+        let prefix = negative ? "-" : ""
+
+        if absVal < 1_000 {
+            let rounded = absVal.rounded(.toNearestOrAwayFromZero)
+            if rounded == 0 { return "0" }
+            if rounded >= 1_000 { return "\(prefix)1K" }
+            return "\(prefix)\(Int64(rounded))"
+        }
+
+        let suffixes = ["K", "M", "B", "T"]
+        let scales: [Double] = [1e3, 1e6, 1e9, 1e12]
+        var index: Int
+        if absVal < 1e6 { index = 0 }
+        else if absVal < 1e9 { index = 1 }
+        else if absVal < 1e12 { index = 2 }
+        else { index = 3 }
+
+        let scaled = absVal / scales[index]
+        if scaled < 100 {
+            let tenths = (absVal / (scales[index] / 10)).rounded(.toNearestOrAwayFromZero)
+            if tenths >= 1_000 {
+                return "\(prefix)100\(suffixes[index])"
+            }
+            let tenthsInt = Int64(tenths)
+            if tenthsInt % 10 == 0 {
+                return "\(prefix)\(tenthsInt / 10)\(suffixes[index])"
+            }
+            let formatted = formatCompactNumber(Double(tenthsInt) / 10.0, maxFractionDigits: 1, locale: locale)
+            return "\(prefix)\(formatted)\(suffixes[index])"
+        }
+
+        let whole = scaled.rounded(.toNearestOrAwayFromZero)
+        if whole >= 1_000 && index + 1 < suffixes.count {
+            return "\(prefix)1\(suffixes[index + 1])"
+        }
+        let formatted = formatCompactNumber(whole, maxFractionDigits: 0, locale: locale)
+        return "\(prefix)\(formatted)\(suffixes[index])"
+    }
+
+    static func percent(_ ratio: Double, locale: Locale = Locale(identifier: L10n.language)) -> String {
+        guard ratio.isFinite else { return "—" }
+        let percentValue = ratio * 100.0
+        guard percentValue.isFinite else { return "—" }
+        let negative = percentValue < 0
+        let absPercent = abs(percentValue)
+        let scaledTenths = absPercent * 10.0
+        if scaledTenths.isFinite {
+            let tenths = scaledTenths.rounded(.toNearestOrAwayFromZero)
+            if tenths == 0 { return "0%" }
+            let prefix = negative ? "-" : ""
+            if tenths < Double(Int64.max) {
+                let tenthsInt = Int64(tenths)
+                if tenthsInt % 10 == 0 {
+                    return "\(prefix)\(tenthsInt / 10)%"
+                }
+                let formatted = formatCompactNumber(Double(tenthsInt) / 10.0, maxFractionDigits: 1, locale: locale)
+                return "\(prefix)\(formatted)%"
+            }
+            let formatted = formatCompactNumber(tenths / 10.0, maxFractionDigits: 0, locale: locale)
+            return "\(prefix)\(formatted)%"
+        }
+        let prefix = negative ? "-" : ""
+        let formatted = formatCompactNumber(absPercent, maxFractionDigits: 0, locale: locale)
+        return "\(prefix)\(formatted)%"
+    }
+
+    static func bytes(_ count: Int64) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return byteFormatter.string(fromByteCount: count)
+    }
+
     static func clock(_ d: Date) -> String {
         lock.lock()
         defer { lock.unlock() }
         return clockFormatter.string(from: d)
+    }
+
+    private static func formatCompactNumber(_ value: Double, maxFractionDigits: Int, locale: Locale) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        compactFormatter.locale = locale
+        compactFormatter.maximumFractionDigits = maxFractionDigits
+        return compactFormatter.string(from: NSNumber(value: value)) ?? String(format: "%.\(maxFractionDigits)f", value)
     }
 }
 

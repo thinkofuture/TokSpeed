@@ -105,7 +105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.historyStore = store
         let collector = usageCollector ?? UsageCollector(store: store)
         self.usageCollector = collector
-        self.persistedSampleKeys = store.allSpeedSampleKeys()
+        self.persistedSampleKeys = []
         super.init()
         collector.onChange = { [weak self] in
             guard let controller = self?.historyController, controller.window?.isVisible == true else { return }
@@ -309,9 +309,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // The in-memory key set avoids rewriting old samples on every tick.
         let candidates = ToolOrder.popular.compactMap { readers[$0] }
             .flatMap { $0.completedSpeedSamples(now: now) }
-            .filter { !persistedSampleKeys.contains($0.source.rawValue + ":" + $0.sampleID) }
-        if !candidates.isEmpty, historyStore.saveSpeedSamples(candidates) > 0 {
-            persistedSampleKeys.formUnion(candidates.map { $0.source.rawValue + ":" + $0.sampleID })
+            .filter { $0.isValid && !persistedSampleKeys.contains($0.source.rawValue + ":" + $0.sampleID) }
+        if !candidates.isEmpty {
+            let result = historyStore.saveSpeedSamplesCommit(candidates)
+            if result.committed {
+                persistedSampleKeys.formUnion(candidates.map { $0.source.rawValue + ":" + $0.sampleID })
+            }
         }
 
         if slowDue {
@@ -532,7 +535,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             controller.reload()
             return controller
         }
-        let controller = HistoryWindowController(store: historyStore)
+        let controller = HistoryWindowController(
+            store: historyStore,
+            installedSourcesProvider: { [weak self] in self?.installedSources ?? [] }
+        )
         historyController = controller
         return controller
     }
