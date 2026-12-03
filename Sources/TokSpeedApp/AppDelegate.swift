@@ -19,6 +19,12 @@ struct AppSnapshot {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    struct ActiveStatusEntry: Equatable {
+        let source: SourceMode
+        let speed: Double?
+        let elapsed: Double
+    }
+
     private struct StatusRenderKey: Equatable {
         let source: SourceMode
         let active: Bool
@@ -64,12 +70,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var currentSymbol = "-"
     private weak var speedPanel: SpeedPanelView?
     private weak var panelMenuItem: NSMenuItem?
+    private weak var footerMenuItem: NSMenuItem?
+    private weak var footerView: PanelFooterView?
     private var settingsController: SettingsWindowController?
     private var historyController: HistoryWindowController?
+    private var diagnosticsController: DiagnosticsWindowController?
     private let historyStore: HistoryStore
     private let usageCollector: UsageCollector
     private var persistedSampleKeys: Set<String>
     private var launchAtLoginOverride: Bool?
+    private(set) var todayUsageTotal: TodayUsageTotal?
+    private var lastTodayUsageRefresh = Date.distantPast
+    private var isRefreshingTodayUsage = false
 
     var settingsState: SettingsState {
         let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
@@ -87,7 +99,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             cursorHookStatus: latestSnapshot.cursorHookStatus,
             hermesInstalled: installedSources.contains(.hermes),
             hermesPluginStatus: latestSnapshot.hermesPluginStatus,
-            versionText: version
+            versionText: version,
+            showIdleTodayTokens: showIdleTodayTokens,
+            showConcurrentActiveCount: showConcurrentActiveCount
         )
     }
 
@@ -108,8 +122,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.persistedSampleKeys = []
         super.init()
         collector.onChange = { [weak self] in
-            guard let controller = self?.historyController, controller.window?.isVisible == true else { return }
-            controller.reload()
+            guard let self else { return }
+            self.refreshTodayUsage(force: true)
+            if let controller = self.historyController, controller.window?.isVisible == true {
+                controller.reload()
+            }
+            if let diagnostics = self.diagnosticsController, diagnostics.window?.isVisible == true {
+                diagnostics.refreshAsync()
+            }
         }
     }
 
@@ -132,6 +152,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var panelLayout: PanelLayout {
         get { PanelLayout(rawValue: defaults.string(forKey: "panelLayout") ?? "") ?? .chart }
         set { defaults.set(newValue.rawValue, forKey: "panelLayout") }
+    }
+
+    var showIdleTodayTokens: Bool {
+        get { defaults.bool(forKey: "showIdleTodayTokens") }
+        set { defaults.set(newValue, forKey: "showIdleTodayTokens") }
+    }
+
+    var showConcurrentActiveCount: Bool {
+        get { defaults.bool(forKey: "showConcurrentActiveCount") }
+        set { defaults.set(newValue, forKey: "showConcurrentActiveCount") }
     }
 
     var hiddenSources: Set<SourceMode> {
@@ -177,6 +207,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return Self.preferredSource(mode: effectiveMode, activity: activity)
     }
 
+    var activeSources: [SourceMode] {
+        toolOrder.filter { latestSnapshot.snapshots[$0]?.inFlightStart != nil }
+    }
+
+    private func otherActiveEntries(excluding primary: SourceMode, now: Date) -> [ActiveStatusEntry] {
+        toolOrder.compactMap { source in
+            guard source != primary,
+                  let snap = latestSnapshot.snapshots[source],
+                  let start = snap.inFlightStart else { return nil }
+            return ActiveStatusEntry(
+                source: source,
+                speed: snap.liveSpeed,
+                elapsed: max(0, now.timeIntervalSince(start))
+            )
+        }
+    }
+
     func applicationDidFinishLaunching(_ note: Notification) {
         NSApp.setActivationPolicy(.accessory)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -191,6 +238,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         registerPowerObservers()
         startTimer()
         scheduleRefresh(forceScan: true)
+        refreshTodayUsage(force: true)
 
         if selftest {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { self.report() }
@@ -239,13 +287,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         isSleeping = false
         startTimer()
         scheduleRefresh(forceScan: true)
+        refreshTodayUsage(force: true)
     }
 
     private func tick() {
         guard !isSleeping else { return }
         scheduleRefresh(forceScan: false)
+        refreshTodayUsage(force: false)
         // Update elapsed seconds smoothly even while waiting for a poll cycle.
         updateTitle()
+    }
+
+    func refreshTodayUsage(force: Bool = false, now: Date = Date(), completion: ((TodayUsageTotal) -> Void)? = nil) {
+        if !force {
+            guard !isRefreshingTodayUsage, now.timeIntervalSince(lastTodayUsageRefresh) >= 15 else { return }
+        }
+        isRefreshingTodayUsage = true
+        historyStore.readAsync(deliverOn: .main, { store in
+            store.todayUsageTotal(now: now)
+        }, completion: { [weak self] total in
+            guard let self else { return }
+            self.isRefreshingTodayUsage = false
+            self.lastTodayUsageRefresh = Date()
+            let changed = self.todayUsageTotal != total
+            self.todayUsageTotal = total
+            if changed {
+                self.updateTitle()
+                self.updateFooterView()
+            }
+            completion?(total)
+        })
+    }
+
+    private func updateFooterView() {
+        guard let footerView else { return }
+        footerView.update(layout: panelLayout, todayUsage: todayUsageTotal)
+        if let footerMenuItem, let menu = footerMenuItem.menu {
+            menu.itemChanged(footerMenuItem)
+        }
     }
 
     func scheduleRefresh(forceScan: Bool = false) {
@@ -343,6 +422,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             updateSpeedPanel()
         }
         settingsController?.update(settingsState)
+        if let diagnostics = diagnosticsController, diagnostics.window?.isVisible == true {
+            diagnostics.updateLivePayload(buildDiagnosticsLivePayload())
+        }
     }
 
     private func report() {
@@ -385,26 +467,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return now.timeIntervalSince(start)
     }
 
-    func updateTitle(now: Date = Date()) {
-        renderStatus(source: activeSource, active: generating, speed: liveSpeed(), elapsed: max(0, turnElapsed(now: now) ?? 0))
+    private static func activeTooltipLine(source: SourceMode, speed: Double?, elapsed: Double) -> String {
+        if source == .antigravity, let valid = StatusDisplay.validSpeed(speed) {
+            return L10n.text("%@: latest recorded model call, %@ tok/s", source.label, Fmt.tps(valid))
+        } else if let valid = StatusDisplay.validSpeed(speed) {
+            return L10n.text("%@: %@ tok/s this turn (%d s elapsed)", source.label, Fmt.tps(valid), Int(elapsed))
+        } else {
+            return L10n.text("%@ is generating (%d s elapsed)", source.label, Int(elapsed))
+        }
     }
 
-    func renderStatus(source: SourceMode, active: Bool, speed: Double?, elapsed: Double) {
+    func updateTitle(now: Date = Date()) {
+        let primary = activeSource
+        renderStatus(
+            source: primary,
+            active: generating,
+            speed: liveSpeed(),
+            elapsed: max(0, turnElapsed(now: now) ?? 0),
+            otherActive: otherActiveEntries(excluding: primary, now: now)
+        )
+    }
+
+    func renderStatus(source: SourceMode,
+                      active: Bool,
+                      speed: Double?,
+                      elapsed: Double,
+                      otherActive: [ActiveStatusEntry] = []) {
         guard let button = statusItem?.button else { return }
-        let titleText = display.title(active: active, speed: speed, elapsed: elapsed)
+        let baseTitle = display.title(active: active, speed: speed, elapsed: elapsed)
+        let titleText: String
+        if !active {
+            if showIdleTodayTokens, display != .iconOnly, let usage = todayUsageTotal, usage.total > 0 {
+                titleText = Fmt.compact(usage.total)
+            } else {
+                titleText = ""
+            }
+        } else if showConcurrentActiveCount, display != .iconOnly, !baseTitle.isEmpty, !otherActive.isEmpty {
+            titleText = "\(baseTitle) +\(otherActive.count)"
+        } else {
+            titleText = baseTitle
+        }
+
         let toolTipText: String
         if source == .auto {
-            toolTipText = installedSources.isEmpty
+            var lines = [installedSources.isEmpty
                 ? L10n.text("No tools installed")
-                : L10n.text("All tools hidden")
+                : L10n.text("All tools hidden")]
+            if let usage = todayUsageTotal, usage.total > 0 {
+                lines.append(L10n.text("Today’s tokens: %@", Fmt.int(usage.total)))
+            }
+            toolTipText = lines.joined(separator: "\n")
         } else if !active {
-            toolTipText = L10n.text("%@ is idle. Open the menu for speed history.", source.label)
-        } else if source == .antigravity, let valid = StatusDisplay.validSpeed(speed) {
-            toolTipText = L10n.text("%@: latest recorded model call, %@ tok/s", source.label, Fmt.tps(valid))
-        } else if let valid = StatusDisplay.validSpeed(speed) {
-            toolTipText = L10n.text("%@: %@ tok/s this turn (%d s elapsed)", source.label, Fmt.tps(valid), Int(elapsed))
+            var lines = [L10n.text("%@ is idle. Open the menu for speed history.", source.label)]
+            for entry in otherActive {
+                lines.append(Self.activeTooltipLine(source: entry.source, speed: entry.speed, elapsed: entry.elapsed))
+            }
+            if let usage = todayUsageTotal, usage.total > 0 {
+                lines.append(L10n.text("Today’s tokens: %@", Fmt.int(usage.total)))
+            }
+            toolTipText = lines.joined(separator: "\n")
         } else {
-            toolTipText = L10n.text("%@ is generating (%d s elapsed)", source.label, Int(elapsed))
+            var lines = [Self.activeTooltipLine(source: source, speed: speed, elapsed: elapsed)]
+            for entry in otherActive {
+                lines.append(Self.activeTooltipLine(source: entry.source, speed: entry.speed, elapsed: entry.elapsed))
+            }
+            toolTipText = lines.joined(separator: "\n")
         }
 
         let key = StatusRenderKey(source: source, active: active, display: display, title: titleText, toolTip: toolTipText)
@@ -435,6 +562,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         isMenuOpen = true
         rebuildMenu(menu)
         scheduleRefresh()
+        refreshTodayUsage(force: true)
     }
 
     func menuDidClose(_ menu: NSMenu) {
@@ -463,7 +591,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         renderPanel(panel)
         let settings = NSMenuItem(title: L10n.text("Settings") + "…", action: #selector(showSettings(_:)), keyEquivalent: ",")
         settings.target = self
-        let history = NSMenuItem(title: L10n.text("History"), action: #selector(showHistory(_:)), keyEquivalent: "")
+        let history = NSMenuItem(title: L10n.text("History"), action: #selector(showHistory(_:)), keyEquivalent: "y")
+        history.keyEquivalentModifierMask = [.command]
         history.target = self
         let quit = NSMenuItem(title: L10n.text("Quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
@@ -474,8 +603,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(action)
         }
         let footer = header("")
-        footer.view = PanelFooterView(history: history, settings: settings, quit: quit, layout: panelLayout)
+        let footerPanel = PanelFooterView(
+            history: history,
+            settings: settings,
+            quit: quit,
+            layout: panelLayout,
+            todayUsage: todayUsageTotal,
+            onOpenTodayUsage: { [weak self] in
+                self?.showHistory(page: .usage, range: .today)
+            },
+            onToggleLayout: { [weak self, weak menu] in
+                self?.togglePanelLayout(in: menu)
+            }
+        )
+        footer.view = footerPanel
+        footerMenuItem = footer
+        footerView = footerPanel
         menu.addItem(footer)
+    }
+
+    func togglePanelLayout(in menu: NSMenu? = nil) {
+        panelLayout = (panelLayout == .chart) ? .classic : .chart
+        applyPanelLayoutChange(in: menu)
+    }
+
+    private func applyPanelLayoutChange(in menu: NSMenu? = nil) {
+        let targetMenu = menu ?? (isMenuOpen ? statusItem?.menu : nil)
+        if let targetMenu, let pItem = panelMenuItem, targetMenu.items.contains(pItem) {
+            let panel = SpeedPanelView(sources: toolOrder, layout: panelLayout)
+            panel.onHeightChange = { [weak targetMenu, weak pItem] in
+                guard let targetMenu, let pItem else { return }
+                targetMenu.itemChanged(pItem)
+            }
+            pItem.view = panel
+            speedPanel = panel
+            configureReordering(in: targetMenu)
+            renderPanel(panel)
+            targetMenu.itemChanged(pItem)
+            if let fItem = footerMenuItem, let fView = footerView, targetMenu.items.contains(fItem) {
+                fView.update(layout: panelLayout, todayUsage: todayUsageTotal)
+                targetMenu.itemChanged(fItem)
+            }
+        }
+        settingsChanged()
     }
 
     func prepareSettings() -> SettingsWindowController {
@@ -494,10 +664,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         controller.onLayout = { [weak self] layout in
             self?.panelLayout = layout
-            self?.settingsChanged()
+            self?.applyPanelLayoutChange()
         }
         controller.onLaunchAtLogin = { [weak self] enabled in
             self?.setLaunchAtLogin(enabled)
+        }
+        controller.onShowIdleTodayTokens = { [weak self] enabled in
+            self?.showIdleTodayTokens = enabled
+            self?.settingsChanged()
+        }
+        controller.onShowConcurrentActiveCount = { [weak self] enabled in
+            self?.showConcurrentActiveCount = enabled
+            self?.settingsChanged()
         }
         controller.onToggleTool = { [weak self] source, visible in
             self?.setToolVisible(source, visible: visible)
@@ -530,9 +708,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         controller.window?.makeKeyAndOrderFront(sender)
     }
 
-    func prepareHistory() -> HistoryWindowController {
+    private func ensureHistoryController() -> HistoryWindowController {
         if let controller = historyController {
-            controller.reload()
             return controller
         }
         let controller = HistoryWindowController(
@@ -543,12 +720,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return controller
     }
 
-    @objc private func showHistory(_ sender: Any?) {
+    func prepareHistory() -> HistoryWindowController {
+        if let controller = historyController {
+            controller.reload()
+            return controller
+        }
+        return ensureHistoryController()
+    }
+
+    func showHistory(page: HistoryPage? = nil,
+                     range: HistoryRange? = nil,
+                     source: SourceMode? = nil,
+                     sender: Any? = nil) {
         scheduleRefresh(forceScan: true)
-        let controller = prepareHistory()
-        NSApp.activate(ignoringOtherApps: true)
-        controller.showWindow(sender)
-        controller.window?.makeKeyAndOrderFront(sender)
+        let controller = ensureHistoryController()
+        controller.open(page: page, range: range, source: source, sender: sender)
+    }
+
+    @objc private func showHistory(_ sender: Any?) {
+        showHistory(page: nil, range: nil, source: nil, sender: sender)
     }
 
     private func settingsChanged() {
@@ -629,19 +819,107 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scheduleRefresh(forceScan: true)
     }
 
-    private func showDiagnostics() {
-        let lines = diagnosticsReportLines()
-        let report = lines.joined(separator: "\n")
-        let alert = NSAlert()
-        alert.messageText = L10n.text("Diagnostics")
-        alert.informativeText = report
-        alert.addButton(withTitle: L10n.text("OK"))
-        alert.addButton(withTitle: L10n.text("Copy"))
-        let response = alert.runModal()
-        if response == .alertSecondButtonReturn {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(report, forType: .string)
+    func prepareDiagnostics(revealInFinder: ((URL) -> Void)? = nil,
+                            copyToPasteboard: ((String) -> Void)? = nil) -> DiagnosticsWindowController {
+        if let controller = diagnosticsController {
+            controller.refreshAsync()
+            return controller
         }
+        let controller = DiagnosticsWindowController(
+            store: historyStore,
+            collector: usageCollector,
+            liveDataProvider: { [weak self] in
+                self?.buildDiagnosticsLivePayload()
+                    ?? DiagnosticsLivePayload(sources: [], integrations: [], reportLines: [])
+            },
+            onForceSpeedScan: { [weak self] in
+                self?.scheduleRefresh(forceScan: true)
+            },
+            revealInFinder: revealInFinder,
+            copyToPasteboard: copyToPasteboard
+        )
+        diagnosticsController = controller
+        controller.refreshAsync()
+        return controller
+    }
+
+    func showDiagnostics(_ sender: Any? = nil) {
+        scheduleRefresh(forceScan: true)
+        let controller = prepareDiagnostics()
+        controller.open(sender: sender)
+    }
+
+    private func buildDiagnosticsLivePayload() -> DiagnosticsLivePayload {
+        var sources: [DiagnosticsLiveSource] = []
+        for source in installedToolOrder {
+            let isHidden = hiddenSources.contains(source)
+            if let diag = latestSnapshot.snapshots[source]?.diagnostic {
+                sources.append(DiagnosticsLiveSource(
+                    source: source,
+                    isHidden: isHidden,
+                    status: diag.status,
+                    path: diag.path,
+                    sampleCount: diag.sampleCount
+                ))
+            } else {
+                sources.append(DiagnosticsLiveSource(
+                    source: source,
+                    isHidden: isHidden,
+                    status: L10n.text("Pending"),
+                    path: "",
+                    sampleCount: 0
+                ))
+            }
+        }
+        var integrations: [DiagnosticsIntegrationItem] = []
+        if installedSources.contains(.cursor) || latestSnapshot.cursorHookStatus != .notInstalled {
+            integrations.append(DiagnosticsIntegrationItem(
+                name: L10n.text("Cursor hook"),
+                status: Self.cursorHookStatusLabel(latestSnapshot.cursorHookStatus),
+                detail: Self.cursorHookDetail(latestSnapshot.cursorHookStatus)
+            ))
+        }
+        if installedSources.contains(.hermes) || latestSnapshot.hermesPluginStatus != .notInstalled {
+            integrations.append(DiagnosticsIntegrationItem(
+                name: L10n.text("Hermes plugin"),
+                status: Self.hermesPluginStatusLabel(latestSnapshot.hermesPluginStatus),
+                detail: Self.hermesPluginDetail(latestSnapshot.hermesPluginStatus)
+            ))
+        }
+        return DiagnosticsLivePayload(
+            sources: sources,
+            integrations: integrations,
+            reportLines: diagnosticsReportLines()
+        )
+    }
+
+    private static func cursorHookStatusLabel(_ status: CursorHookInstaller.HookStatus) -> String {
+        switch status {
+        case .notInstalled: return L10n.text("Not installed")
+        case .installed: return L10n.text("Enabled")
+        case .outdatedPath: return L10n.text("Update needed")
+        case .error: return L10n.text("Error")
+        }
+    }
+
+    private static func cursorHookDetail(_ status: CursorHookInstaller.HookStatus) -> String? {
+        if case .error(let message) = status { return message }
+        return nil
+    }
+
+    private static func hermesPluginStatusLabel(_ status: HermesPluginInstaller.PluginStatus) -> String {
+        switch status {
+        case .notInstalled: return L10n.text("Not installed")
+        case .installed: return L10n.text("Installed")
+        case .outdated: return L10n.text("Update available")
+        case .conflict: return L10n.text("Conflict")
+        case .missingResources: return L10n.text("Error")
+        }
+    }
+
+    private static func hermesPluginDetail(_ status: HermesPluginInstaller.PluginStatus) -> String? {
+        if case .conflict(let path) = status { return path }
+        return nil
     }
 
     func diagnosticsReportLines() -> [String] {
@@ -663,6 +941,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if lines.isEmpty {
             lines.append(L10n.text("No tools installed"))
+        }
+        lines.append("\(L10n.text("Database")): \(historyStore.path)")
+        if let today = todayUsageTotal {
+            lines.append(L10n.text("Today’s tokens: %@", Fmt.int(today.total)))
+        }
+        let collectorStatus = usageCollector.statusSnapshot()
+        let collectorState = collectorStatus.isRunning ? L10n.text("Running") : L10n.text("Idle")
+        if let completed = collectorStatus.lastCompletedAt {
+            lines.append("\(L10n.text("Collector")): \(collectorState) · \(L10n.text("Last scan: %@", Fmt.clock(completed)))")
+        } else {
+            lines.append("\(L10n.text("Collector")): \(collectorState) · \(L10n.text("Not scanned yet"))")
         }
         return lines
     }
@@ -769,7 +1058,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lastStatusKey = nil
         lastStatusSymbol = nil
     }
+    func setTodayUsageForTesting(_ usage: TodayUsageTotal?) {
+        todayUsageTotal = usage
+        updateTitle()
+        updateFooterView()
+    }
     var testSettingsController: SettingsWindowController? { settingsController }
     var testHistoryController: HistoryWindowController? { historyController }
+    var testDiagnosticsController: DiagnosticsWindowController? { diagnosticsController }
     var testTimerIsActive: Bool { timer != nil && !isSleeping }
 }
