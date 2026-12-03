@@ -25,6 +25,8 @@ struct SettingsState: Equatable {
     var hermesInstalled: Bool = false
     var hermesPluginStatus: HermesPluginInstaller.PluginStatus = .notInstalled
     var versionText: String = ""
+    var showIdleTodayTokens: Bool = false
+    var showConcurrentActiveCount: Bool = false
 
     init(sources: [SourceMode],
          visibleSources: [SourceMode]? = nil,
@@ -38,7 +40,9 @@ struct SettingsState: Equatable {
          cursorHookStatus: CursorHookInstaller.HookStatus = .notInstalled,
          hermesInstalled: Bool = false,
          hermesPluginStatus: HermesPluginInstaller.PluginStatus = .notInstalled,
-         versionText: String = "") {
+         versionText: String = "",
+         showIdleTodayTokens: Bool = false,
+         showConcurrentActiveCount: Bool = false) {
         self.sources = sources
         self.visibleSources = visibleSources ?? sources.filter { !hiddenSources.contains($0) }
         self.hiddenSources = hiddenSources
@@ -52,6 +56,8 @@ struct SettingsState: Equatable {
         self.hermesInstalled = hermesInstalled
         self.hermesPluginStatus = hermesPluginStatus
         self.versionText = versionText
+        self.showIdleTodayTokens = showIdleTodayTokens
+        self.showConcurrentActiveCount = showConcurrentActiveCount
     }
 }
 
@@ -60,6 +66,8 @@ final class SettingsWindowController: NSWindowController {
     let displayPopup = NSPopUpButton()
     let layoutPopup = NSPopUpButton()
     let launchAtLoginCheckbox = NSButton(checkboxWithTitle: L10n.text("Launch at login"), target: nil, action: nil)
+    let idleTodayTokensCheckbox = NSButton(checkboxWithTitle: L10n.text("Show today’s tokens when idle"), target: nil, action: nil)
+    let concurrentActiveCheckbox = NSButton(checkboxWithTitle: L10n.text("Show indicator for multiple active tools"), target: nil, action: nil)
     let resetOrderButton = NSButton(title: L10n.text("Reset order"), target: nil, action: nil)
     let cursorStatusLabel = NSTextField(labelWithString: "")
     let cursorActionButton = NSButton(title: L10n.text("Enable"), target: nil, action: nil)
@@ -87,6 +95,8 @@ final class SettingsWindowController: NSWindowController {
     var onDisplay: ((StatusDisplay) -> Void)?
     var onLayout: ((PanelLayout) -> Void)?
     var onLaunchAtLogin: ((Bool) -> Void)?
+    var onShowIdleTodayTokens: ((Bool) -> Void)?
+    var onShowConcurrentActiveCount: ((Bool) -> Void)?
     var onToggleTool: ((SourceMode, Bool) -> Void)?
     var onResetOrder: (() -> Void)?
     var onCursorHookAction: (() -> Void)?
@@ -129,10 +139,22 @@ final class SettingsWindowController: NSWindowController {
 
         launchAtLoginCheckbox.target = self
         launchAtLoginCheckbox.action = #selector(toggleLaunchAtLogin(_:))
-        let loginRow = NSStackView(views: [NSView(), launchAtLoginCheckbox])
+        idleTodayTokensCheckbox.target = self
+        idleTodayTokensCheckbox.action = #selector(toggleIdleTodayTokens(_:))
+        concurrentActiveCheckbox.target = self
+        concurrentActiveCheckbox.action = #selector(toggleConcurrentActive(_:))
+
+        let checkboxesColumn = NSStackView(views: [launchAtLoginCheckbox, idleTodayTokensCheckbox, concurrentActiveCheckbox])
+        checkboxesColumn.orientation = .vertical
+        checkboxesColumn.alignment = .leading
+        checkboxesColumn.spacing = 8
+
+        let optionsSpacer = NSView()
+        let loginRow = NSStackView(views: [optionsSpacer, checkboxesColumn])
         loginRow.orientation = .horizontal
-        loginRow.alignment = .centerY
-        loginRow.views.first?.widthAnchor.constraint(equalToConstant: generalGrid.column(at: 0).width + generalGrid.columnSpacing).isActive = true
+        loginRow.alignment = .top
+        loginRow.spacing = 0
+        optionsSpacer.widthAnchor.constraint(equalToConstant: generalGrid.column(at: 0).width + generalGrid.columnSpacing).isActive = true
 
         toolsSeparator.boxType = .separator
         integrationsSeparator.boxType = .separator
@@ -237,7 +259,7 @@ final class SettingsWindowController: NSWindowController {
         let root = window.contentView!
         root.addSubview(rootStack)
         NSLayoutConstraint.activate([
-            root.widthAnchor.constraint(greaterThanOrEqualToConstant: 480),
+            root.widthAnchor.constraint(greaterThanOrEqualToConstant: 500),
             rootStack.topAnchor.constraint(equalTo: root.topAnchor, constant: 20),
             rootStack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
             rootStack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -22),
@@ -274,6 +296,12 @@ final class SettingsWindowController: NSWindowController {
         launchAtLoginCheckbox.toolTip = next.launchAtLoginAvailable
             ? nil
             : L10n.text("Install TokSpeed.app to enable Launch at login.")
+
+        let iconOnlyHint = next.display == .iconOnly ? L10n.text("Hidden while Display is set to Icon only.") : nil
+        idleTodayTokensCheckbox.state = next.showIdleTodayTokens ? .on : .off
+        idleTodayTokensCheckbox.toolTip = iconOnlyHint
+        concurrentActiveCheckbox.state = next.showConcurrentActiveCount ? .on : .off
+        concurrentActiveCheckbox.toolTip = iconOnlyHint
 
         if oldSources != next.sources {
             rebuildToolCheckboxes(sources: next.sources)
@@ -409,6 +437,14 @@ final class SettingsWindowController: NSWindowController {
 
     @objc private func toggleLaunchAtLogin(_ sender: NSButton) {
         onLaunchAtLogin?(sender.state == .on)
+    }
+
+    @objc private func toggleIdleTodayTokens(_ sender: NSButton) {
+        onShowIdleTodayTokens?(sender.state == .on)
+    }
+
+    @objc private func toggleConcurrentActive(_ sender: NSButton) {
+        onShowConcurrentActiveCount?(sender.state == .on)
     }
 
     @objc private func toggleTool(_ sender: NSButton) {

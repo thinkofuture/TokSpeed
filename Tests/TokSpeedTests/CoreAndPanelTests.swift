@@ -272,33 +272,38 @@ func testMenuPreferences(delegate: AppDelegate, defaults: UserDefaults) {
     defer { NSStatusBar.system.removeStatusItem(statusItem) }
     let menu = NSMenu()
     func openMenu() { delegate.rebuildMenu(menu) }
-    func verifyQuitPlacement() -> [NSButton] {
+    func verifyQuitPlacement() -> PanelFooterView {
         let quit = menu.items.first { $0.title == L10n.text("Quit") }!
         precondition(quit.action == #selector(NSApplication.terminate(_:)) && quit.submenu == nil)
         precondition(quit.target === NSApp && quit.keyEquivalent == "q" && quit.isHidden && quit.allowsKeyEquivalentWhenHidden)
         precondition(!menu.items.contains(where: \.isSeparatorItem))
         let footer = menu.items.last!.view as! PanelFooterView
-        let buttons = footer.subviews.compactMap { $0 as? NSButton }
-        precondition(buttons.count == 3 && buttons.allSatisfy { $0.title.isEmpty && $0.image != nil && $0.imagePosition == .imageOnly })
+        let buttons = footer.actionButtons
+        precondition(buttons.count == 4 && buttons.allSatisfy { $0.title.isEmpty && $0.image != nil && $0.imagePosition == .imageOnly })
+        precondition(footer.todayUsageButton.frame.minX == PanelStyle.inset &&
+            footer.todayUsageButton.frame.maxX < buttons[0].frame.minX)
         precondition(buttons[0].frame.minX > footer.bounds.midX &&
             buttons[0].frame.maxX < buttons[1].frame.minX &&
             buttons[1].frame.maxX < buttons[2].frame.minX &&
-            buttons[2].frame.maxX == footer.bounds.maxX - PanelStyle.inset)
+            buttons[2].frame.maxX < buttons[3].frame.minX &&
+            buttons[3].frame.maxX == footer.bounds.maxX - PanelStyle.inset)
         let expectedTopPadding = PanelFooterView.topPadding(for: delegate.panelLayout)
         precondition(buttons.allSatisfy { footer.bounds.maxY - $0.frame.maxY == expectedTopPadding })
-        return buttons
+        precondition(footer.bounds.maxY - footer.todayUsageButton.frame.maxY == expectedTopPadding)
+        return footer
     }
     func send(_ control: NSControl) {
         precondition(NSApp.sendAction(control.action!, to: control.target, from: control))
     }
     openMenu()
-    let buttons = verifyQuitPlacement()
+    let footer = verifyQuitPlacement()
     precondition(menu.items.allSatisfy { $0.submenu == nil })
     let settings = menu.items.first { $0.title == L10n.text("Settings") + "…" }!
     precondition(settings.keyEquivalent == "," && settings.isHidden && settings.allowsKeyEquivalentWhenHidden)
     let history = menu.items.first { $0.title == L10n.text("History") }!
-    precondition(history.isHidden && history.allowsKeyEquivalentWhenHidden)
-    send(buttons[0])
+    precondition(history.keyEquivalent == "y" && history.keyEquivalentModifierMask == [.command] &&
+        history.isHidden && history.allowsKeyEquivalentWhenHidden)
+    send(footer.historyButton)
     let historyController = delegate.testHistoryController!
     precondition(historyController.window?.isVisible == true)
     precondition(historyController.pageControl.segmentCount == HistoryPage.allCases.count)
@@ -309,12 +314,12 @@ func testMenuPreferences(delegate: AppDelegate, defaults: UserDefaults) {
         characters: "w", charactersIgnoringModifiers: "w", isARepeat: false, keyCode: 13)!
     precondition(historyController.window!.performKeyEquivalent(with: historyClose))
     precondition(historyController.window?.isVisible == false, "Command-W closes History, not the app")
-    send(buttons[0])
+    send(footer.historyButton)
     precondition(delegate.testHistoryController === historyController && historyController.window?.isVisible == true,
                  "Reuse the history window")
     historyController.window?.close()
 
-    send(buttons[1])
+    send(footer.settingsButton)
     let controller = delegate.testSettingsController!
     precondition(controller.window?.isVisible == true)
     let closeEvent = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
@@ -778,10 +783,20 @@ func testPanel(previewDirectory: String?) throws {
                 completedAt: history.last?.completedAt, history: history, model: "test", measurement: "test", sessions: extraSessions))
         })
         panel.update(sampleSummaries, pinnedSource: .claude)
+        let sampleTodayUsage = TodayUsageTotal(
+            dayStart: Calendar.current.startOfDay(for: now),
+            total: 1_248_900,
+            input: 1_012_400,
+            cachedInput: 640_000,
+            output: 236_500,
+            reasoning: 42_000,
+            count: 38
+        )
         let footer = PanelFooterView(
-            history: NSMenuItem(title: L10n.text("History"), action: nil, keyEquivalent: ""),
+            history: NSMenuItem(title: L10n.text("History"), action: nil, keyEquivalent: "y"),
             settings: NSMenuItem(title: L10n.text("Settings") + "…", action: nil, keyEquivalent: ","),
-            quit: NSMenuItem(title: L10n.text("Quit"), action: nil, keyEquivalent: "q"))
+            quit: NSMenuItem(title: L10n.text("Quit"), action: nil, keyEquivalent: "q"),
+            todayUsage: sampleTodayUsage)
         footer.frame.origin.y = 6
         root.addSubview(footer)
         try capture(root, name: dark ? "panel-dark.png" : "panel-light.png")
@@ -809,10 +824,11 @@ func testPanel(previewDirectory: String?) throws {
         classicPreview.frame.origin.y = classicFooterHeight + 6
         classicRoot.addSubview(classicPreview)
         let classicFooter = PanelFooterView(
-            history: NSMenuItem(title: L10n.text("History"), action: nil, keyEquivalent: ""),
+            history: NSMenuItem(title: L10n.text("History"), action: nil, keyEquivalent: "y"),
             settings: NSMenuItem(title: L10n.text("Settings") + "…", action: nil, keyEquivalent: ","),
             quit: NSMenuItem(title: L10n.text("Quit"), action: nil, keyEquivalent: "q"),
-            layout: .classic)
+            layout: .classic,
+            todayUsage: sampleTodayUsage)
         classicFooter.frame.origin.y = 6
         classicRoot.addSubview(classicFooter)
         try capture(classicRoot, name: dark ? "panel-classic-dark.png" : "panel-classic-light.png")
@@ -834,6 +850,96 @@ func testPanel(previewDirectory: String?) throws {
             versionText: L10n.text("Version %@", "0.1.0")
         ))
         try capture(settings.window!.contentView!.superview!, name: dark ? "settings-dark.png" : "settings-light.png")
+
+        let diagDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tokspeed-diag-preview-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: diagDir) }
+        let previewStore = HistoryStore(path: diagDir.appendingPathComponent("history.sqlite").path)
+        let previewCollector = UsageCollector(store: previewStore, collectors: [])
+        let diagnostics = DiagnosticsWindowController(
+            store: previewStore,
+            collector: previewCollector,
+            liveDataProvider: { DiagnosticsLivePayload(sources: [], integrations: [], reportLines: []) }
+        )
+        diagnostics.window?.appearance = window.appearance
+        let previewStats = DatabaseStats(
+            path: "/Users/demo/Library/Application Support/TokSpeed/history.sqlite",
+            mainFileBytes: 4_820_992,
+            walFileBytes: 262_144,
+            shmFileBytes: 32_768,
+            speedSampleCount: 1_842,
+            usageBucketCount: 6_415,
+            checkpointCount: 214,
+            earliestSpeedAt: now.addingTimeInterval(-30 * 86400),
+            latestSpeedAt: now.addingTimeInterval(-45),
+            earliestUsageAt: now.addingTimeInterval(-30 * 86400),
+            latestUsageAt: now.addingTimeInterval(-12)
+        )
+        let previewCollectorStatus = CollectorStatusSnapshot(
+            isRunning: false,
+            lastRunAt: now.addingTimeInterval(-18),
+            lastCompletedAt: now.addingTimeInterval(-17.4),
+            lastDuration: 0.62,
+            sources: [
+                .claude: SourceCollectorStatus(
+                    source: .claude,
+                    usagePhase: .ok,
+                    usageLastScanAt: now.addingTimeInterval(-17.8),
+                    usageRecordsWrittenLastRun: 14,
+                    usageLastError: nil,
+                    speedBackfillPhase: .ok,
+                    speedBackfillLastScanAt: now.addingTimeInterval(-17.6),
+                    speedSamplesWrittenLastRun: 8,
+                    speedBackfillLastError: nil,
+                    detail: nil
+                ),
+                .codex: SourceCollectorStatus(
+                    source: .codex,
+                    usagePhase: .ok,
+                    usageLastScanAt: now.addingTimeInterval(-17.7),
+                    usageRecordsWrittenLastRun: 6,
+                    usageLastError: nil,
+                    speedBackfillPhase: .ok,
+                    speedBackfillLastScanAt: now.addingTimeInterval(-17.5),
+                    speedSamplesWrittenLastRun: 3,
+                    speedBackfillLastError: nil,
+                    detail: nil
+                ),
+                .opencode: SourceCollectorStatus(
+                    source: .opencode,
+                    usagePhase: .warning,
+                    usageLastScanAt: now.addingTimeInterval(-17.4),
+                    usageRecordsWrittenLastRun: 0,
+                    usageLastError: "Database busy, retrying next cycle",
+                    speedBackfillPhase: .idle,
+                    speedBackfillLastScanAt: nil,
+                    speedSamplesWrittenLastRun: 0,
+                    speedBackfillLastError: nil,
+                    detail: nil
+                )
+            ]
+        )
+        let previewCheckpoints = [
+            SourceCheckpointSummary(source: "claude", totalCount: 112, completeCount: 110, incompleteCount: 2, latestUpdatedAt: now.addingTimeInterval(-17)),
+            SourceCheckpointSummary(source: "codex", totalCount: 64, completeCount: 64, incompleteCount: 0, latestUpdatedAt: now.addingTimeInterval(-17)),
+            SourceCheckpointSummary(source: "speed:claude", totalCount: 112, completeCount: 112, incompleteCount: 0, latestUpdatedAt: now.addingTimeInterval(-17))
+        ]
+        diagnostics.apply(viewData: DiagnosticsViewData(
+            liveSources: [
+                DiagnosticsLiveSource(source: .claude, isHidden: false, status: "active (2 sessions)", path: "~/.claude/projects/demo/session.jsonl", sampleCount: 48),
+                DiagnosticsLiveSource(source: .codex, isHidden: false, status: "active", path: "~/.codex/sessions/2026/12/04/rollout.jsonl", sampleCount: 31),
+                DiagnosticsLiveSource(source: .opencode, isHidden: false, status: "ok", path: "~/.local/share/opencode/opencode.db", sampleCount: 19),
+                DiagnosticsLiveSource(source: .cursor, isHidden: true, status: "ok", path: "~/Library/Application Support/TokSpeed/cursor-turns.jsonl", sampleCount: 4)
+            ],
+            integrations: [
+                DiagnosticsIntegrationItem(name: L10n.text("Cursor hook"), status: L10n.text("Enabled"), detail: nil),
+                DiagnosticsIntegrationItem(name: L10n.text("Hermes plugin"), status: L10n.text("Installed"), detail: nil)
+            ],
+            databaseStats: previewStats,
+            collectorStatus: previewCollectorStatus,
+            checkpoints: previewCheckpoints
+        ))
+        try capture(diagnostics.window!.contentView!.superview!, name: dark ? "diagnostics-dark.png" : "diagnostics-light.png")
     }
 
     // History dashboard previews (dark & light, usage & speed)

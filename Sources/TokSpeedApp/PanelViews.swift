@@ -402,30 +402,51 @@ final class SpeedPanelView: NSView {
 
 final class PanelActionButton: NSButton {
     static let side: CGFloat = 32
-    private let menuAction: NSMenuItem
+    private let menuAction: NSMenuItem?
+    private let onClick: (() -> Void)?
+    private let dismissMenu: Bool
     private var hoverTracking: NSTrackingArea?
     private var hovered = false
     override var allowsVibrancy: Bool { false }
 
     init(item: NSMenuItem, symbol: String, shortcut: String) {
         menuAction = item
+        onClick = nil
+        dismissMenu = true
         super.init(frame: NSRect(x: 0, y: 0, width: Self.side, height: Self.side))
-        isBordered = false
-        title = ""
-        image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 14, weight: .medium))
-        image?.isTemplate = true
-        imageScaling = .scaleNone
-        setButtonType(.momentaryChange)
-        imagePosition = .imageOnly
-        toolTip = shortcut.isEmpty ? item.title : "\(item.title) (\(shortcut))"
-        target = self
-        action = #selector(activateItem(_:))
-        setAccessibilityLabel(item.title)
-        setAccessibilityRole(.button)
+        commonInit(symbol: symbol, title: item.title, shortcut: shortcut)
+    }
+
+    init(symbol: String, title: String, shortcut: String = "", dismissMenu: Bool = false, onClick: @escaping () -> Void) {
+        menuAction = nil
+        self.onClick = onClick
+        self.dismissMenu = dismissMenu
+        super.init(frame: NSRect(x: 0, y: 0, width: Self.side, height: Self.side))
+        commonInit(symbol: symbol, title: title, shortcut: shortcut)
     }
 
     required init?(coder: NSCoder) { nil }
+
+    private func commonInit(symbol: String, title: String, shortcut: String) {
+        isBordered = false
+        self.title = ""
+        imageScaling = .scaleNone
+        setButtonType(.momentaryChange)
+        imagePosition = .imageOnly
+        target = self
+        action = #selector(activateItem(_:))
+        setAccessibilityRole(.button)
+        configure(symbol: symbol, title: title, shortcut: shortcut)
+    }
+
+    func configure(symbol: String, title: String, shortcut: String = "") {
+        image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 14, weight: .medium))
+        image?.isTemplate = true
+        toolTip = shortcut.isEmpty ? title : "\(title) (\(shortcut))"
+        setAccessibilityLabel(title)
+        needsDisplay = true
+    }
 
     override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
 
@@ -455,9 +476,179 @@ final class PanelActionButton: NSButton {
     }
 
     @objc private func activateItem(_ sender: Any?) {
-        guard let action = menuAction.action else { return }
-        menuAction.menu?.cancelTracking()
-        NSApp.sendAction(action, to: menuAction.target, from: menuAction)
+        if let menuAction {
+            guard let action = menuAction.action else { return }
+            if dismissMenu { menuAction.menu?.cancelTracking() }
+            NSApp.sendAction(action, to: menuAction.target, from: menuAction)
+        } else if let onClick {
+            if dismissMenu { enclosingMenuItem?.menu?.cancelTracking() }
+            onClick()
+        }
+    }
+}
+
+private final class SilentButtonCell: NSButtonCell {
+    override func drawBezel(withFrame frame: NSRect, in controlView: NSView) {}
+    override func drawInterior(withFrame cellFrame: NSRect, in controlView: NSView) {}
+}
+
+final class PanelTodayUsageButton: NSButton {
+    private static let horizontalPadding: CGFloat = 6
+    private static let iconSide: CGFloat = 13
+    private static let iconGap: CGFloat = 5
+
+    private let iconView = NSImageView()
+    private let labelView = NSTextField(labelWithString: "")
+    private var hoverTracking: NSTrackingArea?
+    private var hovered = false
+    var onClick: (() -> Void)?
+    override var allowsVibrancy: Bool { false }
+
+    init(todayUsage: TodayUsageTotal? = nil, onClick: (() -> Void)? = nil) {
+        self.onClick = onClick
+        super.init(frame: NSRect(x: 0, y: 0, width: 120, height: PanelActionButton.side))
+        cell = SilentButtonCell()
+        isBordered = false
+        setButtonType(.momentaryChange)
+        target = self
+        action = #selector(activate(_:))
+        setAccessibilityRole(.button)
+
+        let symbol = NSImage(systemSymbolName: "chart.bar", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .medium))
+        symbol?.isTemplate = true
+        image = symbol
+        iconView.image = symbol
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.setAccessibilityElement(false)
+        addSubview(iconView)
+
+        labelView.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        labelView.lineBreakMode = .byTruncatingTail
+        labelView.setAccessibilityElement(false)
+        addSubview(labelView)
+
+        updateAppearance()
+        update(todayUsage)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func preferredWidth(maxWidth: CGFloat) -> CGFloat {
+        let textWidth = ceil(labelView.fittingSize.width)
+        let needed = Self.horizontalPadding + Self.iconSide + Self.iconGap + textWidth + Self.horizontalPadding + 2
+        return min(maxWidth, max(64, needed))
+    }
+
+    func update(_ usage: TodayUsageTotal?) {
+        let compactValue: String
+        let exactValue: String
+        if let usage {
+            compactValue = Fmt.compact(usage.total)
+            exactValue = Fmt.int(usage.total)
+        } else {
+            compactValue = "—"
+            exactValue = "—"
+        }
+        let displayTitle = L10n.text("Today · %@", compactValue)
+        title = displayTitle
+        labelView.stringValue = displayTitle
+
+        var tipLines = [L10n.text("Today’s tokens: %@", exactValue)]
+        if let usage, usage.count > 0 {
+            var breakdown: [String] = [
+                usage.input.map { L10n.text("Input: %@", Fmt.int($0)) } ?? L10n.text("Input: missing"),
+                L10n.text("Output: %@", Fmt.int(usage.output))
+            ]
+            if let cached = usage.cachedInput {
+                breakdown.append(L10n.text("Cached: %@", Fmt.int(cached)))
+            }
+            if usage.reasoning > 0 {
+                breakdown.append(L10n.text("Reasoning: %@", Fmt.int(usage.reasoning)))
+            }
+            tipLines.append(breakdown.joined(separator: " · "))
+        }
+        tipLines.append(L10n.text("Open today’s token usage"))
+        toolTip = tipLines.joined(separator: "\n")
+        setAccessibilityLabel(L10n.text("Today’s tokens: %@", exactValue))
+        setAccessibilityHelp(L10n.text("Open today’s token usage"))
+        layoutContents()
+        needsDisplay = true
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        layoutContents()
+    }
+
+    private func layoutContents() {
+        let iconY = round((bounds.height - Self.iconSide) / 2)
+        iconView.frame = NSRect(x: Self.horizontalPadding, y: iconY, width: Self.iconSide, height: Self.iconSide)
+        let labelX = Self.horizontalPadding + Self.iconSide + Self.iconGap
+        let labelHeight = ceil(labelView.fittingSize.height)
+        let labelY = round((bounds.height - labelHeight) / 2)
+        let labelWidth = max(0, bounds.width - labelX - Self.horizontalPadding)
+        labelView.frame = NSRect(x: labelX, y: labelY, width: labelWidth, height: labelHeight)
+    }
+
+    private func updateAppearance() {
+        let color = PanelStyle.color(active: hovered || isHighlighted)
+        iconView.contentTintColor = color
+        labelView.textColor = color
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTracking { removeTrackingArea(hoverTracking) }
+        let area = NSTrackingArea(rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        hoverTracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hovered = true
+        updateAppearance()
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovered = false
+        updateAppearance()
+        needsDisplay = true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        hovered = false
+        updateAppearance()
+        needsDisplay = true
+    }
+
+    override var isHighlighted: Bool {
+        didSet {
+            updateAppearance()
+            needsDisplay = true
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if hovered || isHighlighted {
+            NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.17 : 0.09).setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 0, dy: 2), xRadius: 6, yRadius: 6).fill()
+        }
+    }
+
+    @objc private func activate(_ sender: Any?) {
+        enclosingMenuItem?.menu?.cancelTracking()
+        onClick?()
     }
 }
 
@@ -473,23 +664,77 @@ final class PanelFooterView: NSView {
     static let height = height(for: .chart)
     override var allowsVibrancy: Bool { false }
 
-    init(history: NSMenuItem, settings: NSMenuItem, quit: NSMenuItem, layout: PanelLayout = .chart) {
+    let todayUsageButton: PanelTodayUsageButton
+    let layoutToggleButton: PanelActionButton
+    let historyButton: PanelActionButton
+    let settingsButton: PanelActionButton
+    let quitButton: PanelActionButton
+    var actionButtons: [PanelActionButton] {
+        [layoutToggleButton, historyButton, settingsButton, quitButton]
+    }
+
+    init(history: NSMenuItem,
+         settings: NSMenuItem,
+         quit: NSMenuItem,
+         layout: PanelLayout = .chart,
+         todayUsage: TodayUsageTotal? = nil,
+         onOpenTodayUsage: (() -> Void)? = nil,
+         onToggleLayout: (() -> Void)? = nil) {
+        todayUsageButton = PanelTodayUsageButton(todayUsage: todayUsage, onClick: onOpenTodayUsage)
+        layoutToggleButton = PanelActionButton(
+            symbol: Self.toggleSymbol(for: layout),
+            title: Self.toggleTitle(for: layout),
+            dismissMenu: false,
+            onClick: { onToggleLayout?() }
+        )
+        historyButton = PanelActionButton(item: history, symbol: "clock.arrow.circlepath", shortcut: "⌘Y")
+        settingsButton = PanelActionButton(item: settings, symbol: "gearshape", shortcut: "⌘,")
+        quitButton = PanelActionButton(item: quit, symbol: "power", shortcut: "⌘Q")
         super.init(frame: NSRect(x: 0, y: 0, width: PanelStyle.width, height: Self.height(for: layout)))
         autoresizingMask = [.width]
         setAccessibilityElement(false)
-        let buttons = [PanelActionButton(item: history, symbol: "clock.arrow.circlepath", shortcut: ""),
-                       PanelActionButton(item: settings, symbol: "gearshape", shortcut: "⌘,"),
-                       PanelActionButton(item: quit, symbol: "power", shortcut: "⌘Q")]
+        addSubview(todayUsageButton)
+        actionButtons.forEach { addSubview($0) }
+        layoutButtons()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        layoutButtons()
+    }
+
+    func update(layout: PanelLayout, todayUsage: TodayUsageTotal?) {
+        layoutToggleButton.configure(symbol: Self.toggleSymbol(for: layout), title: Self.toggleTitle(for: layout))
+        todayUsageButton.update(todayUsage)
+        let targetHeight = Self.height(for: layout)
+        if frame.height != targetHeight {
+            setFrameSize(NSSize(width: frame.width, height: targetHeight))
+        } else {
+            layoutButtons()
+        }
+    }
+
+    private func layoutButtons() {
         let gap: CGFloat = 4
         var right = bounds.maxX - PanelStyle.inset
-        for button in buttons.reversed() {
+        for button in actionButtons.reversed() {
             right -= button.frame.width
             button.frame.origin = NSPoint(x: right, y: Self.bottomPadding)
             button.autoresizingMask = [.minXMargin]
             right -= gap
         }
-        buttons.forEach { addSubview($0) }
+        let maxLeftWidth = max(0, layoutToggleButton.frame.minX - PanelStyle.inset - 8)
+        let todayWidth = todayUsageButton.preferredWidth(maxWidth: maxLeftWidth)
+        todayUsageButton.frame = NSRect(x: PanelStyle.inset, y: Self.bottomPadding, width: todayWidth, height: PanelActionButton.side)
     }
 
-    required init?(coder: NSCoder) { nil }
+    private static func toggleSymbol(for layout: PanelLayout) -> String {
+        layout == .chart ? "list.bullet" : "chart.xyaxis.line"
+    }
+
+    private static func toggleTitle(for layout: PanelLayout) -> String {
+        layout == .chart ? L10n.text("Switch to detailed list") : L10n.text("Switch to trend chart")
+    }
 }
