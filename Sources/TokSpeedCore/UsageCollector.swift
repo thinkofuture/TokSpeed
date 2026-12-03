@@ -2,7 +2,81 @@ import Foundation
 import SQLite3
 
 private let jsonlParserVersion = "2"
+private let codexParserVersion = "3"
 private let claudeParserVersion = "3"
+private let opencodeParserVersion = "2"
+
+enum CollectorPhase: String, Equatable {
+    case idle
+    case running
+    case ok
+    case warning
+    case error
+}
+
+struct SourceCollectReport: Equatable {
+    var usagePhase: CollectorPhase
+    var usageRecordsWritten: Int
+    var usageError: String?
+    var speedBackfillPhase: CollectorPhase
+    var speedSamplesWritten: Int
+    var speedBackfillError: String?
+    var detail: String?
+
+    init(
+        usagePhase: CollectorPhase = .idle,
+        usageRecordsWritten: Int = 0,
+        usageError: String? = nil,
+        speedBackfillPhase: CollectorPhase = .idle,
+        speedSamplesWritten: Int = 0,
+        speedBackfillError: String? = nil,
+        detail: String? = nil
+    ) {
+        self.usagePhase = usagePhase
+        self.usageRecordsWritten = usageRecordsWritten
+        self.usageError = usageError
+        self.speedBackfillPhase = speedBackfillPhase
+        self.speedSamplesWritten = speedSamplesWritten
+        self.speedBackfillError = speedBackfillError
+        self.detail = detail
+    }
+}
+
+struct SourceCollectorStatus: Equatable {
+    var source: SourceMode
+    var usagePhase: CollectorPhase
+    var usageLastScanAt: Date?
+    var usageRecordsWrittenLastRun: Int
+    var usageLastError: String?
+    var speedBackfillPhase: CollectorPhase
+    var speedBackfillLastScanAt: Date?
+    var speedSamplesWrittenLastRun: Int
+    var speedBackfillLastError: String?
+    var detail: String?
+
+    static func idle(source: SourceMode) -> SourceCollectorStatus {
+        SourceCollectorStatus(
+            source: source,
+            usagePhase: .idle,
+            usageLastScanAt: nil,
+            usageRecordsWrittenLastRun: 0,
+            usageLastError: nil,
+            speedBackfillPhase: .idle,
+            speedBackfillLastScanAt: nil,
+            speedSamplesWrittenLastRun: 0,
+            speedBackfillLastError: nil,
+            detail: nil
+        )
+    }
+}
+
+struct CollectorStatusSnapshot: Equatable {
+    var isRunning: Bool
+    var lastRunAt: Date?
+    var lastCompletedAt: Date?
+    var lastDuration: TimeInterval?
+    var sources: [SourceMode: SourceCollectorStatus]
+}
 
 /// A local-only usage collector. Each implementation reads one tool's own
 /// logs or databases, never modifies them, and commits parsed buckets together
@@ -10,6 +84,20 @@ private let claudeParserVersion = "3"
 protocol UsageSourceCollector {
     var source: SourceMode { get }
     func collect(store: HistoryStore, now: Date)
+    func collectWithReport(store: HistoryStore, now: Date) -> SourceCollectReport
+}
+
+extension UsageSourceCollector {
+    func collectWithReport(store: HistoryStore, now: Date) -> SourceCollectReport {
+        collect(store: store, now: now)
+        return SourceCollectReport(usagePhase: .ok)
+    }
+}
+
+/// Optional historical speed backfill hook run alongside usage collectors.
+protocol SpeedBackfillSource {
+    var source: SourceMode { get }
+    func backfill(store: HistoryStore, now: Date) -> SourceCollectReport
 }
 
 /// Background orchestrator. Usage scans are much slower than the one-second
@@ -17,20 +105,54 @@ protocol UsageSourceCollector {
 final class UsageCollector {
     let store: HistoryStore
     private let collectors: [UsageSourceCollector]
+    private let speedBackfillers: [any SpeedBackfillSource]
     private let queue = DispatchQueue(label: "io.github.thinkofuture.tokspeed.usage", qos: .utility)
+    private let statusLock = NSLock()
     private var lastRun = Date.distantPast
     private var running = false
+    private var pendingRescan = false
+    private var pendingCompletions: [(queue: DispatchQueue, block: (CollectorStatusSnapshot) -> Void)] = []
+    private var status: CollectorStatusSnapshot
     private let interval: TimeInterval
+    private var _onChange: (() -> Void)?
+    private var _onStatusChange: ((CollectorStatusSnapshot) -> Void)?
+
     /// Called on the main queue after a completed scan, so an open history
     /// window can show newly ingested usage without being reopened.
-    var onChange: (() -> Void)?
+    var onChange: (() -> Void)? {
+        get {
+            statusLock.lock()
+            defer { statusLock.unlock() }
+            return _onChange
+        }
+        set {
+            statusLock.lock()
+            _onChange = newValue
+            statusLock.unlock()
+        }
+    }
+
+    /// Called on the main queue whenever collector run state updates.
+    var onStatusChange: ((CollectorStatusSnapshot) -> Void)? {
+        get {
+            statusLock.lock()
+            defer { statusLock.unlock() }
+            return _onStatusChange
+        }
+        set {
+            statusLock.lock()
+            _onStatusChange = newValue
+            statusLock.unlock()
+        }
+    }
 
     init(store: HistoryStore, interval: TimeInterval = 60,
-         collectors: [UsageSourceCollector]? = nil) {
+         collectors: [UsageSourceCollector]? = nil,
+         speedBackfillers: [any SpeedBackfillSource] = []) {
         self.store = store
         self.interval = interval
         // The two locally verifiable sources run first.
-        self.collectors = collectors ?? [
+        let resolvedCollectors = collectors ?? [
             CodexUsageCollector(),
             AntigravityUsageCollector(),
             ClaudeUsageCollector(),
@@ -38,33 +160,201 @@ final class UsageCollector {
             HermesUsageCollector(),
             CursorUsageCollector()
         ]
+        self.collectors = resolvedCollectors
+        self.speedBackfillers = speedBackfillers
+        var initialSources: [SourceMode: SourceCollectorStatus] = [:]
+        for collector in resolvedCollectors {
+            initialSources[collector.source] = .idle(source: collector.source)
+        }
+        for backfiller in speedBackfillers where initialSources[backfiller.source] == nil {
+            initialSources[backfiller.source] = .idle(source: backfiller.source)
+        }
+        self.status = CollectorStatusSnapshot(
+            isRunning: false,
+            lastRunAt: nil,
+            lastCompletedAt: nil,
+            lastDuration: nil,
+            sources: initialSources
+        )
     }
 
-    /// Scheduling state is owned by `queue`, so a caller on the speed poll
-    /// queue can never race a scan that is finishing on the usage queue.
+    /// O(1) lock-protected snapshot of collector status.
+    func statusSnapshot() -> CollectorStatusSnapshot {
+        statusLock.lock()
+        defer { statusLock.unlock() }
+        return status
+    }
+
+    /// Scheduling state is guarded by `statusLock` and executed serially on
+    /// `queue`, so callers on the speed poll queue can never race a finishing scan.
     func schedule(now: Date = Date(), force: Bool = false) {
-        queue.async { [weak self] in
-            guard let self else { return }
-            guard !self.running, force || now.timeIntervalSince(self.lastRun) >= self.interval else { return }
-            self.running = true
-            self.collect(now: Date())
-            self.lastRun = Date()
-            self.running = false
-            let notify = self.onChange
-            DispatchQueue.main.async { notify?() }
+        let shouldEnqueue: Bool
+        statusLock.lock()
+        if !running && (force || now.timeIntervalSince(lastRun) >= interval) {
+            running = true
+            status.isRunning = true
+            shouldEnqueue = true
+        } else {
+            shouldEnqueue = false
+        }
+        statusLock.unlock()
+
+        if shouldEnqueue {
+            queue.async { [weak self] in
+                self?.runLoop()
+            }
+        }
+    }
+
+    /// Runs an immediate scan on the background queue. If a scan is already in
+    /// progress, coalesces a single follow-up scan instead of dropping the request.
+    func rescanNow(deliverOn: DispatchQueue = .main,
+                   completion: ((CollectorStatusSnapshot) -> Void)? = nil) {
+        let shouldEnqueue: Bool
+        statusLock.lock()
+        if let completion {
+            pendingCompletions.append((deliverOn, completion))
+        }
+        if running {
+            pendingRescan = true
+            shouldEnqueue = false
+        } else {
+            running = true
+            status.isRunning = true
+            shouldEnqueue = true
+        }
+        statusLock.unlock()
+
+        if shouldEnqueue {
+            queue.async { [weak self] in
+                self?.runLoop()
+            }
         }
     }
 
     func collect(now: Date = Date()) {
-        for collector in collectors { collector.collect(store: store, now: now) }
+        _ = runCollectPass(now: now)
+    }
+
+    private func runLoop() {
+        while true {
+            statusLock.lock()
+            pendingRescan = false
+            let completions = pendingCompletions
+            pendingCompletions.removeAll()
+            status.isRunning = true
+            statusLock.unlock()
+
+            let snapshot = runCollectPass(now: Date())
+
+            let shouldContinue: Bool
+            let notifyChange: (() -> Void)?
+            statusLock.lock()
+            lastRun = Date()
+            notifyChange = _onChange
+            if pendingRescan || !pendingCompletions.isEmpty {
+                status.isRunning = true
+                shouldContinue = true
+            } else {
+                running = false
+                status.isRunning = false
+                shouldContinue = false
+            }
+            statusLock.unlock()
+
+            DispatchQueue.main.async { notifyChange?() }
+            for entry in completions {
+                entry.queue.async { entry.block(snapshot) }
+            }
+            if !shouldContinue { break }
+        }
+    }
+
+    private func runCollectPass(now: Date) -> CollectorStatusSnapshot {
+        let wallStart = CFAbsoluteTimeGetCurrent()
+        let startSnapshot: CollectorStatusSnapshot
+        let notifyStart: ((CollectorStatusSnapshot) -> Void)?
+        statusLock.lock()
+        status.isRunning = true
+        status.lastRunAt = now
+        for collector in collectors {
+            var entry = status.sources[collector.source] ?? .idle(source: collector.source)
+            entry.usagePhase = .running
+            status.sources[collector.source] = entry
+        }
+        for backfiller in speedBackfillers {
+            var entry = status.sources[backfiller.source] ?? .idle(source: backfiller.source)
+            entry.speedBackfillPhase = .running
+            status.sources[backfiller.source] = entry
+        }
+        startSnapshot = status
+        notifyStart = _onStatusChange
+        statusLock.unlock()
+
+        if let notifyStart {
+            DispatchQueue.main.async { notifyStart(startSnapshot) }
+        }
+
+        for collector in collectors {
+            let report = collector.collectWithReport(store: store, now: now)
+            let scanAt = now.addingTimeInterval(max(0, CFAbsoluteTimeGetCurrent() - wallStart))
+            statusLock.lock()
+            var entry = status.sources[collector.source] ?? .idle(source: collector.source)
+            entry.usagePhase = report.usagePhase
+            entry.usageLastScanAt = scanAt
+            entry.usageRecordsWrittenLastRun = report.usageRecordsWritten
+            entry.usageLastError = report.usageError
+            entry.detail = report.detail
+            status.sources[collector.source] = entry
+            statusLock.unlock()
+        }
+
+        for backfiller in speedBackfillers {
+            let report = backfiller.backfill(store: store, now: now)
+            let scanAt = now.addingTimeInterval(max(0, CFAbsoluteTimeGetCurrent() - wallStart))
+            statusLock.lock()
+            var entry = status.sources[backfiller.source] ?? .idle(source: backfiller.source)
+            entry.speedBackfillPhase = report.speedBackfillPhase
+            entry.speedBackfillLastScanAt = scanAt
+            entry.speedSamplesWrittenLastRun = report.speedSamplesWritten
+            entry.speedBackfillLastError = report.speedBackfillError
+            if let detail = report.detail, !detail.isEmpty {
+                entry.detail = detail
+            }
+            status.sources[backfiller.source] = entry
+            statusLock.unlock()
+        }
+
+        let duration = max(0, CFAbsoluteTimeGetCurrent() - wallStart)
+        let finalSnapshot: CollectorStatusSnapshot
+        let notifyEnd: ((CollectorStatusSnapshot) -> Void)?
+        statusLock.lock()
+        status.isRunning = false
+        status.lastDuration = duration
+        status.lastCompletedAt = now.addingTimeInterval(duration)
+        finalSnapshot = status
+        notifyEnd = _onStatusChange
+        statusLock.unlock()
+
+        if let notifyEnd {
+            DispatchQueue.main.async { notifyEnd(finalSnapshot) }
+        }
+        return finalSnapshot
     }
 }
 
 // MARK: - Shared incremental JSONL scan
 
-/// Progress is `inode:offset:mtime:tail-digest`. The digest of the bytes just
-/// before the offset lets an append continue while a same-inode rewrite or a
-/// truncate-and-reappend starts over instead of silently skipping new lines.
+struct JSONLScanResult: Equatable {
+    var recordsWritten: Int = 0
+    var didWrite: Bool = false
+    var error: String? = nil
+}
+
+/// Progress is `inode:offset:mtime:tail-digest[:skip][;s=<base64-state>]`.
+/// The digest of the bytes just before the offset lets an append continue while
+/// a same-inode rewrite or a truncate-and-reappend starts over instead of
+/// silently skipping new lines.
 private func jsonlTailDigest(_ path: String, _ offset: Int64) -> String {
     guard offset > 0 else { return "0" }
     guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else { return "" }
@@ -81,10 +371,23 @@ private let jsonlMaxChunkBytes = 4 * 1024 * 1024
 private let jsonlSkipChunkBytes = 256 * 1024
 private let jsonlMaxSkipBudget: Int64 = 64 * 1024 * 1024
 
+private func splitJSONLProgress(_ progress: String) -> (base: Substring, state: String?) {
+    let sections = progress.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
+    let base = sections.first ?? Substring()
+    let state: String?
+    if sections.count == 2 && sections[1].hasPrefix("s=") {
+        state = String(sections[1].dropFirst(2))
+    } else {
+        state = nil
+    }
+    return (base, state)
+}
+
 private func jsonlNeedsScan(_ checkpoint: IngestCheckpoint?, parserVersion: String,
                             inode: UInt64, size: Int64, mtime: TimeInterval) -> Bool {
     guard let checkpoint, checkpoint.parserVersion == parserVersion, checkpoint.complete else { return true }
-    let parts = checkpoint.progress.split(separator: ":", omittingEmptySubsequences: false)
+    let (baseProgress, _) = splitJSONLProgress(checkpoint.progress)
+    let parts = baseProgress.split(separator: ":", omittingEmptySubsequences: false)
     guard parts.count == 4,
           let savedInode = UInt64(parts[0]),
           let savedOffset = Int64(parts[1]),
@@ -109,14 +412,36 @@ private func skipOversizedJSONLLine(handle: FileHandle, from startOffset: Int64,
     return (cursor, false)
 }
 
+private func commitUsageBuckets(_ buckets: [UsageBucket], checkpoint: IngestCheckpoint,
+                                store: HistoryStore) -> (written: Int, ok: Bool) {
+    if buckets.isEmpty {
+        let ok = store.saveUsageCommit([], checkpoint: checkpoint)
+        return (0, ok)
+    }
+    let written = store.saveUsage(buckets, checkpoint: checkpoint)
+    if written > 0 {
+        return (written, true)
+    }
+    let landed = store.checkpoint(source: checkpoint.source, location: checkpoint.location)
+    let ok = landed?.progress == checkpoint.progress &&
+        landed?.parserVersion == checkpoint.parserVersion &&
+        landed?.complete == checkpoint.complete
+    return (0, ok)
+}
+
+@discardableResult
 func scanJSONL(path: String, checkpointSource: String, store: HistoryStore,
                parserVersion: String, now: Date,
                existingCheckpoint: IngestCheckpoint?? = nil,
                maxSkipBudget: Int64 = jsonlMaxSkipBudget,
-               parse: (Data) -> UsageBucket?) {
+               restoreState: ((String) -> Void)? = nil,
+               saveState: (() -> String?)? = nil,
+               parse: (Data) -> UsageBucket?) -> JSONLScanResult {
     guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
           let size = (attrs[.size] as? NSNumber)?.int64Value,
-          let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 else { return }
+          let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 else {
+        return JSONLScanResult()
+    }
     let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
     let previous: IngestCheckpoint?
     if let existingCheckpoint {
@@ -129,7 +454,8 @@ func scanJSONL(path: String, checkpointSource: String, store: HistoryStore,
     var savedMtimeMatches = false
     var skippingOversizedLine = false
     if previous?.parserVersion == parserVersion, let progress = previous?.progress {
-        let parts = progress.split(separator: ":", omittingEmptySubsequences: false)
+        let (baseProgress, savedState) = splitJSONLProgress(progress)
+        let parts = baseProgress.split(separator: ":", omittingEmptySubsequences: false)
         if (parts.count == 4 || (parts.count == 5 && parts[4] == "skip")),
            let savedInode = UInt64(parts[0]), let savedOffset = Int64(parts[1]),
            let savedMtime = Int64(parts[2]), savedInode == inode, savedOffset >= 0,
@@ -139,27 +465,41 @@ func scanJSONL(path: String, checkpointSource: String, store: HistoryStore,
             reusedCheckpoint = true
             savedMtimeMatches = (savedMtime == Int64(mtime))
             skippingOversizedLine = (parts.count == 5 && parts[4] == "skip")
+            if let savedState {
+                restoreState?(savedState)
+            }
         }
     }
 
-    func checkpoint(_ newOffset: Int64, complete: Bool, skippingLine: Bool = false, readInode: UInt64? = nil) -> IngestCheckpoint {
+    func checkpoint(_ newOffset: Int64, complete: Bool, skippingLine: Bool = false,
+                    readInode: UInt64? = nil, includeState: Bool = true) -> IngestCheckpoint {
         let matched = readInode.map { $0 == inode } ?? true
         let safeOffset = matched ? newOffset : 0
         let stillSkipping = matched && skippingLine && safeOffset < size
-        let suffix = stillSkipping ? ":skip" : ""
+        let skipSuffix = stillSkipping ? ":skip" : ""
+        let stateSuffix: String
+        if matched && includeState, let encoded = saveState?(), !encoded.isEmpty {
+            stateSuffix = ";s=\(encoded)"
+        } else {
+            stateSuffix = ""
+        }
         return IngestCheckpoint(source: checkpointSource, location: path,
-            progress: "\(inode):\(safeOffset):\(Int64(mtime)):\(jsonlTailDigest(path, safeOffset))\(suffix)",
+            progress: "\(inode):\(safeOffset):\(Int64(mtime)):\(jsonlTailDigest(path, safeOffset))\(skipSuffix)\(stateSuffix)",
             parserVersion: parserVersion, complete: matched && complete && !stillSkipping && safeOffset >= size,
             updatedAt: now)
     }
 
     guard size > offset else {
         if !(reusedCheckpoint && savedMtimeMatches && previous?.complete == true) {
-            _ = store.saveUsageCommit([], checkpoint: checkpoint(offset, complete: true))
+            let cp = checkpoint(offset, complete: true)
+            let ok = store.saveUsageCommit([], checkpoint: cp)
+            return JSONLScanResult(recordsWritten: 0, didWrite: ok, error: ok ? nil : "Failed to save checkpoint")
         }
-        return
+        return JSONLScanResult()
     }
-    guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else { return }
+    guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else {
+        return JSONLScanResult(error: "Unable to open \(path)")
+    }
     defer { try? handle.close() }
     do {
         var buckets: [UsageBucket] = []
@@ -234,21 +574,27 @@ func scanJSONL(path: String, checkpointSource: String, store: HistoryStore,
             }
             break
         }
-        guard currentOffset > offset || !buckets.isEmpty else { return }
+        guard currentOffset > offset || !buckets.isEmpty else { return JSONLScanResult() }
         let newOffset = currentOffset
         // Rotation or truncation between stat and read invalidates the parsed
         // bytes. If the file vanished or shrank below the pre-read size, never
         // advance the checkpoint past the new file's beginning.
         guard let after = try? FileManager.default.attributesOfItem(atPath: path),
-              let afterSize = (after[.size] as? NSNumber)?.int64Value else { return }
+              let afterSize = (after[.size] as? NSNumber)?.int64Value else { return JSONLScanResult() }
         let afterInode = (after[.systemFileNumber] as? NSNumber)?.uint64Value ?? inode
         let rotated = afterInode != inode || afterSize < size
-        _ = store.saveUsageCommit(rotated ? [] : buckets,
-            checkpoint: checkpoint(rotated ? 0 : newOffset, complete: !rotated,
-                                   skippingLine: !rotated && skippingOversizedLine,
-                                   readInode: afterInode))
+        let cp = checkpoint(rotated ? 0 : newOffset, complete: !rotated,
+                            skippingLine: !rotated && skippingOversizedLine,
+                            readInode: afterInode, includeState: !rotated)
+        let committed = commitUsageBuckets(rotated ? [] : buckets, checkpoint: cp, store: store)
+        return JSONLScanResult(
+            recordsWritten: committed.written,
+            didWrite: committed.ok,
+            error: committed.ok ? nil : "Failed to commit usage batch"
+        )
     } catch {
         // A log can rotate between stat and read; retry from the old offset.
+        return JSONLScanResult(error: error.localizedDescription)
     }
 }
 
@@ -273,6 +619,32 @@ private func openReadOnly(_ path: String) -> OpaquePointer? {
     return db
 }
 
+private enum SQLiteTablePresence {
+    case present
+    case missing
+    case error
+}
+
+private func sqliteTablePresence(_ db: OpaquePointer, named name: String) -> SQLiteTablePresence {
+    var statement: OpaquePointer?
+    let sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1"
+    guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+        return .error
+    }
+    defer { sqlite3_finalize(statement) }
+    let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    let status = name.withCString { sqlite3_bind_text(statement, 1, $0, -1, transient) }
+    guard status == SQLITE_OK else { return .error }
+    switch sqlite3_step(statement) {
+    case SQLITE_ROW:
+        return .present
+    case SQLITE_DONE:
+        return .missing
+    default:
+        return .error
+    }
+}
+
 private func columnText(_ statement: OpaquePointer?, _ column: Int32) -> String? {
     guard let pointer = sqlite3_column_text(statement, column) else { return nil }
     let count = Int(sqlite3_column_bytes(statement, column))
@@ -288,85 +660,243 @@ final class CodexUsageCollector: UsageSourceCollector {
 
     init(home: String = CodexHome.path) { self.home = home }
 
-    /// Forks and spawned sub-agents replay their parent's `token_count` records
-    /// with new timestamps. Counting those copies would create a token spike at
-    /// the fork time and double-count the parent's history. Apple's Compression
-    /// framework has no Zstandard decoder, and a Homebrew binary cannot be a
-    /// runtime dependency, so `.jsonl.zst` rollouts are left untouched until
-    /// Codex restores their plain sibling; the suffix filter below does that.
     private static func present(_ value: Any?) -> Bool {
         guard let value, !(value is NSNull) else { return false }
         if let text = value as? String { return !text.isEmpty }
         return true
     }
 
-    private static func isReplayRollout(_ path: String) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else { return false }
-        defer { try? handle.close() }
-        let data = (try? handle.read(upToCount: 512 * 1024)) ?? Data()
-        var cursor = data.startIndex
-        while let newline = data[cursor...].firstIndex(of: 0x0A) {
-            let line = Data(data[cursor..<newline])
-            cursor = newline + 1
-            guard let row = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
-                  (row["type"] as? String) == "session_meta",
-                  let meta = row["payload"] as? [String: Any] else { continue }
-            // Only the first session_meta is canonical; a replayed parent meta
-            // later in a rollout must not change the child's classification.
-            if meta["thread_source"] as? String == "subagent" { return true }
-            if meta["source"] as? String == "subagent" { return true }
-            if let source = meta["source"] as? [String: Any], present(source["subagent"]) { return true }
-            if present(meta["parent_thread_id"]) || present(meta["forked_from_id"]) { return true }
-            return false
-        }
+    private static func isChildOrForkMeta(_ meta: [String: Any]) -> Bool {
+        if meta["thread_source"] as? String == "subagent" { return true }
+        if meta["source"] as? String == "subagent" { return true }
+        if let source = meta["source"] as? [String: Any], present(source["subagent"]) { return true }
+        if present(meta["parent_thread_id"]) || present(meta["forked_from_id"]) { return true }
         return false
     }
 
+    private static func optionalNonNegativeInt64(_ dict: [String: Any], _ key: String) -> Int64? {
+        guard let raw = dict[key], !(raw is NSNull) else { return nil }
+        if let number = raw as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+            let doubleValue = number.doubleValue
+            guard doubleValue.isFinite else { return nil }
+            if doubleValue <= 0 { return 0 }
+            if doubleValue >= Double(Int64.max) { return .max }
+            let objCType = String(cString: number.objCType)
+            if objCType == "d" || objCType == "f" {
+                return Int64(doubleValue)
+            }
+            return max(0, number.int64Value)
+        }
+        if let value = raw as? Int64 { return max(0, value) }
+        if let value = raw as? Int { return max(0, Int64(value)) }
+        return nil
+    }
+
+    private struct ParserState: Codable {
+        var sessionID: String
+        var model: String
+        var sawFirstSessionMeta: Bool
+        var isChildOrFork: Bool
+        var childStartTimestamp: Double?
+        var sawParentReplayMeta: Bool
+        var sawChildActivityAfterMeta: Bool
+        var prevCumulative: Int64?
+    }
+
+    /// Stateful parser that conservatively filters parent replay prefixes in
+    /// sub-agent / fork rollouts and deduplicates re-emitted cumulative
+    /// `token_count` snapshots across chunk boundaries and incremental appends.
+    /// Apple's Compression framework has no Zstandard decoder, so `.jsonl.zst`
+    /// rollouts remain skipped until Codex restores their plain `.jsonl` sibling.
     private final class LineParser {
         var sessionID = ""
         var model = ""
+        var sawFirstSessionMeta = false
+        var isChildOrFork = false
+        var childStartTimestamp: Double?
+        var sawParentReplayMeta = false
+        var sawChildActivityAfterMeta = false
+        var prevCumulative: Int64?
+
+        func restoreState(_ encoded: String) {
+            guard let data = Data(base64Encoded: encoded),
+                  let state = try? JSONDecoder().decode(ParserState.self, from: data) else { return }
+            if sessionID.isEmpty && !state.sessionID.isEmpty {
+                sessionID = state.sessionID
+            }
+            model = state.model
+            sawFirstSessionMeta = state.sawFirstSessionMeta
+            isChildOrFork = state.isChildOrFork
+            childStartTimestamp = state.childStartTimestamp
+            sawParentReplayMeta = state.sawParentReplayMeta
+            sawChildActivityAfterMeta = state.sawChildActivityAfterMeta
+            prevCumulative = state.prevCumulative
+        }
+
+        func encodeState() -> String? {
+            let state = ParserState(
+                sessionID: String(sessionID.prefix(128)),
+                model: String(model.prefix(256)),
+                sawFirstSessionMeta: sawFirstSessionMeta,
+                isChildOrFork: isChildOrFork,
+                childStartTimestamp: childStartTimestamp,
+                sawParentReplayMeta: sawParentReplayMeta,
+                sawChildActivityAfterMeta: sawChildActivityAfterMeta,
+                prevCumulative: prevCumulative
+            )
+            guard let data = try? JSONEncoder().encode(state), data.count <= 4096 else { return nil }
+            return data.base64EncodedString()
+        }
 
         func parse(_ line: Data) -> UsageBucket? {
             guard let row = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
                   let stamp = row["timestamp"] as? String,
                   let date = ISO8601DateParser.parse(stamp) else { return nil }
+            let ts = date.timeIntervalSince1970
             let type = row["type"] as? String ?? ""
             let payload = row["payload"] as? [String: Any] ?? [:]
+            let payloadType = payload["type"] as? String ?? ""
+
             if type == "session_meta" {
-                // The file name is the canonical session id. Only fill it when
-                // that cannot be derived, so a replayed parent meta cannot
-                // relabel this rollout.
-                if sessionID.isEmpty,
-                   let id = (payload["id"] as? String) ?? (payload["session_id"] as? String), !id.isEmpty {
-                    sessionID = id
+                if !sawFirstSessionMeta {
+                    sawFirstSessionMeta = true
+                    // The file name is the canonical session id. Only fill it when
+                    // that cannot be derived, so a replayed parent meta cannot
+                    // relabel this rollout.
+                    if sessionID.isEmpty,
+                       let id = (payload["id"] as? String) ?? (payload["session_id"] as? String), !id.isEmpty {
+                        sessionID = id
+                    }
+                    childStartTimestamp = ts
+                    isChildOrFork = CodexUsageCollector.isChildOrForkMeta(payload)
+                } else if isChildOrFork {
+                    // Subsequent session_meta in a sub-agent/fork rollout is a
+                    // replayed parent header; never overwrite classification or
+                    // sessionID, and mark that a parent replay prefix started.
+                    sawParentReplayMeta = true
+                    sawChildActivityAfterMeta = false
                 }
                 return nil
             }
+
             if type == "turn_context" {
-                if let name = payload["model"] as? String { model = name }
+                if let name = payload["model"] as? String, !name.isEmpty { model = name }
                 return nil
             }
-            guard type == "event_msg", (payload["type"] as? String) == "token_count" else { return nil }
+
+            if isChildOrFork && sawFirstSessionMeta {
+                let notBeforeChildStart = childStartTimestamp.map { ts >= $0 - 1e-6 } ?? true
+                if notBeforeChildStart {
+                    let isChildActivity =
+                        (type == "event_msg" && (
+                            payloadType == "task_started" ||
+                            payloadType == "thread_settings_applied" ||
+                            payloadType == "token_usage_record"
+                        )) ||
+                        type == "thread_settings_applied" ||
+                        type == "response_item" ||
+                        type == "token_usage_record"
+                    if isChildActivity {
+                        sawChildActivityAfterMeta = true
+                    }
+                }
+            }
+
+            guard type == "event_msg", payloadType == "token_count" else { return nil }
             let info = payload["info"] as? [String: Any] ?? [:]
             // total_token_usage is cumulative; last_token_usage is this call only.
             guard let usage = info["last_token_usage"] as? [String: Any] else { return nil }
-            let input = usage.int64("input_tokens")
-            let output = usage.int64("output_tokens")
+            let input = CodexUsageCollector.optionalNonNegativeInt64(usage, "input_tokens") ?? 0
+            let output = CodexUsageCollector.optionalNonNegativeInt64(usage, "output_tokens") ?? 0
             guard input > 0 || output > 0 else { return nil }
+
+            let lastTotal = CodexUsageCollector.optionalNonNegativeInt64(usage, "total_tokens")
+                ?? clampedAdd(input, output)
+            let totalUsage = info["total_token_usage"] as? [String: Any]
+            let cumTotal = totalUsage.flatMap {
+                CodexUsageCollector.optionalNonNegativeInt64($0, "total_tokens")
+            }
+
+            // Rule A: records older than the child/fork rollout start are parent replays.
+            if isChildOrFork, let startTS = childStartTimestamp, ts + 1e-6 < startTS {
+                if let cumTotal { prevCumulative = cumTotal }
+                return nil
+            }
+
+            // Rule B: Codex re-emits identical cumulative token_count snapshots on
+            // task_complete or state transitions with later timestamps. Filter them
+            // for both main and child sessions.
+            if let cumTotal, let prev = prevCumulative, cumTotal == prev {
+                return nil
+            }
+
+            // Rule C: cumulative monotonicity and delta self-consistency.
+            if let cumTotal {
+                if let prev = prevCumulative {
+                    if cumTotal < prev {
+                        // Cumulative counter reset (e.g. child starting at 0 after
+                        // replayed parent history). Count only if cumTotal == lastTotal.
+                        prevCumulative = cumTotal
+                        guard cumTotal == lastTotal else { return nil }
+                        if isChildOrFork { sawChildActivityAfterMeta = true }
+                    } else {
+                        let (delta, overflow) = cumTotal.subtractingReportingOverflow(prev)
+                        prevCumulative = cumTotal
+                        if isChildOrFork {
+                            if sawParentReplayMeta && !sawChildActivityAfterMeta {
+                                return nil
+                            }
+                            guard !overflow && delta == lastTotal else { return nil }
+                        }
+                    }
+                } else {
+                    prevCumulative = cumTotal
+                    if isChildOrFork {
+                        // Modern Codex sub-agents start independently from 0
+                        // (cumTotal == lastTotal). If a legacy fork first shows a
+                        // parent cumulative total > lastTotal, record it as baseline
+                        // and wait for subsequent exact-delta child calls.
+                        guard cumTotal == lastTotal else { return nil }
+                        sawChildActivityAfterMeta = true
+                    } else {
+                        guard cumTotal >= lastTotal else { return nil }
+                    }
+                }
+            } else if isChildOrFork {
+                // Very old logs without total_token_usage: require child activity
+                // and a timestamp strictly after childStartTimestamp.
+                guard sawChildActivityAfterMeta,
+                      let startTS = childStartTimestamp,
+                      ts > startTS + 1e-6 else { return nil }
+            }
+
             let name = model.isEmpty ? (info["model"] as? String ?? "") : model
-            let cached = usage["cached_input_tokens"] == nil ? nil : usage.int64("cached_input_tokens")
-            let total = usage["total_tokens"] == nil ? nil : usage.int64("total_tokens")
-            let cumulative = (info["total_token_usage"] as? [String: Any])?["total_tokens"] as? NSNumber
-            let identity = HistoryStore.digest(
-                "codex-usage|\(sessionID)|\(date.timeIntervalSince1970)|\(name)|\(input)|\(output)|" +
-                "\(cumulative?.int64Value ?? -1)")
+            let cached = CodexUsageCollector.optionalNonNegativeInt64(usage, "cached_input_tokens")
+            let total = CodexUsageCollector.optionalNonNegativeInt64(usage, "total_tokens")
+            let reasoning = CodexUsageCollector.optionalNonNegativeInt64(usage, "reasoning_output_tokens") ?? 0
+            // Preserve legacy v2 identity for main sessions so upgrading parserVersion
+            // from "2" to "3" never double-counts previously ingested main-session rows.
+            // Sub-agent/fork rollouts were previously skipped, so they use a timestamp-free
+            // cumulative key when total_token_usage is present.
+            let identitySource: String
+            if isChildOrFork, let cumTotal {
+                identitySource = "codex-usage|\(sessionID)|\(name)|\(input)|\(output)|\(cumTotal)"
+            } else {
+                identitySource = "codex-usage|\(sessionID)|\(ts)|\(name)|\(input)|\(output)|\(cumTotal ?? -1)"
+            }
+            let identity = HistoryStore.digest(identitySource)
             return UsageBucket(source: .codex, scope: "call:" + identity, model: name, kind: .call,
                 start: date, input: input, inputReported: true, cachedInput: cached, output: output,
-                reasoning: usage.int64("reasoning_output_tokens"), total: total, complete: true)
+                reasoning: reasoning, total: total, complete: true)
         }
     }
 
     func collect(store: HistoryStore, now: Date) {
+        _ = collectWithReport(store: store, now: now)
+    }
+
+    func collectWithReport(store: HistoryStore, now: Date) -> SourceCollectReport {
         let roots = [
             (home as NSString).appendingPathComponent("sessions"),
             (home as NSString).appendingPathComponent("archived_sessions")
@@ -381,7 +911,7 @@ final class CodexUsageCollector: UsageSourceCollector {
                 let checkpoint = store.checkpoint(source: "codex", location: path)
                 let needsScan = jsonlNeedsScan(
                     checkpoint,
-                    parserVersion: jsonlParserVersion,
+                    parserVersion: codexParserVersion,
                     inode: inode,
                     size: size,
                     mtime: date.timeIntervalSince1970
@@ -389,21 +919,60 @@ final class CodexUsageCollector: UsageSourceCollector {
                 files.append((path, date, needsScan, checkpoint))
             }
         }
-        // Continue unfinished scans first, then grow history forward in time.
-        // A bounded batch keeps the one-second menu-bar poll responsive.
-        files.sort { lhs, rhs in
-            if lhs.needsScan != rhs.needsScan { return lhs.needsScan && !rhs.needsScan }
-            return lhs.date < rhs.date
+        guard !files.isEmpty else {
+            return SourceCollectReport(usagePhase: .idle)
         }
-        for file in files.prefix(60) {
+        // Only scan files that actually need work so idle runs do zero tail reads.
+        // Grow history forward in time in bounded batches to keep polling responsive.
+        let pending = files
+            .filter(\.needsScan)
+            .sorted { lhs, rhs in
+                if lhs.date != rhs.date { return lhs.date < rhs.date }
+                return lhs.path < rhs.path
+            }
+        guard !pending.isEmpty else {
+            return SourceCollectReport(usagePhase: .ok, usageRecordsWritten: 0)
+        }
+
+        let batch = Array(pending.prefix(60))
+        var totalWritten = 0
+        var errorCount = 0
+        var firstError: String?
+        for file in batch {
             let parser = LineParser()
             parser.sessionID = CodexHome.sessionID(fromRolloutPath: file.path) ?? ""
-            let skipReplay = Self.isReplayRollout(file.path)
-            scanJSONL(path: file.path, checkpointSource: "codex", store: store,
-                      parserVersion: jsonlParserVersion, now: now,
-                      existingCheckpoint: .some(file.checkpoint),
-                      parse: skipReplay ? { _ in nil } : { parser.parse($0) })
+            let result = scanJSONL(
+                path: file.path,
+                checkpointSource: "codex",
+                store: store,
+                parserVersion: codexParserVersion,
+                now: now,
+                existingCheckpoint: .some(file.checkpoint),
+                restoreState: { parser.restoreState($0) },
+                saveState: { parser.encodeState() },
+                parse: { parser.parse($0) }
+            )
+            totalWritten += result.recordsWritten
+            if let error = result.error {
+                errorCount += 1
+                if firstError == nil { firstError = error }
+            }
         }
+        let phase: CollectorPhase
+        if errorCount == 0 {
+            phase = .ok
+        } else if errorCount == batch.count {
+            phase = .error
+        } else {
+            phase = .warning
+        }
+        let detail = pending.count > batch.count ? "Scanned \(batch.count) of \(pending.count) pending files" : nil
+        return SourceCollectReport(
+            usagePhase: phase,
+            usageRecordsWritten: totalWritten,
+            usageError: firstError,
+            detail: detail
+        )
     }
 }
 
@@ -458,6 +1027,10 @@ final class ClaudeUsageCollector: UsageSourceCollector {
     }
 
     func collect(store: HistoryStore, now: Date) {
+        _ = collectWithReport(store: store, now: now)
+    }
+
+    func collectWithReport(store: HistoryStore, now: Date) -> SourceCollectReport {
         let root = (home as NSString).appendingPathComponent("projects")
         var files: [(path: String, date: Date, needsScan: Bool, checkpoint: IngestCheckpoint?)] = []
         for path in jsonlFiles(in: root) {
@@ -475,20 +1048,58 @@ final class ClaudeUsageCollector: UsageSourceCollector {
             )
             files.append((path, date, needsScan, checkpoint))
         }
-        // Scan pending transcripts first, newest active sessions first, so older
-        // logs never starve recently created or updated sessions past the cap.
-        files.sort { lhs, rhs in
-            if lhs.needsScan != rhs.needsScan { return lhs.needsScan && !rhs.needsScan }
-            if lhs.date != rhs.date { return lhs.date > rhs.date }
-            return lhs.path < rhs.path
+        guard !files.isEmpty else {
+            return SourceCollectReport(usagePhase: .idle)
         }
-        for file in files.prefix(80) {
-            scanJSONL(path: file.path, checkpointSource: "claude", store: store,
-                      parserVersion: claudeParserVersion, now: now,
-                      existingCheckpoint: .some(file.checkpoint),
-                      maxSkipBudget: maxSkipBudget,
-                      parse: parse)
+        // Scan only pending transcripts, newest active sessions first, so older
+        // logs never starve recently created or updated sessions past the cap
+        // and idle runs perform zero redundant tail reads.
+        let pending = files
+            .filter(\.needsScan)
+            .sorted { lhs, rhs in
+                if lhs.date != rhs.date { return lhs.date > rhs.date }
+                return lhs.path < rhs.path
+            }
+        guard !pending.isEmpty else {
+            return SourceCollectReport(usagePhase: .ok, usageRecordsWritten: 0)
         }
+
+        let batch = Array(pending.prefix(80))
+        var totalWritten = 0
+        var errorCount = 0
+        var firstError: String?
+        for file in batch {
+            let result = scanJSONL(
+                path: file.path,
+                checkpointSource: "claude",
+                store: store,
+                parserVersion: claudeParserVersion,
+                now: now,
+                existingCheckpoint: .some(file.checkpoint),
+                maxSkipBudget: maxSkipBudget,
+                parse: parse
+            )
+            totalWritten += result.recordsWritten
+            if let error = result.error {
+                errorCount += 1
+                if firstError == nil { firstError = error }
+            }
+        }
+        let phase: CollectorPhase
+        if errorCount == 0 {
+            phase = .ok
+        } else if errorCount == batch.count {
+            phase = .error
+        } else {
+            phase = .warning
+        }
+        let detail = pending.count > batch.count ? "Scanned \(batch.count) of \(pending.count) pending files" : nil
+        return SourceCollectReport(
+            usagePhase: phase,
+            usageRecordsWritten: totalWritten,
+            usageError: firstError,
+            detail: detail
+        )
     }
 }
 
@@ -496,20 +1107,101 @@ final class ClaudeUsageCollector: UsageSourceCollector {
 
 final class OpenCodeUsageCollector: UsageSourceCollector {
     let source: SourceMode = .opencode
+    private static let batchLimit = 2000
     private let path: String
 
     init(path: String = OpenCodeReader.dbPath) { self.path = path }
 
+    private static func parseProgress(_ progress: String?) -> (v2: Int64, v1: Int64) {
+        guard let progress, !progress.isEmpty else { return (0, 0) }
+        if let single = Int64(progress) {
+            let value = max(0, single)
+            return (value, value)
+        }
+        var v2: Int64 = 0
+        var v1: Int64 = 0
+        for part in progress.split(separator: ";") {
+            if part.hasPrefix("v2:"), let value = Int64(part.dropFirst(3)) {
+                v2 = max(0, value)
+            } else if part.hasPrefix("v1:"), let value = Int64(part.dropFirst(3)) {
+                v1 = max(0, value)
+            }
+        }
+        return (v2, v1)
+    }
+
+    private static func optionalNonNegativeTokenCount(_ statement: OpaquePointer?, column: Int32) -> Int64? {
+        switch sqlite3_column_type(statement, column) {
+        case SQLITE_NULL:
+            return nil
+        case SQLITE_INTEGER:
+            return max(0, sqlite3_column_int64(statement, column))
+        case SQLITE_FLOAT:
+            let value = sqlite3_column_double(statement, column)
+            guard value.isFinite else { return nil }
+            if value <= 0 { return 0 }
+            if value >= Double(Int64.max) { return .max }
+            return Int64(value)
+        default:
+            return nil
+        }
+    }
+
+    private static func cursorTimestamp(_ statement: OpaquePointer?, column: Int32) -> Int64? {
+        switch sqlite3_column_type(statement, column) {
+        case SQLITE_INTEGER:
+            return sqlite3_column_int64(statement, column)
+        case SQLITE_FLOAT:
+            let value = sqlite3_column_double(statement, column)
+            guard value.isFinite else { return nil }
+            let rounded = ceil(value)
+            if rounded >= Double(Int64.max) { return .max }
+            if rounded <= Double(Int64.min) { return .min }
+            return Int64(rounded)
+        default:
+            return nil
+        }
+    }
+
     func collect(store: HistoryStore, now: Date) {
-        guard let db = openReadOnly(path) else { return }
+        _ = collectWithReport(store: store, now: now)
+    }
+
+    func collectWithReport(store: HistoryStore, now: Date) -> SourceCollectReport {
+        guard FileManager.default.fileExists(atPath: path) else {
+            return SourceCollectReport(usagePhase: .idle)
+        }
+        guard let db = openReadOnly(path) else {
+            return SourceCollectReport(usagePhase: .error, usageError: "Unable to open OpenCode database")
+        }
         defer { sqlite3_close_v2(db) }
+
         let checkpoint = store.checkpoint(source: "opencode", location: path)
-        let previous = Int64(checkpoint?.progress ?? "") ?? 0
+        let previous: (v2: Int64, v1: Int64)
+        if checkpoint?.parserVersion == opencodeParserVersion {
+            previous = Self.parseProgress(checkpoint?.progress)
+        } else {
+            previous = (0, 0)
+        }
+
         var merged: [String: UsageBucket] = [:]
-        var latest = previous
+        var latestV2 = previous.v2
+        var latestV1 = previous.v1
+        var v2ReachedEnd = true
+        var v1ReachedEnd = true
+        var foundAnyTable = false
 
         for v2 in [true, false] {
             let table = v2 ? "session_message" : "message"
+            switch sqliteTablePresence(db, named: table) {
+            case .missing:
+                continue
+            case .error:
+                return SourceCollectReport(usagePhase: .error, usageError: "Failed to inspect OpenCode table \(table)")
+            case .present:
+                foundAnyTable = true
+            }
+
             let role = v2 ? "type = 'assistant'" : "json_extract(data,'$.role') = 'assistant'"
             let sql = """
                 SELECT id, session_id,
@@ -517,50 +1209,92 @@ final class OpenCodeUsageCollector: UsageSourceCollector {
                        json_extract(data,'$.tokens.input'),
                        json_extract(data,'$.tokens.reasoning'),
                        coalesce(json_extract(data,'$.model.id'),json_extract(data,'$.modelID')),
-                       json_extract(data,'$.time.completed')
+                       json_extract(data,'$.time.completed'),
+                       CASE WHEN json_type(data,'$.tokens.cache.read') IN ('integer','real')
+                            THEN json_extract(data,'$.tokens.cache.read') END,
+                       CASE WHEN json_type(data,'$.tokens.cache.write') IN ('integer','real')
+                            THEN json_extract(data,'$.tokens.cache.write') END
                 FROM \(table)
                 WHERE \(role) AND json_type(data,'$.time.completed') IN ('integer','real')
                   AND json_extract(data,'$.time.completed') > ?
-                ORDER BY json_extract(data,'$.time.completed') ASC LIMIT 2000
+                ORDER BY json_extract(data,'$.time.completed') ASC LIMIT \(Self.batchLimit)
                 """
             var statement: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { continue }
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+                return SourceCollectReport(usagePhase: .error, usageError: "Failed to query OpenCode table \(table)")
+            }
             defer { sqlite3_finalize(statement) }
-            sqlite3_bind_int64(statement, 1, previous)
-            while sqlite3_step(statement) == SQLITE_ROW {
-                let completed = sqlite3_column_int64(statement, 6)
-                let output = sqlite3_column_int64(statement, 2)
-                let input = sqlite3_column_int64(statement, 3)
-                guard output > 0 || input > 0, let id = columnText(statement, 0) else { continue }
-                latest = max(latest, completed)
-                // A copied store regenerates neither id; session + message is
-                // the stable call identity across roots and profiles.
-                let sessionID = columnText(statement, 1) ?? ""
-                let bucket = UsageBucket(source: .opencode,
-                    scope: "opencode:\(sessionID):\(id)",
-                    model: columnText(statement, 5) ?? "", kind: .call,
-                    start: Date(timeIntervalSince1970: Double(completed) / 1000),
-                    input: input, inputReported: true, cachedInput: nil, output: output,
-                    reasoning: sqlite3_column_int64(statement, 4), total: nil, complete: true)
-                if let current = merged[bucket.scope] {
-                    if bucket.quality > current.quality ||
-                        (bucket.quality == current.quality && bucket.start < current.start) {
+            sqlite3_bind_int64(statement, 1, v2 ? previous.v2 : previous.v1)
+
+            var rowCount = 0
+            while true {
+                let stepStatus = sqlite3_step(statement)
+                if stepStatus == SQLITE_ROW {
+                    rowCount += 1
+                    guard let cursor = Self.cursorTimestamp(statement, column: 6) else { continue }
+                    if v2 {
+                        latestV2 = max(latestV2, cursor)
+                    } else {
+                        latestV1 = max(latestV1, cursor)
+                    }
+                    let output = Self.optionalNonNegativeTokenCount(statement, column: 2) ?? 0
+                    let input = Self.optionalNonNegativeTokenCount(statement, column: 3) ?? 0
+                    guard output > 0 || input > 0, let id = columnText(statement, 0) else { continue }
+                    let cacheRead = Self.optionalNonNegativeTokenCount(statement, column: 7)
+                    let cacheWrite = Self.optionalNonNegativeTokenCount(statement, column: 8)
+                    let cachedInput: Int64?
+                    if cacheRead == nil && cacheWrite == nil {
+                        cachedInput = nil
+                    } else {
+                        cachedInput = clampedAdd(cacheRead ?? 0, cacheWrite ?? 0)
+                    }
+                    let reasoning = Self.optionalNonNegativeTokenCount(statement, column: 4) ?? 0
+                    let completed = sqlite3_column_int64(statement, 6)
+                    // A copied store regenerates neither id; session + message is
+                    // the stable call identity across roots and profiles.
+                    let sessionID = columnText(statement, 1) ?? ""
+                    let bucket = UsageBucket(source: .opencode,
+                        scope: "opencode:\(sessionID):\(id)",
+                        model: columnText(statement, 5) ?? "", kind: .call,
+                        start: Date(timeIntervalSince1970: Double(completed) / 1000),
+                        input: input, inputReported: true, cachedInput: cachedInput, output: output,
+                        reasoning: reasoning, total: nil, complete: true)
+                    if let current = merged[bucket.scope] {
+                        if bucket.quality > current.quality ||
+                            (bucket.quality == current.quality && bucket.start < current.start) {
+                            merged[bucket.scope] = bucket
+                        }
+                    } else {
                         merged[bucket.scope] = bucket
                     }
+                } else if stepStatus == SQLITE_DONE {
+                    break
                 } else {
-                    merged[bucket.scope] = bucket
+                    return SourceCollectReport(usagePhase: .error, usageError: "SQLite error reading OpenCode table \(table)")
                 }
             }
+            if rowCount >= Self.batchLimit {
+                if v2 { v2ReachedEnd = false } else { v1ReachedEnd = false }
+            }
         }
+
+        guard foundAnyTable else {
+            return SourceCollectReport(usagePhase: .warning, detail: "No OpenCode message tables found")
+        }
+
         let buckets = merged.values.sorted { $0.start < $1.start }
-        let progress = String(latest)
+        let progress = "v2:\(latestV2);v1:\(latestV1)"
+        let complete = v2ReachedEnd && v1ReachedEnd
         if buckets.isEmpty && checkpoint?.progress == progress &&
-            checkpoint?.parserVersion == "1" && checkpoint?.complete == true {
-            return
+            checkpoint?.parserVersion == opencodeParserVersion && checkpoint?.complete == complete {
+            return SourceCollectReport(usagePhase: .ok, usageRecordsWritten: 0)
         }
         let cp = IngestCheckpoint(source: "opencode", location: path, progress: progress,
-            parserVersion: "1", complete: true, updatedAt: now)
-        _ = store.saveUsageCommit(buckets, checkpoint: cp)
+            parserVersion: opencodeParserVersion, complete: complete, updatedAt: now)
+        let committed = commitUsageBuckets(buckets, checkpoint: cp, store: store)
+        return committed.ok
+            ? SourceCollectReport(usagePhase: .ok, usageRecordsWritten: committed.written)
+            : SourceCollectReport(usagePhase: .error, usageError: "Failed to commit OpenCode usage batch")
     }
 }
 
@@ -575,32 +1309,6 @@ final class AntigravityUsageCollector: UsageSourceCollector {
 
     init(roots: (() -> [String])? = nil) {
         self.rootsProvider = roots ?? { AntigravityReader.defaultRoots() }
-    }
-
-    private enum TablePresence {
-        case present
-        case missing
-        case error
-    }
-
-    private func tablePresence(_ db: OpaquePointer, named name: String) -> TablePresence {
-        var statement: OpaquePointer?
-        let sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1"
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
-            return .error
-        }
-        defer { sqlite3_finalize(statement) }
-        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        let status = name.withCString { sqlite3_bind_text(statement, 1, $0, -1, transient) }
-        guard status == SQLITE_OK else { return .error }
-        switch sqlite3_step(statement) {
-        case SQLITE_ROW:
-            return .present
-        case SQLITE_DONE:
-            return .missing
-        default:
-            return .error
-        }
     }
 
     private func conversationIDs(_ path: String) -> [String]? {
@@ -641,7 +1349,7 @@ final class AntigravityUsageCollector: UsageSourceCollector {
     }
 
     private func steps(_ db: OpaquePointer) -> [Int: StepInfo]? {
-        switch tablePresence(db, named: "steps") {
+        switch sqliteTablePresence(db, named: "steps") {
         case .missing:
             return [:]
         case .error:
@@ -729,8 +1437,8 @@ final class AntigravityUsageCollector: UsageSourceCollector {
         return shift == 0 ? result : nil
     }
 
-    private func collect(conversation path: String, id: String, store: HistoryStore, now: Date) {
-        guard let before = SQLiteDatabaseStamp(path) else { return }
+    private func collect(conversation path: String, id: String, store: HistoryStore, now: Date) -> (written: Int, error: String?) {
+        guard let before = SQLiteDatabaseStamp(path) else { return (0, nil) }
         let checkpoint = store.checkpoint(source: "antigravity", location: path)
         var previous: Int64 = -1
         if let checkpoint, checkpoint.parserVersion == Self.parserVersion {
@@ -738,7 +1446,7 @@ final class AntigravityUsageCollector: UsageSourceCollector {
             if let savedLatest = Int64(parts[0]) { previous = savedLatest }
             if parts.count == 2, checkpoint.complete, !parts[1].isEmpty,
                String(parts[1]) == before.fingerprint {
-                return
+                return (0, nil)
             }
         } else if let checkpoint, let savedLatest = Int64(checkpoint.progress) {
             previous = savedLatest
@@ -761,15 +1469,19 @@ final class AntigravityUsageCollector: UsageSourceCollector {
 
         var readSucceeded = true
         do {
-            guard let db = openReadOnly(path) else { return }
+            guard let db = openReadOnly(path) else {
+                return (0, "Unable to open Antigravity conversation database \(id)")
+            }
             databaseReadCount += 1
             defer { sqlite3_close_v2(db) }
-            guard let steps = steps(db) else { return }
+            guard let steps = steps(db) else {
+                return (0, "Failed to read Antigravity steps table for \(id)")
+            }
 
             // Older builds write usage into gen_metadata; newer ones keep it in
             // steps.metadata. Both expose native response/provider/message ids, so
             // one logical call is merged once and the richest payload wins.
-            switch tablePresence(db, named: "gen_metadata") {
+            switch sqliteTablePresence(db, named: "gen_metadata") {
             case .missing:
                 break
             case .error:
@@ -827,24 +1539,69 @@ final class AntigravityUsageCollector: UsageSourceCollector {
         }
         // Any transient SQLite error (such as SQLITE_BUSY / SQLITE_LOCKED) must
         // never advance the checkpoint or cache a stable stamp; retry next run.
-        guard readSucceeded else { return }
+        guard readSucceeded else {
+            return (0, "Transient SQLite error while reading Antigravity conversation \(id)")
+        }
         let after = SQLiteDatabaseStamp(path)
         let stableStamp = (after == before) ? before.fingerprint : ""
         let buckets = merged.values.sorted { $0.start < $1.start }
         let cp = IngestCheckpoint(source: "antigravity", location: path,
             progress: "\(latest);\(stableStamp)",
             parserVersion: Self.parserVersion, complete: !stableStamp.isEmpty, updatedAt: now)
-        _ = store.saveUsageCommit(buckets, checkpoint: cp)
+        let committed = commitUsageBuckets(buckets, checkpoint: cp, store: store)
+        return (committed.written, committed.ok ? nil : "Failed to commit Antigravity usage batch")
     }
 
     func collect(store: HistoryStore, now: Date) {
+        _ = collectWithReport(store: store, now: now)
+    }
+
+    func collectWithReport(store: HistoryStore, now: Date) -> SourceCollectReport {
+        var foundSummaryDB = false
+        var totalWritten = 0
+        var attempts = 0
+        var errorCount = 0
+        var firstError: String?
+
         for root in rootsProvider() {
             let summaryPath = "\(root)/conversation_summaries.db"
-            guard let ids = summaryCaches[root, default: .init()].read(summaryPath, load: conversationIDs) else { continue }
+            guard FileManager.default.fileExists(atPath: summaryPath) else { continue }
+            foundSummaryDB = true
+            guard let ids = summaryCaches[root, default: .init()].read(summaryPath, load: conversationIDs) else {
+                attempts += 1
+                errorCount += 1
+                if firstError == nil { firstError = "Failed to read Antigravity conversation_summaries.db" }
+                continue
+            }
             for id in ids where UUID(uuidString: id) != nil {
-                collect(conversation: "\(root)/conversations/\(id).db", id: id, store: store, now: now)
+                let conversationPath = "\(root)/conversations/\(id).db"
+                guard FileManager.default.fileExists(atPath: conversationPath) else { continue }
+                attempts += 1
+                let result = collect(conversation: conversationPath, id: id, store: store, now: now)
+                totalWritten += result.written
+                if let error = result.error {
+                    errorCount += 1
+                    if firstError == nil { firstError = error }
+                }
             }
         }
+
+        guard foundSummaryDB else {
+            return SourceCollectReport(usagePhase: .idle)
+        }
+        let phase: CollectorPhase
+        if errorCount == 0 {
+            phase = .ok
+        } else if attempts > 0 && errorCount == attempts {
+            phase = .error
+        } else {
+            phase = .warning
+        }
+        return SourceCollectReport(
+            usagePhase: phase,
+            usageRecordsWritten: totalWritten,
+            usageError: firstError
+        )
     }
 }
 
@@ -960,22 +1717,62 @@ final class HermesUsageCollector: UsageSourceCollector {
     }
 
     func collect(store: HistoryStore, now: Date) {
+        _ = collectWithReport(store: store, now: now)
+    }
+
+    func collectWithReport(store: HistoryStore, now: Date) -> SourceCollectReport {
         let root = URL(fileURLWithPath: home)
         let hook = HermesReader.logURL(home: home)
         let logs = (0...3).map { root.appendingPathComponent("logs/agent.log\($0 == 0 ? "" : ".\($0)")").path }
         let hooks = [hook.appendingPathExtension("1").path, hook.path]
-        let indexedHooks = hookCalls(paths: hooks)
-        for path in hooks {
-            scanJSONL(path: path, checkpointSource: "hermes", store: store,
-                      parserVersion: jsonlParserVersion, now: now, parse: parseHook)
+        let existingHooks = hooks.filter { FileManager.default.fileExists(atPath: $0) }
+        let existingLogs = logs.reversed().filter { FileManager.default.fileExists(atPath: $0) }
+        guard !existingHooks.isEmpty || !existingLogs.isEmpty else {
+            return SourceCollectReport(usagePhase: .idle)
         }
-        for path in logs.reversed() {
-            scanJSONL(path: path, checkpointSource: "hermes", store: store,
-                      parserVersion: jsonlParserVersion, now: now, parse: { line in
+
+        let indexedHooks = hookCalls(paths: existingHooks)
+        var totalWritten = 0
+        var attempts = 0
+        var errorCount = 0
+        var firstError: String?
+
+        for path in existingHooks {
+            attempts += 1
+            let result = scanJSONL(path: path, checkpointSource: "hermes", store: store,
+                                   parserVersion: jsonlParserVersion, now: now, parse: parseHook)
+            totalWritten += result.recordsWritten
+            if let error = result.error {
+                errorCount += 1
+                if firstError == nil { firstError = error }
+            }
+        }
+        for path in existingLogs {
+            attempts += 1
+            let result = scanJSONL(path: path, checkpointSource: "hermes", store: store,
+                                   parserVersion: jsonlParserVersion, now: now, parse: { line in
                 guard let bucket = parseLog(line), !indexedHooks.contains(bucket) else { return nil }
                 return bucket
             })
+            totalWritten += result.recordsWritten
+            if let error = result.error {
+                errorCount += 1
+                if firstError == nil { firstError = error }
+            }
         }
+        let phase: CollectorPhase
+        if errorCount == 0 {
+            phase = .ok
+        } else if errorCount == attempts {
+            phase = .error
+        } else {
+            phase = .warning
+        }
+        return SourceCollectReport(
+            usagePhase: phase,
+            usageRecordsWritten: totalWritten,
+            usageError: firstError
+        )
     }
 }
 
@@ -1034,9 +1831,38 @@ final class CursorUsageCollector: UsageSourceCollector {
     }
 
     func collect(store: HistoryStore, now: Date) {
-        for path in [path + ".1", path] {
-            scanJSONL(path: path, checkpointSource: "cursor", store: store,
-                      parserVersion: jsonlParserVersion, now: now, parse: parse)
+        _ = collectWithReport(store: store, now: now)
+    }
+
+    func collectWithReport(store: HistoryStore, now: Date) -> SourceCollectReport {
+        let existingPaths = [path + ".1", path].filter { FileManager.default.fileExists(atPath: $0) }
+        guard !existingPaths.isEmpty else {
+            return SourceCollectReport(usagePhase: .idle)
         }
+        var totalWritten = 0
+        var errorCount = 0
+        var firstError: String?
+        for logPath in existingPaths {
+            let result = scanJSONL(path: logPath, checkpointSource: "cursor", store: store,
+                                   parserVersion: jsonlParserVersion, now: now, parse: parse)
+            totalWritten += result.recordsWritten
+            if let error = result.error {
+                errorCount += 1
+                if firstError == nil { firstError = error }
+            }
+        }
+        let phase: CollectorPhase
+        if errorCount == 0 {
+            phase = .ok
+        } else if errorCount == existingPaths.count {
+            phase = .error
+        } else {
+            phase = .warning
+        }
+        return SourceCollectReport(
+            usagePhase: phase,
+            usageRecordsWritten: totalWritten,
+            usageError: firstError
+        )
     }
 }

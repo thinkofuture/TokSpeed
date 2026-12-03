@@ -408,7 +408,8 @@ final class RolloutReader {
                 let payloadType = (payload["type"] as? String) ?? ""
                 switch (type, payloadType) {
                 case ("session_meta", _):
-                    if let id = (payload["id"] as? String) ?? (payload["session_id"] as? String), !id.isEmpty {
+                    if sessionID.isEmpty,
+                       let id = (payload["id"] as? String) ?? (payload["session_id"] as? String), !id.isEmpty {
                         sessionID = id
                     }
                 case ("turn_context", _):
@@ -465,7 +466,8 @@ final class RolloutReader {
 
         switch (type, payloadType) {
         case ("session_meta", _):
-            if let id = (payload["id"] as? String) ?? (payload["session_id"] as? String), !id.isEmpty {
+            if sessionID.isEmpty,
+               let id = (payload["id"] as? String) ?? (payload["session_id"] as? String), !id.isEmpty {
                 sessionID = id
             }
         case ("turn_context", _):

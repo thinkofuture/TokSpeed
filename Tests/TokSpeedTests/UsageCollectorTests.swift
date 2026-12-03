@@ -100,8 +100,11 @@ func testUsageCollectorIncrementalScan() throws {
         "timestamp": "2026-01-01T00:06:00Z", "type": "session_meta",
         "payload": ["id": forkUUID, "forked_from_id": uuid]
     ])
-    let replayed = try codexToken(stamp: "2026-01-01T00:06:01Z", input: 999, output: 99, cumulative: 999)
-    try usageTestWrite([forkMeta, context, replayed].joined(separator: "\n"), to: forkPath)
+    // Replayed parent cumulative snapshot (cum > last) must be skipped, while
+    // a subsequent child delta (cum == prev + last) must be recorded once.
+    let replayed = try codexToken(stamp: "2026-01-01T00:06:01Z", input: 999, output: 99, cumulative: 5000)
+    let forkChildCall = try codexToken(stamp: "2026-01-01T00:06:05Z", input: 40, output: 10, cumulative: 5050)
+    try usageTestWrite([forkMeta, context, replayed, forkChildCall].joined(separator: "\n"), to: forkPath)
 
     let agentUUID = "00000000-0000-0000-0000-000000000003"
     let agentPath = "\(sessions)/rollout-2026-01-01T00-00-00-\(agentUUID).jsonl"
@@ -109,14 +112,35 @@ func testUsageCollectorIncrementalScan() throws {
         "timestamp": "2026-01-01T00:07:00Z", "type": "session_meta",
         "payload": ["id": agentUUID, "source": ["subagent": ["kind": "collab"]]]
     ])
-    let agentToken = try codexToken(stamp: "2026-01-01T00:07:01Z", input: 888, output: 88, cumulative: 888)
-    try usageTestWrite([agentMeta, context, agentToken].joined(separator: "\n"), to: agentPath)
+    let replayedParentMeta = try usageTestLine([
+        "timestamp": "2026-01-01T00:00:00Z", "type": "session_meta",
+        "payload": ["id": uuid, "cwd": "/tmp/demo"]
+    ])
+    let replayedParentToken = try codexToken(stamp: "2026-01-01T00:01:00Z", input: 100, output: 20, cumulative: 120)
+    let agentStart = try usageTestLine([
+        "timestamp": "2026-01-01T00:07:01Z", "type": "event_msg",
+        "payload": ["type": "task_started"]
+    ])
+    let agentToken = try codexToken(stamp: "2026-01-01T00:07:02Z", input: 60, output: 15, cumulative: 75)
+    let agentDuplicateSnapshot = try codexToken(stamp: "2026-01-01T00:07:03Z", input: 60, output: 15, cumulative: 75)
+    try usageTestWrite(
+        [agentMeta, replayedParentMeta, replayedParentToken, agentStart, context, agentToken, agentDuplicateSnapshot]
+            .joined(separator: "\n"),
+        to: agentPath
+    )
 
     let compressed = "\(archived)/rollout-2026-01-01T00-00-00-\(uuid).jsonl.zst"
     try Data([0x28, 0xb5, 0x2f, 0xfd]).write(to: URL(fileURLWithPath: compressed))
     codex.collect(store: store, now: now)
-    precondition(store.usageBuckets(query: .init(sources: [.codex])).count == 3,
-                 "Fork/sub-agent replays and compressed-only rollouts are not counted twice")
+    let codexBuckets = store.usageBuckets(query: .init(sources: [.codex]))
+    precondition(codexBuckets.count == 5,
+                 "Fork/sub-agent parent replays and duplicate snapshots are skipped while own child calls are counted")
+    precondition(codexBuckets.contains { $0.input == 40 && $0.output == 10 },
+                 "Fork rollout's own incremental call must be collected")
+    precondition(codexBuckets.contains { $0.input == 60 && $0.output == 15 },
+                 "Sub-agent rollout's own zero-based call must be collected")
+    precondition(!codexBuckets.contains { $0.input == 999 && $0.output == 99 },
+                 "Replayed parent token_count must not enter usage")
 
     // Claude writes one API call as several assistant lines. The call identity,
     // not the line, decides how many calls are counted, and the richest copy wins.
