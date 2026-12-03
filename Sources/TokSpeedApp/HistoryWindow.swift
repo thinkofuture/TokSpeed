@@ -139,11 +139,27 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
     private let scrollView = NSScrollView(frame: .zero)
     private let usageScrollView = NSScrollView(frame: .zero)
 
+    private let installedSourcesProvider: (() -> Set<SourceMode>)?
+    private(set) var displayedTools: [SourceMode]
     private var samples: [SpeedHistorySample] = []
     private var usageRows: [UsageBucket] = []
     private let queryQueue = DispatchQueue(label: "io.github.thinkofuture.tokspeed.history-query", qos: .userInitiated)
     private let generationLock = NSLock()
     private var reloadGeneration: UInt64 = 0
+
+    var selectedPage: HistoryPage {
+        HistoryPage(rawValue: pagePopup.indexOfSelectedItem) ?? .speed
+    }
+
+    var selectedRange: HistoryRange {
+        HistoryRange(rawValue: rangePopup.indexOfSelectedItem) ?? .week
+    }
+
+    var selectedSource: SourceMode? {
+        let index = toolPopup.indexOfSelectedItem - 1
+        guard displayedTools.indices.contains(index) else { return nil }
+        return displayedTools[index]
+    }
 
     private func nextReloadGeneration() -> UInt64 {
         generationLock.lock()
@@ -164,8 +180,17 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
         return formatter
     }()
 
-    init(store: HistoryStore = HistoryStore()) {
+    init(store: HistoryStore = HistoryStore(),
+         installedSourcesProvider: (() -> Set<SourceMode>)? = nil) {
         self.store = store
+        self.installedSourcesProvider = installedSourcesProvider
+        if let provider = installedSourcesProvider {
+            let installed = provider()
+            let initial = SourceMode.allTools.filter { installed.contains($0) }
+            self.displayedTools = initial.isEmpty ? SourceMode.allTools : initial
+        } else {
+            self.displayedTools = SourceMode.allTools
+        }
         let window = HistoryWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 520),
             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = L10n.text("History")
@@ -183,7 +208,7 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
         rangePopup.addItems(withTitles: HistoryRange.allCases.map(\.label))
         rangePopup.selectItem(at: HistoryRange.week.rawValue)
         basisPopup.addItems(withTitles: BasisFilter.allCases.map(\.label))
-        toolPopup.addItems(withTitles: [L10n.text("All tools")] + SourceMode.allTools.map(\.label))
+        toolPopup.addItems(withTitles: [L10n.text("All tools")] + displayedTools.map(\.label))
         modelPopup.addItem(withTitle: L10n.text("All models"))
         for popup in [pagePopup, toolPopup, rangePopup, basisPopup, modelPopup] {
             popup.target = self
@@ -271,8 +296,46 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
         reload()
     }
 
+    func configure(page: HistoryPage? = nil,
+                   range: HistoryRange? = nil,
+                   source: SourceMode? = nil) {
+        if let page {
+            pagePopup.selectItem(at: page.rawValue)
+        }
+        if let range {
+            rangePopup.selectItem(at: range.rawValue)
+        }
+        if let source {
+            if source == .auto {
+                toolPopup.selectItem(at: 0)
+            } else {
+                if !displayedTools.contains(source) {
+                    let expanded = SourceMode.allTools.filter { displayedTools.contains($0) || $0 == source }
+                    applyTools(expanded, selected: source)
+                } else if let index = displayedTools.firstIndex(of: source) {
+                    toolPopup.selectItem(at: index + 1)
+                }
+            }
+        }
+        reload()
+    }
+
+    func open(page: HistoryPage? = nil,
+              range: HistoryRange? = nil,
+              source: SourceMode? = nil,
+              sender: Any? = nil) {
+        if page != nil || range != nil || source != nil {
+            configure(page: page, range: range, source: source)
+        } else {
+            reload()
+        }
+        NSApp?.activate(ignoringOtherApps: true)
+        showWindow(sender)
+        window?.makeKeyAndOrderFront(sender)
+    }
+
     func reload() {
-        let page = HistoryPage(rawValue: pagePopup.indexOfSelectedItem) ?? .speed
+        let page = selectedPage
         let isSpeed = page == .speed
         basisPopup.isHidden = !isSpeed
         trendCaption.isHidden = !isSpeed
@@ -285,18 +348,20 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
         usageScrollView.isHidden = isSpeed
         if isSpeed { usageLabel.isHidden = true }
 
-        let selectedTool = toolPopup.indexOfSelectedItem - 1
-        let sources: Set<SourceMode>? = selectedTool >= 0 && selectedTool < SourceMode.allTools.count
-            ? [SourceMode.allTools[selectedTool]] : nil
+        let currentSource = selectedSource
+        let sources: Set<SourceMode>? = currentSource.map { [$0] }
         let selectedModel = modelPopup.indexOfSelectedItem > 0 ? modelPopup.titleOfSelectedItem : nil
-        let range = HistoryRange(rawValue: rangePopup.indexOfSelectedItem) ?? .week
+        let range = selectedRange
         let from = range.from()
         let basis = BasisFilter(rawValue: basisPopup.indexOfSelectedItem)?.bases
 
         let generation = nextReloadGeneration()
         let store = self.store
+        let shouldFilterTools = installedSourcesProvider != nil
         queryQueue.async { [weak self] in
             guard let self, self.currentReloadGeneration() == generation else { return }
+            let available = shouldFilterTools ? store.availableSources().all : []
+            guard self.currentReloadGeneration() == generation else { return }
             let models = isSpeed ? store.distinctModels(sources: sources)
                                  : store.distinctUsageModels(sources: sources)
             guard self.currentReloadGeneration() == generation else { return }
@@ -310,6 +375,7 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
                 let stats = store.speedStats(query: query)
                 DispatchQueue.main.async {
                     guard self.currentReloadGeneration() == generation else { return }
+                    self.refreshDisplayedTools(availableInStore: available, keeping: currentSource)
                     self.applyModels(models, selected: effectiveModel)
                     self.applySpeedStats(stats)
                 }
@@ -321,10 +387,32 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
                 let stats = store.usageStats(query: query)
                 DispatchQueue.main.async {
                     guard self.currentReloadGeneration() == generation else { return }
+                    self.refreshDisplayedTools(availableInStore: available, keeping: currentSource)
                     self.applyModels(models, selected: effectiveModel)
                     self.applyUsageStats(stats)
                 }
             }
+        }
+    }
+
+    private func refreshDisplayedTools(availableInStore: Set<SourceMode>, keeping selected: SourceMode?) {
+        guard let provider = installedSourcesProvider else { return }
+        var visible = provider().union(availableInStore)
+        if let selected, selected != .auto { visible.insert(selected) }
+        let filtered = SourceMode.allTools.filter { visible.contains($0) }
+        let resolved = filtered.isEmpty ? SourceMode.allTools : filtered
+        applyTools(resolved, selected: selected)
+    }
+
+    private func applyTools(_ tools: [SourceMode], selected: SourceMode?) {
+        guard tools != displayedTools || selectedSource != selected else { return }
+        displayedTools = tools
+        toolPopup.removeAllItems()
+        toolPopup.addItems(withTitles: [L10n.text("All tools")] + tools.map(\.label))
+        if let selected, let index = tools.firstIndex(of: selected) {
+            toolPopup.selectItem(at: index + 1)
+        } else {
+            toolPopup.selectItem(at: 0)
         }
     }
 
