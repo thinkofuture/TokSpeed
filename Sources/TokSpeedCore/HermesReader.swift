@@ -10,7 +10,7 @@ final class HermesReader: SpeedSourceReader {
         case log = "E2E fallback (agent log)"
     }
 
-    private struct Entry {
+    struct Entry {
         var session: String
         var key: String
         var provider: String
@@ -104,14 +104,19 @@ final class HermesReader: SpeedSourceReader {
         poll(now: now)
     }
 
-    func poll(now: Date = Date()) {
+    static func trackedFiles(home: String) -> [(url: URL, isHook: Bool)] {
         let root = URL(fileURLWithPath: home).appendingPathComponent("logs")
         let logs = (0...3).map { root.appendingPathComponent($0 == 0 ? "agent.log" : "agent.log.\($0)") }
         let hook = Self.logURL(home: home)
+        let eventFiles = [hook, hook.appendingPathExtension("1")]
+        return logs.reversed().map { ($0, false) } + eventFiles.reversed().map { ($0, true) }
+    }
+
+    func poll(now: Date = Date()) {
+        let hook = Self.logURL(home: home)
         let activity = hook.deletingLastPathComponent().appendingPathComponent("activity.jsonl")
         let pending = readActivity(at: activity, now: now)
-        let eventFiles = [hook, hook.appendingPathExtension("1")]
-        let trackedFiles = logs.reversed().map { ($0, false) } + eventFiles.reversed().map { ($0, true) }
+        let trackedFiles = Self.trackedFiles(home: home)
 
         var legacy: [Entry] = []
         var hooks: [Entry] = []
@@ -167,7 +172,7 @@ final class HermesReader: SpeedSourceReader {
         updateSelection(pending: pending, now: now)
     }
 
-    private func mergeCalls(hooks: [Entry], legacy: [Entry]) {
+    static func mergeEntries(hooks: [Entry], legacy: [Entry]) -> [Entry] {
         var seen = Set<String>()
         let hooks = hooks.reversed().filter { seen.insert($0.key).inserted }
         seen.removeAll()
@@ -203,6 +208,11 @@ final class HermesReader: SpeedSourceReader {
             if $0.sample.completedAt != $1.sample.completedAt { return $0.sample.completedAt < $1.sample.completedAt }
             return $0.basis == .log && $1.basis != .log
         }
+        return entries
+    }
+
+    private func mergeCalls(hooks: [Entry], legacy: [Entry]) {
+        let entries = Self.mergeEntries(hooks: hooks, legacy: legacy)
         latestCompletedSession = entries.last?.session ?? ""
         completedBySession = Dictionary(grouping: entries, by: \.session).mapValues { Array($0.suffix(300)) }
     }
@@ -282,21 +292,96 @@ final class HermesReader: SpeedSourceReader {
         }
     }
 
+    static func historySample(from entry: Entry) -> SpeedHistorySample? {
+        let basis: SpeedHistorySample.Basis
+        switch entry.basis {
+        case .stream: basis = .streamEstimate
+        case .hook: basis = .hook
+        case .log: basis = .log
+        }
+        let speed = Self.speed(entry.sample)
+        let duration = speed > 0 ? Double(entry.sample.output) / speed : 0
+        return SpeedHistorySample(source: .hermes, sampleID: "hermes:" + entry.key,
+            sample: entry.sample, basis: basis, duration: duration, speed: speed)
+    }
+
     func completedSpeedSamples(now: Date = Date()) -> [SpeedHistorySample] {
         var seen = Set<String>()
         return completedBySession.values.flatMap { $0 }.compactMap { entry in
             guard seen.insert(entry.key).inserted else { return nil }
-            let basis: SpeedHistorySample.Basis
-            switch entry.basis {
-            case .stream: basis = .streamEstimate
-            case .hook: basis = .hook
-            case .log: basis = .log
-            }
-            let speed = Self.speed(entry.sample)
-            let duration = speed > 0 ? Double(entry.sample.output) / speed : 0
-            return SpeedHistorySample(source: source, sampleID: "hermes:" + entry.key,
-                sample: entry.sample, basis: basis, duration: duration, speed: speed)
+            return Self.historySample(from: entry)
         }
+    }
+
+    /// Streams all Hermes hook and legacy agent log files from byte 0 without
+    /// the live 2 MiB tail limit or 300-sample per-session cap. Returns nil if
+    /// an existing file fails to read so callers can retry without advancing
+    /// their checkpoint stamp.
+    static func readAllHistorySamples(home: String) -> (samples: [SpeedHistorySample], filesRead: Int)? {
+        let parser = HermesReader(home: home)
+        let decoder = JSONDecoder()
+        let trackedFiles = Self.trackedFiles(home: home)
+        let maxLineBytes = 4 * 1024 * 1024
+        var hooks: [Entry] = []
+        var legacy: [Entry] = []
+        var filesRead = 0
+
+        for (file, isHook) in trackedFiles {
+            guard LocalFileStamp(file.path) != nil else { continue }
+            guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+            defer { try? handle.close() }
+            filesRead += 1
+
+            var remainder = Data()
+            var skippingOversized = false
+            do {
+                while true {
+                    guard let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty else { break }
+                    var cursor = chunk.startIndex
+                    if skippingOversized {
+                        if let nl = chunk[cursor...].firstIndex(of: 0x0A) {
+                            cursor = nl + 1
+                            skippingOversized = false
+                        } else {
+                            continue
+                        }
+                    }
+                    if cursor < chunk.endIndex {
+                        remainder.append(chunk[cursor...])
+                    }
+                    var lineStart = remainder.startIndex
+                    while let nl = remainder[lineStart...].firstIndex(of: 0x0A) {
+                        let lineData = Data(remainder[lineStart..<nl])
+                        if isHook {
+                            if let entry = parser.parseHook(lineData, decoder: decoder) {
+                                hooks.append(entry)
+                            }
+                        } else if let text = String(data: lineData, encoding: .utf8),
+                                  let entry = parser.parseLog(text) {
+                            legacy.append(entry)
+                        }
+                        lineStart = nl + 1
+                    }
+                    if lineStart > remainder.startIndex {
+                        remainder.removeSubrange(remainder.startIndex..<lineStart)
+                    }
+                    if remainder.count > maxLineBytes {
+                        remainder.removeAll(keepingCapacity: false)
+                        skippingOversized = true
+                    }
+                }
+            } catch {
+                return nil
+            }
+        }
+
+        let merged = Self.mergeEntries(hooks: hooks, legacy: legacy)
+        var seen = Set<String>()
+        let history = merged.compactMap { entry -> SpeedHistorySample? in
+            guard seen.insert(entry.key).inserted else { return nil }
+            return Self.historySample(from: entry)
+        }
+        return (history, filesRead)
     }
 
     func snapshot(now: Date = Date()) -> SourceSnapshot {

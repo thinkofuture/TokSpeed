@@ -72,7 +72,7 @@ final class AntigravityReader: SpeedSourceReader {
     }
 
     private struct Candidate { let id: String; let running: Bool; let title: String }
-    private struct Step {
+    struct Step {
         let index: Int
         let type: Int32
         let status: Int32
@@ -81,16 +81,18 @@ final class AntigravityReader: SpeedSourceReader {
         var date: Date? { end ?? start }
         var pending: Bool { StepStatus.pending.contains(status) }
     }
-    private struct Generation {
+    struct Generation {
+        let rowID: Int64
         let sample: AntigravitySample
         let stepIndex: Int
         let pending: Bool
     }
-    private struct Conversation {
+    struct Conversation {
         let generations: [Generation]
         let latestStep: Date?
         let userStep: Step?
         let pendingStep: Step?
+        let safeCheckpointRowID: Int64
     }
     private struct Selection {
         let id: String
@@ -143,17 +145,27 @@ final class AntigravityReader: SpeedSourceReader {
             .filter { seen.insert($0).inserted }
     }
 
+    static func historySample(from sample: AntigravitySample) -> SpeedHistorySample? {
+        // A start-only fallback is not a reliable completion timestamp.
+        guard let completed = sample.recordedCompletion else { return nil }
+        let measured = sample.measurement
+        let duration = measured.tps > 0 ? Double(sample.output) / measured.tps : 0
+        let history = SpeedHistorySample(
+            source: .antigravity,
+            sampleID: sample.sampleID,
+            completedAt: completed,
+            output: sample.output,
+            duration: duration,
+            speed: measured.tps,
+            basis: measured.basis == .stream ? .stream : .e2e,
+            model: sample.model,
+            firstToken: sample.ttft
+        )
+        return history.isValid ? history : nil
+    }
+
     func completedSpeedSamples(now: Date = Date()) -> [SpeedHistorySample] {
-        samples.compactMap { sample -> SpeedHistorySample? in
-            // A start-only fallback is not a reliable completion timestamp.
-            guard let completed = sample.recordedCompletion else { return nil }
-            let measured = sample.measurement
-            let duration = measured.tps > 0 ? Double(sample.output) / measured.tps : 0
-            return SpeedHistorySample(source: source, sampleID: sample.sampleID,
-                completedAt: completed, output: sample.output, duration: duration,
-                speed: measured.tps, basis: measured.basis == .stream ? SpeedHistorySample.Basis.stream : .e2e,
-                model: sample.model, firstToken: sample.ttft)
-        }
+        samples.compactMap(Self.historySample(from:))
     }
 
     var summary: SpeedSummary {
@@ -226,10 +238,28 @@ final class AntigravityReader: SpeedSourceReader {
         return db
     }
 
-    private func blob(_ stmt: OpaquePointer?, _ column: Int32) -> Data? {
+    private static func blob(_ stmt: OpaquePointer?, _ column: Int32) -> Data? {
         let size = Int(sqlite3_column_bytes(stmt, column))
         guard size > 0, size <= 16 * 1024 * 1024, let ptr = sqlite3_column_blob(stmt, column) else { return nil }
         return Data(bytes: ptr, count: size)
+    }
+
+    private enum TablePresence {
+        case present, missing, error
+    }
+
+    private static func tablePresence(_ db: OpaquePointer, named name: String) -> TablePresence {
+        var stmt: OpaquePointer?
+        let sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return .error }
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        guard name.withCString({ sqlite3_bind_text(stmt, 1, $0, -1, transient) }) == SQLITE_OK else { return .error }
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return .present
+        case SQLITE_DONE: return .missing
+        default: return .error
+        }
     }
 
     func poll(forceScan: Bool, now: Date) {
@@ -407,15 +437,43 @@ final class AntigravityReader: SpeedSourceReader {
     private func loadConversation(_ path: String) -> Conversation? {
         guard let db = open(path) else { return nil }
         defer { sqlite3_close_v2(db) }
+        let conversationID = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+        return Self.readConversation(
+            db: db,
+            conversationID: conversationID,
+            stepsLimit: 1000,
+            genLimit: 300,
+            afterGenRowID: -1,
+            allowMissingTables: false
+        )
+    }
+
+    static func readConversation(
+        db: OpaquePointer,
+        conversationID: String,
+        stepsLimit: Int? = nil,
+        genLimit: Int? = nil,
+        afterGenRowID: Int64 = -1,
+        allowMissingTables: Bool = false
+    ) -> Conversation? {
         // Both queries must observe the same SQLite snapshot.
         guard sqlite3_exec(db, "BEGIN", nil, nil, nil) == SQLITE_OK else { return nil }
         defer { _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil) }
 
         var steps: [Int: Step] = [:]
-        do {
+        var hasStepsTable = true
+        if allowMissingTables {
+            switch tablePresence(db, named: "steps") {
+            case .present: hasStepsTable = true
+            case .missing: hasStepsTable = false
+            case .error: return nil
+            }
+        }
+        if hasStepsTable {
             var stepQuery: OpaquePointer?
-            let sql = "SELECT idx, metadata, step_type, status FROM steps ORDER BY idx DESC LIMIT 1000"
-            let legacySQL = "SELECT idx, metadata, 0, 0 FROM steps ORDER BY idx DESC LIMIT 1000"
+            let limitClause = stepsLimit.map { " LIMIT \($0)" } ?? ""
+            let sql = "SELECT idx, metadata, step_type, status FROM steps ORDER BY idx DESC\(limitClause)"
+            let legacySQL = "SELECT idx, metadata, 0, 0 FROM steps ORDER BY idx DESC\(limitClause)"
             guard sqlite3_prepare_v2(db, sql, -1, &stepQuery, nil) == SQLITE_OK
                     || sqlite3_prepare_v2(db, legacySQL, -1, &stepQuery, nil) == SQLITE_OK else { return nil }
             defer { sqlite3_finalize(stepQuery) }
@@ -435,10 +493,28 @@ final class AntigravityReader: SpeedSourceReader {
         }
 
         var found: [Generation] = []
-        do {
+        var safeCheckpointRowID = afterGenRowID
+        var hasGenTable = true
+        if allowMissingTables {
+            switch tablePresence(db, named: "gen_metadata") {
+            case .present: hasGenTable = true
+            case .missing: hasGenTable = false
+            case .error: return nil
+            }
+        }
+        if hasGenTable {
+            let ascending = afterGenRowID >= 0 || genLimit == nil
             var query: OpaquePointer?
-            guard sqlite3_prepare_v2(db, "SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT 300", -1, &query, nil) == SQLITE_OK else { return nil }
+            let limitClause = genLimit.map { " LIMIT \($0)" } ?? ""
+            let sql = ascending
+                ? "SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx ASC\(limitClause)"
+                : "SELECT idx, data FROM gen_metadata ORDER BY idx DESC\(limitClause)"
+            guard sqlite3_prepare_v2(db, sql, -1, &query, nil) == SQLITE_OK else { return nil }
             defer { sqlite3_finalize(query) }
+            if ascending {
+                guard sqlite3_bind_int64(query, 1, afterGenRowID) == SQLITE_OK else { return nil }
+            }
+            var encounteredPending = false
             var result = sqlite3_step(query)
             while result == SQLITE_ROW {
                 defer { result = sqlite3_step(query) }
@@ -449,18 +525,33 @@ final class AntigravityReader: SpeedSourceReader {
                       let first = chat.generationDuration(ChatField.ttft),
                       let stream = chat.generationDuration(ChatField.stream), first + stream > 0,
                       let packed = entry.bytes(GenField.stepIndices), let indices = Self.packedIndices(packed),
-                      let lastIndex = indices.max(), let step = steps[lastIndex], let end = step.date else { continue }
+                      let lastIndex = indices.max(), let step = steps[lastIndex], let end = step.date else {
+                    if ascending && !encounteredPending {
+                        safeCheckpointRowID = max(safeCheckpointRowID, rowID)
+                    }
+                    continue
+                }
                 let modelStep = indices.compactMap { steps[$0] }.filter { $0.type == StepType.model }.max { $0.index < $1.index } ?? step
                 let model = chat.bytes(ChatField.model).flatMap { String(data: $0, encoding: .utf8) } ?? ""
                 // The start-only fallback remains useful for session selection, but is not a history timestamp.
-                let conversationID = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
                 let sample = AntigravitySample(
                     sampleID: "antigravity:\(conversationID):\(rowID):\(modelStep.index)",
                     completedAt: end, recordedCompletion: modelStep.end,
                     model: model, output: Int64(output), ttft: first, stream: stream)
-                found.append(Generation(sample: sample, stepIndex: modelStep.index, pending: modelStep.pending))
+                let generation = Generation(rowID: rowID, sample: sample, stepIndex: modelStep.index, pending: modelStep.pending)
+                found.append(generation)
+                if ascending {
+                    if modelStep.pending {
+                        encounteredPending = true
+                    } else if !encounteredPending {
+                        safeCheckpointRowID = max(safeCheckpointRowID, rowID)
+                    }
+                }
             }
             guard result == SQLITE_DONE else { return nil }
+            if !ascending {
+                found.reverse()
+            }
         }
 
         let userStep = steps.values.filter { $0.type == StepType.user }.max { $0.index < $1.index }
@@ -468,8 +559,13 @@ final class AntigravityReader: SpeedSourceReader {
         // Ignore open rows left behind before the current user/model step.
         let pending = steps.values.filter { $0.type != StepType.user && $0.pending
             && $0.index > max(userStep?.index ?? -1, lastClosedModel) }.max { $0.index < $1.index }
-        return Conversation(generations: found.reversed(), latestStep: steps.values.compactMap(\.date).max(),
-            userStep: userStep, pendingStep: pending)
+        return Conversation(
+            generations: found,
+            latestStep: steps.values.compactMap(\.date).max(),
+            userStep: userStep,
+            pendingStep: pending,
+            safeCheckpointRowID: safeCheckpointRowID
+        )
     }
 
     private static func packedIndices(_ data: Data) -> [Int]? {

@@ -269,8 +269,7 @@ final class CodexMultiReader: SpeedSourceReader {
     func completedSpeedSamples(now: Date = Date()) -> [SpeedHistorySample] {
         readers.values.flatMap { reader in
             zip(reader.samples, reader.sampleIDs).compactMap { sample, id in
-                SpeedHistorySample(source: source, sampleID: id, sample: sample, basis: .e2e,
-                                   duration: sample.elapsed, speed: sample.effectiveTPS)
+                RolloutLineMachine.historySample(sample: sample, id: id)
             }
         }
     }
@@ -296,94 +295,58 @@ final class CodexMultiReader: SpeedSourceReader {
     }
 }
 
-// MARK: - Incremental rollout reader
+// MARK: - Shared rollout line state machine
 
-final class RolloutReader {
-    private(set) var samples: [Sample] = []
-    private(set) var sampleIDs: [String] = []
-    private(set) var model = ""
-    private(set) var sessionID = ""
-    private(set) var firstUserMessage = ""
-    private(set) var path = ""
-    private(set) var inFlightStart: Date?
-    private var turnOpen = false
-    private var lastEventAt: Date?
-    var lastActivityAt: Date { max(samples.last?.completedAt ?? .distantPast, lastEventAt ?? .distantPast) }
-    func isActive(at now: Date) -> Bool {
-        guard turnOpen, let lastEventAt else { return false }
-        return abs(now.timeIntervalSince(lastEventAt)) < 15 * 60
+/// Pure per-line state machine shared by the live `RolloutReader` and the
+/// historical `CodexSpeedBackfiller`. Both paths produce identical sample IDs,
+/// timings, and sub-agent / fork parent-replay filtering.
+final class RolloutLineMachine {
+    private struct EncodedState: Codable {
+        var sessionID: String
+        var model: String
+        var samplingStart: Double?
+        var firstGeneratedAt: Double?
+        var generatedEnd: Double?
+        var sawFirstSessionMeta: Bool
+        var isChildOrFork: Bool
+        var childStartTimestamp: Double?
+        var sawParentReplayMeta: Bool
+        var sawChildActivityAfterMeta: Bool
+        var prevCumulative: Int64?
     }
-    var turnActive: Bool { isActive(at: Date()) }
+
+    var sessionID: String
+    var model = ""
+    var firstUserMessage = ""
+    var startedMidFile: Bool
+
+    private(set) var inFlightStart: Date?
+    private(set) var turnOpen = false
+    private(set) var lastEventAt: Date?
     private(set) var turnStart: Date?
     private(set) var turnOutput: Int64 = 0
     private(set) var turnGenSeconds: Double = 0
 
-    /// 本次回复的实时速度 = 已完成调用的输出 token ÷ 这些调用的实际生成时间（不含工具执行）
-    func liveTPS(now: Date = Date()) -> Double? {
-        guard isActive(at: now), turnOutput > 0, turnGenSeconds > 0 else { return nil }
-        return Double(turnOutput) / turnGenSeconds
-    }
-
-    private var offset: Int64 = 0
-    private var fileID: UInt64 = 0
-    private var remainder = Data()
-    private var skipPartialLeadingLine = false
     private var samplingStart: Date?
     private var firstGeneratedAt: Date?
     private var generatedEnd: Date?
 
-    private let tailBytes: Int64 = 8 * 1024 * 1024
-    private let headerBytes = 64 * 1024
-    private let maxSamples = 300
-    private let maxLineBytes = 4 * 1024 * 1024
+    private var sawFirstSessionMeta = false
+    private var isChildOrFork = false
+    private var childStartTimestamp: Double?
+    private var sawParentReplayMeta = false
+    private var sawChildActivityAfterMeta = false
+    private var prevCumulative: Int64?
 
-    func read(_ url: URL) {
-        if url.path != path { reset(url) }
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else {
-            if !path.isEmpty { reset(url) }
-            return
-        }
-        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-        let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
-        if inode != fileID || size < offset {
-            reset(url)
-        }
-        fileID = inode
-        if size == offset { return }
-
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return }
-        defer { try? handle.close() }
-        do {
-            var from = offset
-            if from == 0 && size > tailBytes {
-                readHeaderMetadata(handle: handle, limit: min(headerBytes, Int(size)))
-                from = size - tailBytes
-                skipPartialLeadingLine = true
-            }
-            try handle.seek(toOffset: UInt64(from))
-            offset = from
-            while true {
-                guard let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty else { break }
-                consume(chunk)
-            }
-        } catch {
-            return
-        }
+    init(sessionID: String = "", startedMidFile: Bool = false) {
+        self.sessionID = sessionID
+        self.startedMidFile = startedMidFile
     }
 
-    private func reset(_ url: URL) {
-        path = url.path
-        samples.removeAll()
-        sampleIDs.removeAll()
-        remainder = Data()
-        skipPartialLeadingLine = false
-        offset = 0
-        fileID = 0
-        samplingStart = nil
-        firstGeneratedAt = nil
-        generatedEnd = nil
+    func reset(sessionID: String = "", startedMidFile: Bool = false) {
+        self.sessionID = sessionID
+        self.startedMidFile = startedMidFile
         model = ""
-        sessionID = CodexHome.sessionID(fromRolloutPath: url.path) ?? ""
         firstUserMessage = ""
         inFlightStart = nil
         turnOpen = false
@@ -391,87 +354,166 @@ final class RolloutReader {
         turnStart = nil
         turnOutput = 0
         turnGenSeconds = 0
+        samplingStart = nil
+        firstGeneratedAt = nil
+        generatedEnd = nil
+        sawFirstSessionMeta = false
+        isChildOrFork = false
+        childStartTimestamp = nil
+        sawParentReplayMeta = false
+        sawChildActivityAfterMeta = false
+        prevCumulative = nil
     }
 
-    private func readHeaderMetadata(handle: FileHandle, limit: Int) {
-        do {
-            try handle.seek(toOffset: 0)
-            guard let data = try handle.read(upToCount: limit), !data.isEmpty else { return }
-            let lines = data.split(separator: 10, omittingEmptySubsequences: false)
-            let completeCount = data.last == 10 ? lines.count : max(0, lines.count - 1)
-            for index in 0..<completeCount {
-                let line = Data(lines[index])
-                guard !line.isEmpty,
-                      let row = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
-                let type = (row["type"] as? String) ?? ""
-                let payload = (row["payload"] as? [String: Any]) ?? [:]
-                let payloadType = (payload["type"] as? String) ?? ""
-                switch (type, payloadType) {
-                case ("session_meta", _):
-                    if sessionID.isEmpty,
-                       let id = (payload["id"] as? String) ?? (payload["session_id"] as? String), !id.isEmpty {
-                        sessionID = id
-                    }
-                case ("turn_context", _):
-                    if let m = payload["model"] as? String, !m.isEmpty { model = m }
-                case ("event_msg", "user_message"):
-                    if firstUserMessage.isEmpty, let msg = payload["message"] as? String {
-                        let cleaned = msg.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !cleaned.isEmpty { firstUserMessage = cleaned }
-                    }
-                default:
-                    break
-                }
-            }
-        } catch {
-            return
+    func restoreState(_ encoded: String) {
+        guard let data = Data(base64Encoded: encoded),
+              let state = try? JSONDecoder().decode(EncodedState.self, from: data) else { return }
+        if sessionID.isEmpty && !state.sessionID.isEmpty {
+            sessionID = state.sessionID
         }
+        model = state.model
+        samplingStart = state.samplingStart.map { Date(timeIntervalSince1970: $0) }
+        firstGeneratedAt = state.firstGeneratedAt.map { Date(timeIntervalSince1970: $0) }
+        generatedEnd = state.generatedEnd.map { Date(timeIntervalSince1970: $0) }
+        sawFirstSessionMeta = state.sawFirstSessionMeta
+        isChildOrFork = state.isChildOrFork
+        childStartTimestamp = state.childStartTimestamp
+        sawParentReplayMeta = state.sawParentReplayMeta
+        sawChildActivityAfterMeta = state.sawChildActivityAfterMeta
+        prevCumulative = state.prevCumulative
     }
 
-    private func consume(_ chunk: Data) {
-        remainder.append(chunk)
-        // The file cursor includes buffered partial lines, not just parsed rows.
-        offset += Int64(chunk.count)
-        var cursor = remainder.startIndex
-        if skipPartialLeadingLine {
-            if let nl = remainder[cursor...].firstIndex(of: 0x0A) {
-                cursor = nl + 1
-                skipPartialLeadingLine = false
-            } else {
-                if remainder.count > maxLineBytes { remainder.removeAll() }
-                return
-            }
-        }
-        while let nl = remainder[cursor...].firstIndex(of: 0x0A) {
-            ingest(remainder[cursor..<nl])
-            cursor = nl + 1
-        }
-        let consumedUpTo = cursor - remainder.startIndex
-        if consumedUpTo > 0 {
-            remainder = Data(remainder[cursor...])
-        }
-        if remainder.count > maxLineBytes {
-            remainder.removeAll()
-        }
+    func encodeState() -> String? {
+        let state = EncodedState(
+            sessionID: String(sessionID.prefix(128)),
+            model: String(model.prefix(256)),
+            samplingStart: samplingStart?.timeIntervalSince1970,
+            firstGeneratedAt: firstGeneratedAt?.timeIntervalSince1970,
+            generatedEnd: generatedEnd?.timeIntervalSince1970,
+            sawFirstSessionMeta: sawFirstSessionMeta,
+            isChildOrFork: isChildOrFork,
+            childStartTimestamp: childStartTimestamp,
+            sawParentReplayMeta: sawParentReplayMeta,
+            sawChildActivityAfterMeta: sawChildActivityAfterMeta,
+            prevCumulative: prevCumulative
+        )
+        guard let data = try? JSONEncoder().encode(state), data.count <= 4096 else { return nil }
+        return data.base64EncodedString()
     }
 
-    private func ingest(_ line: Data) {
-        guard !line.isEmpty, let row = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-              let tsText = row["timestamp"] as? String,
-              let ts = ISO8601DateParser.parse(tsText) else { return }
+    static func historySample(sample: Sample, id: String) -> SpeedHistorySample? {
+        SpeedHistorySample(
+            source: .codex,
+            sampleID: id,
+            sample: sample,
+            basis: .e2e,
+            duration: sample.elapsed,
+            speed: sample.effectiveTPS
+        )
+    }
+
+    func applyHeaderLine(_ line: Data) {
+        guard !line.isEmpty,
+              let row = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
         let type = (row["type"] as? String) ?? ""
         let payload = (row["payload"] as? [String: Any]) ?? [:]
         let payloadType = (payload["type"] as? String) ?? ""
-        lastEventAt = ts
-
         switch (type, payloadType) {
         case ("session_meta", _):
-            if sessionID.isEmpty,
-               let id = (payload["id"] as? String) ?? (payload["session_id"] as? String), !id.isEmpty {
-                sessionID = id
+            if !sawFirstSessionMeta {
+                sawFirstSessionMeta = true
+                if sessionID.isEmpty,
+                   let id = (payload["id"] as? String) ?? (payload["session_id"] as? String), !id.isEmpty {
+                    sessionID = id
+                }
+                if let tsText = row["timestamp"] as? String,
+                   let ts = ISO8601DateParser.parse(tsText) {
+                    childStartTimestamp = ts.timeIntervalSince1970
+                }
+                isChildOrFork = Self.isChildOrForkMeta(payload)
             }
         case ("turn_context", _):
-            if let m = payload["model"] as? String { model = m }
+            if let m = payload["model"] as? String, !m.isEmpty { model = m }
+        case ("event_msg", "user_message"):
+            if firstUserMessage.isEmpty, let msg = payload["message"] as? String {
+                let cleaned = msg.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty { firstUserMessage = cleaned }
+            }
+        default:
+            break
+        }
+    }
+
+    @discardableResult
+    func ingest(_ line: Data) -> (sample: Sample, sampleID: String)? {
+        guard !line.isEmpty, let row = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+              let tsText = row["timestamp"] as? String,
+              let ts = ISO8601DateParser.parse(tsText) else { return nil }
+        let tsEpoch = ts.timeIntervalSince1970
+        let type = (row["type"] as? String) ?? ""
+        let payload = (row["payload"] as? [String: Any]) ?? [:]
+        let payloadType = (payload["type"] as? String) ?? ""
+
+        if type == "session_meta" {
+            lastEventAt = ts
+            if !sawFirstSessionMeta {
+                sawFirstSessionMeta = true
+                if sessionID.isEmpty,
+                   let id = (payload["id"] as? String) ?? (payload["session_id"] as? String), !id.isEmpty {
+                    sessionID = id
+                }
+                childStartTimestamp = tsEpoch
+                isChildOrFork = Self.isChildOrForkMeta(payload)
+            } else if isChildOrFork {
+                sawParentReplayMeta = true
+                sawChildActivityAfterMeta = false
+                samplingStart = nil
+                firstGeneratedAt = nil
+                generatedEnd = nil
+            }
+            inFlightStart = (generatedEnd == nil && firstGeneratedAt == nil) ? samplingStart : nil
+            return nil
+        }
+
+        let isBeforeChildStart = !startedMidFile && isChildOrFork && sawFirstSessionMeta
+            && (childStartTimestamp.map { tsEpoch + 1e-6 < $0 } ?? false)
+        if !startedMidFile && isChildOrFork && sawFirstSessionMeta && !isBeforeChildStart {
+            let isChildActivity =
+                (type == "event_msg" && (
+                    payloadType == "task_started" ||
+                    payloadType == "thread_settings_applied" ||
+                    payloadType == "token_usage_record"
+                )) ||
+                type == "thread_settings_applied" ||
+                type == "response_item" ||
+                type == "token_usage_record"
+            if isChildActivity {
+                sawChildActivityAfterMeta = true
+            }
+        }
+
+        if isBeforeChildStart {
+            if type == "turn_context", let m = payload["model"] as? String, !m.isEmpty, model.isEmpty {
+                model = m
+            } else if type == "event_msg" && payloadType == "token_count" {
+                let info = payload["info"] as? [String: Any]
+                let totalUsage = info?["total_token_usage"] as? [String: Any]
+                if let cumTotal = totalUsage.flatMap({ Self.optionalNonNegativeInt64($0, "total_tokens") }) {
+                    prevCumulative = cumTotal
+                }
+                samplingStart = nil
+                firstGeneratedAt = nil
+                generatedEnd = nil
+            }
+            return nil
+        }
+
+        lastEventAt = ts
+        var produced: (sample: Sample, sampleID: String)?
+
+        switch (type, payloadType) {
+        case ("turn_context", _):
+            if let m = payload["model"] as? String, !m.isEmpty { model = m }
             if generatedEnd == nil { samplingStart = ts }
             if !turnOpen { beginTurn(at: ts) }
         case ("event_msg", "task_started"):
@@ -499,13 +541,70 @@ final class RolloutReader {
         case ("event_msg", "token_count"):
             let info = payload["info"] as? [String: Any]
             let usage = info?["last_token_usage"] as? [String: Any]
-            if let usage,
+            let totalUsage = info?["total_token_usage"] as? [String: Any]
+            let cumTotal = totalUsage.flatMap { Self.optionalNonNegativeInt64($0, "total_tokens") }
+            let lastTotal: Int64? = usage.map { u in
+                Self.optionalNonNegativeInt64(u, "total_tokens")
+                    ?? clampedAdd(Self.optionalNonNegativeInt64(u, "input_tokens") ?? 0,
+                                  Self.optionalNonNegativeInt64(u, "output_tokens") ?? 0)
+            }
+
+            var allowSample = true
+            var isDuplicateSnapshot = false
+            if let cumTotal, let prev = prevCumulative, cumTotal == prev {
+                // Re-emitted cumulative snapshot on task_complete / state transition.
+                allowSample = false
+                isDuplicateSnapshot = true
+            } else if !startedMidFile {
+                if let cumTotal {
+                    if let prev = prevCumulative {
+                        if cumTotal < prev {
+                            prevCumulative = cumTotal
+                            if let lastTotal, cumTotal != lastTotal {
+                                allowSample = false
+                            } else if isChildOrFork {
+                                sawChildActivityAfterMeta = true
+                            }
+                        } else {
+                            let (delta, overflow) = cumTotal.subtractingReportingOverflow(prev)
+                            prevCumulative = cumTotal
+                            if isChildOrFork {
+                                if sawParentReplayMeta && !sawChildActivityAfterMeta {
+                                    allowSample = false
+                                } else if let lastTotal, overflow || delta != lastTotal {
+                                    allowSample = false
+                                }
+                            }
+                        }
+                    } else {
+                        prevCumulative = cumTotal
+                        if isChildOrFork {
+                            if let lastTotal, cumTotal != lastTotal {
+                                allowSample = false
+                            } else {
+                                sawChildActivityAfterMeta = true
+                            }
+                        } else if let lastTotal, cumTotal < lastTotal {
+                            allowSample = false
+                        }
+                    }
+                } else if isChildOrFork {
+                    if !(sawChildActivityAfterMeta && (childStartTimestamp.map { tsEpoch > $0 + 1e-6 } ?? false)) {
+                        allowSample = false
+                    }
+                }
+            } else if let cumTotal {
+                prevCumulative = cumTotal
+            }
+
+            if allowSample,
+               let usage,
                let start = samplingStart, let end = generatedEnd {
                 let elapsed = end.timeIntervalSince(start)
                 let output = usage.int64("output_tokens")
                 let reasoning = usage.int64("reasoning_output_tokens")
                 if elapsed > 0 && output > 0 {
-                    samples.append(Sample(
+                    let sample = Sample(
                         startedAt: start,
                         completedAt: end,
                         firstOutputAt: firstGeneratedAt,
@@ -515,25 +614,30 @@ final class RolloutReader {
                         output: output,
                         reasoning: reasoning,
                         total: usage.int64("total_tokens")
-                    ))
+                    )
                     // The token_count event is the only stable per-call marker in rollout JSONL.
-                    sampleIDs.append(HistoryStore.digest(
-                        "codex|\(sessionID)|\(ts.timeIntervalSince1970)|\(model)|\(output)"))
-                    if samples.count > maxSamples {
-                        samples.removeFirst(samples.count - maxSamples)
-                        sampleIDs.removeFirst(sampleIDs.count - maxSamples)
-                    }
+                    let sampleID = HistoryStore.digest(
+                        "codex|\(sessionID)|\(ts.timeIntervalSince1970)|\(model)|\(output)")
+                    produced = (sample, sampleID)
                     turnOutput += output
                     turnGenSeconds += elapsed
                 }
             }
-            samplingStart = ts
-            generatedEnd = nil
-            firstGeneratedAt = nil
+            if !isDuplicateSnapshot || generatedEnd == nil {
+                samplingStart = ts
+                generatedEnd = nil
+                firstGeneratedAt = nil
+            }
         default:
             break
         }
         inFlightStart = (generatedEnd == nil && firstGeneratedAt == nil) ? samplingStart : nil
+        return produced
+    }
+
+    func ingestForSpeedHistory(_ line: Data) -> SpeedHistorySample? {
+        guard let produced = ingest(line) else { return nil }
+        return Self.historySample(sample: produced.sample, id: produced.sampleID)
     }
 
     private func beginTurn(at ts: Date) {
@@ -556,6 +660,172 @@ final class RolloutReader {
         if type == "function_call_output" || type == "custom_tool_call_output" || type == "agent_message" { return true }
         let role = (payload["role"] as? String) ?? ""
         return type == "message" && (role == "user" || role == "developer" || role == "system")
+    }
+
+    private static func present(_ value: Any?) -> Bool {
+        guard let value, !(value is NSNull) else { return false }
+        if let text = value as? String { return !text.isEmpty }
+        return true
+    }
+
+    static func isChildOrForkMeta(_ meta: [String: Any]) -> Bool {
+        if meta["thread_source"] as? String == "subagent" { return true }
+        if meta["source"] as? String == "subagent" { return true }
+        if let source = meta["source"] as? [String: Any], present(source["subagent"]) { return true }
+        if present(meta["parent_thread_id"]) || present(meta["forked_from_id"]) { return true }
+        return false
+    }
+
+    static func optionalNonNegativeInt64(_ dict: [String: Any], _ key: String) -> Int64? {
+        guard let raw = dict[key], !(raw is NSNull) else { return nil }
+        if let number = raw as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+            let doubleValue = number.doubleValue
+            guard doubleValue.isFinite else { return nil }
+            if doubleValue <= 0 { return 0 }
+            if doubleValue >= Double(Int64.max) { return .max }
+            let objCType = String(cString: number.objCType)
+            if objCType == "d" || objCType == "f" {
+                return Int64(doubleValue)
+            }
+            return max(0, number.int64Value)
+        }
+        if let value = raw as? Int64 { return max(0, value) }
+        if let value = raw as? Int { return max(0, Int64(value)) }
+        return nil
+    }
+}
+
+// MARK: - Incremental rollout reader
+
+final class RolloutReader {
+    private(set) var samples: [Sample] = []
+    private(set) var sampleIDs: [String] = []
+    private(set) var path = ""
+    private var machine = RolloutLineMachine()
+
+    var model: String { machine.model }
+    var sessionID: String { machine.sessionID }
+    var firstUserMessage: String { machine.firstUserMessage }
+    var inFlightStart: Date? { machine.inFlightStart }
+    var lastActivityAt: Date { max(samples.last?.completedAt ?? .distantPast, machine.lastEventAt ?? .distantPast) }
+    func isActive(at now: Date) -> Bool {
+        guard machine.turnOpen, let lastEventAt = machine.lastEventAt else { return false }
+        return abs(now.timeIntervalSince(lastEventAt)) < 15 * 60
+    }
+    var turnActive: Bool { isActive(at: Date()) }
+    var turnStart: Date? { machine.turnStart }
+    var turnOutput: Int64 { machine.turnOutput }
+    var turnGenSeconds: Double { machine.turnGenSeconds }
+
+    /// 本次回复的实时速度 = 已完成调用的输出 token ÷ 这些调用的实际生成时间（不含工具执行）
+    func liveTPS(now: Date = Date()) -> Double? {
+        guard isActive(at: now), turnOutput > 0, turnGenSeconds > 0 else { return nil }
+        return Double(turnOutput) / turnGenSeconds
+    }
+
+    private var offset: Int64 = 0
+    private var fileID: UInt64 = 0
+    private var remainder = Data()
+    private var skipPartialLeadingLine = false
+
+    private let tailBytes: Int64 = 8 * 1024 * 1024
+    private let headerBytes = 64 * 1024
+    private let maxSamples = 300
+    private let maxLineBytes = 4 * 1024 * 1024
+
+    func read(_ url: URL) {
+        if url.path != path { reset(url) }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else {
+            if !path.isEmpty { reset(url) }
+            return
+        }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+        if inode != fileID || size < offset {
+            reset(url)
+        }
+        fileID = inode
+        if size == offset { return }
+
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return }
+        defer { try? handle.close() }
+        do {
+            var from = offset
+            if from == 0 && size > tailBytes {
+                readHeaderMetadata(handle: handle, limit: min(headerBytes, Int(size)))
+                machine.startedMidFile = true
+                from = size - tailBytes
+                skipPartialLeadingLine = true
+            }
+            try handle.seek(toOffset: UInt64(from))
+            offset = from
+            while true {
+                guard let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty else { break }
+                consume(chunk)
+            }
+        } catch {
+            return
+        }
+    }
+
+    private func reset(_ url: URL) {
+        path = url.path
+        samples.removeAll()
+        sampleIDs.removeAll()
+        remainder = Data()
+        skipPartialLeadingLine = false
+        offset = 0
+        fileID = 0
+        machine.reset(sessionID: CodexHome.sessionID(fromRolloutPath: url.path) ?? "")
+    }
+
+    private func readHeaderMetadata(handle: FileHandle, limit: Int) {
+        do {
+            try handle.seek(toOffset: 0)
+            guard let data = try handle.read(upToCount: limit), !data.isEmpty else { return }
+            let lines = data.split(separator: 10, omittingEmptySubsequences: false)
+            let completeCount = data.last == 10 ? lines.count : max(0, lines.count - 1)
+            for index in 0..<completeCount {
+                machine.applyHeaderLine(Data(lines[index]))
+            }
+        } catch {
+            return
+        }
+    }
+
+    private func consume(_ chunk: Data) {
+        remainder.append(chunk)
+        // The file cursor includes buffered partial lines, not just parsed rows.
+        offset += Int64(chunk.count)
+        var cursor = remainder.startIndex
+        if skipPartialLeadingLine {
+            if let nl = remainder[cursor...].firstIndex(of: 0x0A) {
+                cursor = nl + 1
+                skipPartialLeadingLine = false
+            } else {
+                if remainder.count > maxLineBytes { remainder.removeAll() }
+                return
+            }
+        }
+        while let nl = remainder[cursor...].firstIndex(of: 0x0A) {
+            if let produced = machine.ingest(Data(remainder[cursor..<nl])) {
+                samples.append(produced.sample)
+                sampleIDs.append(produced.sampleID)
+                if samples.count > maxSamples {
+                    samples.removeFirst(samples.count - maxSamples)
+                    sampleIDs.removeFirst(sampleIDs.count - maxSamples)
+                }
+            }
+            cursor = nl + 1
+        }
+        let consumedUpTo = cursor - remainder.startIndex
+        if consumedUpTo > 0 {
+            remainder = Data(remainder[cursor...])
+        }
+        if remainder.count > maxLineBytes {
+            remainder.removeAll()
+        }
     }
 
     var medianTPS: Double {

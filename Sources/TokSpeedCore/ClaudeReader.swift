@@ -6,8 +6,18 @@ import Foundation
 final class ClaudeReader: SpeedSourceReader {
     let source: SourceMode = .claude
 
-    private final class SessionFileState {
+    final class SessionFileState {
+        private struct EncodedBackfillState: Codable {
+            struct StartEntry: Codable {
+                let id: String
+                let ts: Double
+            }
+            let starts: [StartEntry]
+            let seen: [String]
+        }
+
         let path: String
+        private let retainEntries: Bool
         var stamp = ""
         var inode: UInt64 = 0
         var offset: UInt64 = 0
@@ -37,7 +47,61 @@ final class ClaudeReader: SpeedSourceReader {
         private let maxSamples = 300
         private let maxLineBytes = 4 * 1024 * 1024
 
-        init(path: String) { self.path = path }
+        init(path: String, retainEntries: Bool = true) {
+            self.path = path
+            self.retainEntries = retainEntries
+        }
+
+        static func historySample(sample: Sample, id: String) -> SpeedHistorySample? {
+            SpeedHistorySample(
+                source: .claude,
+                sampleID: "claude:" + id,
+                sample: sample,
+                basis: .e2e,
+                duration: sample.elapsed,
+                speed: sample.effectiveTPS
+            )
+        }
+
+        func restoreBackfillState(_ encoded: String) {
+            guard let data = Data(base64Encoded: encoded),
+                  let state = try? JSONDecoder().decode(EncodedBackfillState.self, from: data) else { return }
+            starts.removeAll(keepingCapacity: true)
+            startsOrder.removeAll(keepingCapacity: true)
+            for item in state.starts {
+                let date = Date(timeIntervalSince1970: item.ts)
+                if starts[item.id] == nil {
+                    startsOrder.append(item.id)
+                }
+                starts[item.id] = date
+            }
+            seen.removeAll(keepingCapacity: true)
+            seenOrder.removeAll(keepingCapacity: true)
+            for id in state.seen {
+                if seen.insert(id).inserted {
+                    seenOrder.append(id)
+                }
+            }
+        }
+
+        func encodeBackfillState() -> String? {
+            var startLimit = min(startsOrder.count, 256)
+            var seenLimit = min(seenOrder.count, 256)
+            while true {
+                let recentStarts = startsOrder.suffix(startLimit).compactMap { id -> EncodedBackfillState.StartEntry? in
+                    guard let ts = starts[id]?.timeIntervalSince1970, ts.isFinite else { return nil }
+                    return EncodedBackfillState.StartEntry(id: id, ts: ts)
+                }
+                let recentSeen = Array(seenOrder.suffix(seenLimit))
+                let state = EncodedBackfillState(starts: recentStarts, seen: recentSeen)
+                if let data = try? JSONEncoder().encode(state), data.count <= 32_768 {
+                    return data.base64EncodedString()
+                }
+                if startLimit <= 16 && seenLimit <= 16 { return nil }
+                startLimit = max(16, startLimit / 2)
+                seenLimit = max(16, seenLimit / 2)
+            }
+        }
 
         var title: String {
             !customTitle.isEmpty ? customTitle : (!agentName.isEmpty ? agentName : firstUser)
@@ -165,7 +229,7 @@ final class ClaudeReader: SpeedSourceReader {
                 }
             }
             while let nl = remainder[cursor...].firstIndex(of: 0x0A) {
-                ingest(Data(remainder[cursor..<nl]))
+                _ = ingestLine(Data(remainder[cursor..<nl]))
                 cursor = nl + 1
             }
             if cursor > remainder.startIndex {
@@ -189,23 +253,24 @@ final class ClaudeReader: SpeedSourceReader {
             activeRequests[request] = ts
         }
 
-        private func ingest(_ line: Data) {
+        @discardableResult
+        func ingestLine(_ line: Data) -> (sample: Sample, id: String)? {
             guard !line.isEmpty,
-                  let row = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return }
+                  let row = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return nil }
             if let value = row["sessionId"] as? String, !value.isEmpty { sessionID = value }
             let rowType = row["type"] as? String
             if rowType == "custom-title", let value = row["customTitle"] as? String, !value.isEmpty {
                 customTitle = value
-                return
+                return nil
             }
             if rowType == "agent-name", let value = row["agentName"] as? String, !value.isEmpty {
                 agentName = value
-                return
+                return nil
             }
             guard let text = row["timestamp"] as? String,
-                  let ts = ISO8601DateParser.parse(text) else { return }
+                  let ts = ISO8601DateParser.parse(text) else { return nil }
             if ts > lastEventAt { lastEventAt = ts }
-            if row["isSidechain"] as? Bool == true { return }
+            if row["isSidechain"] as? Bool == true { return nil }
 
             if row["isApiErrorMessage"] as? Bool == true {
                 if let ref = row["requestRef"] as? String {
@@ -213,7 +278,7 @@ final class ClaudeReader: SpeedSourceReader {
                 } else {
                     activeRequests.removeAll()
                 }
-                return
+                return nil
             }
 
             switch rowType {
@@ -247,20 +312,20 @@ final class ClaudeReader: SpeedSourceReader {
                 }
             case "assistant":
                 let ref = row["requestRef"] as? String
-                if row["error"] != nil, let ref {
-                    activeRequests.removeValue(forKey: ref)
-                    return
+                if row["error"] != nil {
+                    if let ref { activeRequests.removeValue(forKey: ref) }
+                    return nil
                 }
                 guard let message = row["message"] as? [String: Any],
-                      let messageID = message["id"] as? String else { return }
+                      let messageID = message["id"] as? String else { return nil }
                 if let ref, message["stop_reason"] != nil {
                     activeRequests.removeValue(forKey: ref)
                 }
                 guard !seen.contains(messageID),
                       let ref, let start = starts[ref],
-                      let usage = message["usage"] as? [String: Any] else { return }
+                      let usage = message["usage"] as? [String: Any] else { return nil }
                 let output = usage.int64("output_tokens")
-                guard output > 0, ts > start else { return }
+                guard output > 0, ts > start else { return nil }
                 seen.insert(messageID)
                 seenOrder.append(messageID)
                 if seenOrder.count > 2000 {
@@ -273,18 +338,27 @@ final class ClaudeReader: SpeedSourceReader {
                     model: message["model"] as? String ?? "", input: input,
                     cachedInput: usage.int64("cache_read_input_tokens"), output: output,
                     reasoning: details.int64("thinking_tokens"), total: clampedAdd(input, output))
-                entries.append((sample, messageID))
-                entries.sort { $0.sample.completedAt < $1.sample.completedAt }
-                if entries.count > maxSamples {
-                    entries.removeFirst(entries.count - maxSamples)
+                if retainEntries {
+                    entries.append((sample, messageID))
+                    entries.sort { $0.sample.completedAt < $1.sample.completedAt }
+                    if entries.count > maxSamples {
+                        entries.removeFirst(entries.count - maxSamples)
+                    }
                 }
                 if turnStarted {
                     turnOutput = clampedAdd(turnOutput, output)
                     turnGenSeconds += ts.timeIntervalSince(start)
                 }
+                return (sample, messageID)
             default:
                 break
             }
+            return nil
+        }
+
+        func ingestLineForSpeedHistory(_ line: Data) -> SpeedHistorySample? {
+            guard let produced = ingestLine(line) else { return nil }
+            return Self.historySample(sample: produced.sample, id: produced.id)
         }
     }
 
@@ -444,8 +518,7 @@ final class ClaudeReader: SpeedSourceReader {
 
     func completedSpeedSamples(now: Date = Date()) -> [SpeedHistorySample] {
         zip(samples, sampleIDs).compactMap { sample, id in
-            SpeedHistorySample(source: source, sampleID: "claude:" + id, sample: sample,
-                               basis: .e2e, duration: sample.elapsed, speed: sample.effectiveTPS)
+            SessionFileState.historySample(sample: sample, id: id)
         }
     }
 

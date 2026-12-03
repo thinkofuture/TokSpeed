@@ -238,27 +238,128 @@ final class OpenCodeReader: SpeedSourceReader {
         return selected
     }
 
+    // SQLite also coerces JSON strings and booleans to numbers on read. They are
+    // not valid timestamps. Read all V2 bounds from the same message, not parts.
+    static func timestampSQL(_ key: String) -> String {
+        let path = "'$.time.\(key)'"
+        return "CASE WHEN json_type(data,\(path)) IN ('integer','real') THEN json_extract(data,\(path)) END"
+    }
+
+    static func optionalDouble(_ stmt: OpaquePointer?, _ column: Int32) -> Double? {
+        guard sqlite3_column_type(stmt, column) != SQLITE_NULL else { return nil }
+        let value = sqlite3_column_double(stmt, column)
+        return value.isFinite ? value : nil
+    }
+
+    static func decodeSample(
+        messageID: String,
+        model: String,
+        input: Int64,
+        output: Int64,
+        reasoning: Int64,
+        createdMs: Double,
+        completedMs: Double,
+        firstTokenMs: Double?,
+        streamedMs: Double?
+    ) -> OCSample? {
+        guard !messageID.isEmpty,
+              output > 0,
+              createdMs.isFinite, createdMs > 0,
+              completedMs.isFinite, completedMs > createdMs else { return nil }
+        let first = firstTokenMs.flatMap { $0.isFinite ? $0 : nil }
+        let streamed = streamedMs.flatMap { $0.isFinite ? $0 : nil }
+        let streamSeconds: Double?
+        if let first, let streamed {
+            let stream = (streamed - first) / 1000
+            // Match Antigravity's minimum duration and plausible rate limits.
+            let streamTPS = stream > 0 ? Double(output) / stream : 0
+            let validStream = createdMs <= first && streamed <= completedMs
+                && stream >= 0.12 && streamTPS > 0 && streamTPS <= 3000
+            streamSeconds = validStream ? stream : nil
+        } else {
+            streamSeconds = nil
+        }
+        let ttft: Double?
+        if let first, createdMs <= first, first <= completedMs {
+            ttft = (first - createdMs) / 1000
+        } else {
+            ttft = nil
+        }
+        return OCSample(
+            messageID: messageID,
+            model: model,
+            input: input,
+            output: output,
+            reasoning: reasoning,
+            createdAt: Date(timeIntervalSince1970: createdMs / 1000),
+            completedAt: Date(timeIntervalSince1970: completedMs / 1000),
+            ttft: ttft,
+            elapsed: (completedMs - createdMs) / 1000,
+            streamSeconds: streamSeconds
+        )
+    }
+
+    /// Decodes one row using the canonical column layout:
+    /// 0: id, 1: output, 2: reasoning, 3: input, 4: model,
+    /// 5: created, 6: completed, 7: firstToken, 8: streamed.
+    static func decodeSample(from stmt: OpaquePointer?) -> OCSample? {
+        guard let idPtr = sqlite3_column_text(stmt, 0) else { return nil }
+        let messageID = String(cString: idPtr)
+        guard let created = optionalDouble(stmt, 5),
+              let completed = optionalDouble(stmt, 6) else { return nil }
+        return decodeSample(
+            messageID: messageID,
+            model: sqlite3_column_text(stmt, 4).map { String(cString: $0) } ?? "",
+            input: sqlite3_column_int64(stmt, 3),
+            output: sqlite3_column_int64(stmt, 1),
+            reasoning: sqlite3_column_int64(stmt, 2),
+            createdMs: created,
+            completedMs: completed,
+            firstTokenMs: optionalDouble(stmt, 7),
+            streamedMs: optionalDouble(stmt, 8)
+        )
+    }
+
+    static func applyV1FirstOutputTimes(_ samples: inout [OCSample], db: OpaquePointer) {
+        guard !samples.isEmpty else { return }
+        let firstTimes = firstOutputTimes(db: db, messageIDs: samples.map(\.messageID))
+        for index in samples.indices {
+            if let first = firstTimes[samples[index].messageID] {
+                samples[index].ttft = first.timeIntervalSince(samples[index].createdAt)
+            }
+        }
+    }
+
+    static func historySample(from sample: OCSample) -> SpeedHistorySample? {
+        let history = SpeedHistorySample(
+            source: .opencode,
+            sampleID: "opencode:" + sample.messageID,
+            completedAt: sample.completedAt,
+            output: sample.output,
+            duration: sample.measurementSeconds,
+            speed: sample.effectiveTPS,
+            basis: sample.streamSeconds == nil ? .e2e : .stream,
+            model: sample.model,
+            firstToken: sample.ttft
+        )
+        return history.isValid ? history : nil
+    }
+
     private func load(db: OpaquePointer, candidate: SessionCandidate) -> LoadedSession? {
         let sid = candidate.id
         let v2 = candidate.v2
         let messageTable = v2 ? "session_message" : "message"
         let role = v2 ? "type = 'assistant'" : "json_extract(data,'$.role') = 'assistant'"
-        // SQLite also coerces JSON strings and booleans to numbers on read. They are
-        // not valid timestamps. Read all V2 bounds from the same message, not parts.
-        func timestamp(_ key: String) -> String {
-            let path = "'$.time.\(key)'"
-            return "CASE WHEN json_type(data,\(path)) IN ('integer','real') THEN json_extract(data,\(path)) END"
-        }
         let sql = """
             SELECT id,
                    json_extract(data,'$.tokens.output'),
                    json_extract(data,'$.tokens.reasoning'),
                    json_extract(data,'$.tokens.input'),
                    coalesce(json_extract(data,'$.model.id'),json_extract(data,'$.modelID')),
-                   \(timestamp("created")),
-                   \(timestamp("completed")),
-                   \(v2 ? timestamp("firstToken") : "NULL"),
-                   \(v2 ? timestamp("streamed") : "NULL"),
+                   \(Self.timestampSQL("created")),
+                   \(Self.timestampSQL("completed")),
+                   \(v2 ? Self.timestampSQL("firstToken") : "NULL"),
+                   \(v2 ? Self.timestampSQL("streamed") : "NULL"),
                    json_extract(data,'$.time.completed') IS NULL
             FROM \(messageTable)
             WHERE session_id = ? AND \(role)
@@ -269,45 +370,19 @@ final class OpenCodeReader: SpeedSourceReader {
         var collected: [OCSample] = []
         var inflight: Date?
         while sqlite3_step(stmt) == SQLITE_ROW {
-            let created = sqlite3_column_double(stmt, 5)
-            guard created.isFinite, created > 0 else { continue }
+            guard let created = Self.optionalDouble(stmt, 5), created > 0 else { continue }
             let createdAt = Date(timeIntervalSince1970: created / 1000)
             if sqlite3_column_int(stmt, 9) != 0 {
                 let model = sqlite3_column_text(stmt, 4).map { String(cString: $0) } ?? ""
                 if !model.isEmpty && inflight == nil { inflight = createdAt }
                 continue
             }
-            let completed = sqlite3_column_double(stmt, 6)
-            let output = sqlite3_column_int64(stmt, 1)
-            guard output > 0, completed.isFinite, completed > created else { continue }
-            let first = sqlite3_column_double(stmt, 7)
-            let streamed = sqlite3_column_double(stmt, 8)
-            let stream = (streamed - first) / 1000
-            // Match Antigravity's minimum duration and plausible rate limits.
-            let streamTPS = stream > 0 ? Double(output) / stream : 0
-            let validStream = created <= first && streamed <= completed
-                && stream >= 0.12 && streamTPS > 0 && streamTPS <= 3000
-            let sample = OCSample(
-                messageID: String(cString: sqlite3_column_text(stmt, 0)),
-                model: sqlite3_column_text(stmt, 4).map { String(cString: $0) } ?? "",
-                input: sqlite3_column_int64(stmt, 3),
-                output: output,
-                reasoning: sqlite3_column_int64(stmt, 2),
-                createdAt: createdAt,
-                completedAt: Date(timeIntervalSince1970: completed / 1000),
-                ttft: created <= first && first <= completed ? (first - created) / 1000 : nil,
-                elapsed: (completed - created) / 1000,
-                streamSeconds: validStream ? stream : nil
-            )
-            collected.append(sample)
+            if let sample = Self.decodeSample(from: stmt) {
+                collected.append(sample)
+            }
         }
         if !v2 && !collected.isEmpty {
-            let firstTimes = firstOutputTimes(db: db, messageIDs: collected.map(\.messageID))
-            for index in collected.indices {
-                if let first = firstTimes[collected[index].messageID] {
-                    collected[index].ttft = first.timeIntervalSince(collected[index].createdAt)
-                }
-            }
+            Self.applyV1FirstOutputTimes(&collected, db: db)
         }
         collected.reverse()
         let turn = computeCurrentTurn(db: db, sessionID: sid, v2: v2, samples: collected)
@@ -348,7 +423,7 @@ final class OpenCodeReader: SpeedSourceReader {
         return (boundary, start, total, gen)
     }
 
-    private func firstOutputTimes(db: OpaquePointer, messageIDs: [String]) -> [String: Date] {
+    static func firstOutputTimes(db: OpaquePointer, messageIDs: [String]) -> [String: Date] {
         guard !messageIDs.isEmpty else { return [:] }
         var result: [String: Date] = [:]
         let chunkSize = 200
@@ -414,13 +489,7 @@ final class OpenCodeReader: SpeedSourceReader {
     }
 
     func completedSpeedSamples(now: Date = Date()) -> [SpeedHistorySample] {
-        samples.compactMap { sample in
-            SpeedHistorySample(source: source, sampleID: "opencode:" + sample.messageID,
-                completedAt: sample.completedAt, output: sample.output,
-                duration: sample.measurementSeconds, speed: sample.effectiveTPS,
-                basis: sample.streamSeconds == nil ? .e2e : .stream,
-                model: sample.model, firstToken: sample.ttft)
-        }
+        samples.compactMap(Self.historySample(from:))
     }
 
     func onceLines(now: Date = Date()) -> [String] { onceLines }

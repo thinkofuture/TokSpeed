@@ -148,7 +148,7 @@ final class UsageCollector {
 
     init(store: HistoryStore, interval: TimeInterval = 60,
          collectors: [UsageSourceCollector]? = nil,
-         speedBackfillers: [any SpeedBackfillSource] = []) {
+         speedBackfillers: [any SpeedBackfillSource]? = nil) {
         self.store = store
         self.interval = interval
         // The two locally verifiable sources run first.
@@ -160,13 +160,32 @@ final class UsageCollector {
             HermesUsageCollector(),
             CursorUsageCollector()
         ]
+        // Mount default local speed backfillers when callers use the default
+        // collector set (production). Callers that isolate usage collectors
+        // (e.g. `collectors: []` in tests) stay isolated unless they pass
+        // `speedBackfillers` explicitly.
+        let resolvedBackfillers: [any SpeedBackfillSource]
+        if let speedBackfillers {
+            resolvedBackfillers = speedBackfillers
+        } else if collectors == nil {
+            resolvedBackfillers = [
+                CodexSpeedBackfiller(),
+                AntigravitySpeedBackfiller(),
+                ClaudeSpeedBackfiller(),
+                OpenCodeSpeedBackfiller(),
+                HermesSpeedBackfiller(),
+                CursorSpeedBackfiller()
+            ]
+        } else {
+            resolvedBackfillers = []
+        }
         self.collectors = resolvedCollectors
-        self.speedBackfillers = speedBackfillers
+        self.speedBackfillers = resolvedBackfillers
         var initialSources: [SourceMode: SourceCollectorStatus] = [:]
         for collector in resolvedCollectors {
             initialSources[collector.source] = .idle(source: collector.source)
         }
-        for backfiller in speedBackfillers where initialSources[backfiller.source] == nil {
+        for backfiller in resolvedBackfillers where initialSources[backfiller.source] == nil {
             initialSources[backfiller.source] = .idle(source: backfiller.source)
         }
         self.status = CollectorStatusSnapshot(
@@ -355,7 +374,7 @@ struct JSONLScanResult: Equatable {
 /// The digest of the bytes just before the offset lets an append continue while
 /// a same-inode rewrite or a truncate-and-reappend starts over instead of
 /// silently skipping new lines.
-private func jsonlTailDigest(_ path: String, _ offset: Int64) -> String {
+func jsonlTailDigest(_ path: String, _ offset: Int64) -> String {
     guard offset > 0 else { return "0" }
     guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else { return "" }
     defer { try? handle.close() }
@@ -367,11 +386,11 @@ private func jsonlTailDigest(_ path: String, _ offset: Int64) -> String {
     } catch { return "" }
 }
 
-private let jsonlMaxChunkBytes = 4 * 1024 * 1024
-private let jsonlSkipChunkBytes = 256 * 1024
-private let jsonlMaxSkipBudget: Int64 = 64 * 1024 * 1024
+let jsonlMaxChunkBytes = 4 * 1024 * 1024
+let jsonlSkipChunkBytes = 256 * 1024
+let jsonlMaxSkipBudget: Int64 = 64 * 1024 * 1024
 
-private func splitJSONLProgress(_ progress: String) -> (base: Substring, state: String?) {
+func splitJSONLProgress(_ progress: String) -> (base: Substring, state: String?) {
     let sections = progress.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
     let base = sections.first ?? Substring()
     let state: String?
@@ -383,8 +402,8 @@ private func splitJSONLProgress(_ progress: String) -> (base: Substring, state: 
     return (base, state)
 }
 
-private func jsonlNeedsScan(_ checkpoint: IngestCheckpoint?, parserVersion: String,
-                            inode: UInt64, size: Int64, mtime: TimeInterval) -> Bool {
+func jsonlNeedsScan(_ checkpoint: IngestCheckpoint?, parserVersion: String,
+                    inode: UInt64, size: Int64, mtime: TimeInterval) -> Bool {
     guard let checkpoint, checkpoint.parserVersion == parserVersion, checkpoint.complete else { return true }
     let (baseProgress, _) = splitJSONLProgress(checkpoint.progress)
     let parts = baseProgress.split(separator: ":", omittingEmptySubsequences: false)
@@ -395,8 +414,8 @@ private func jsonlNeedsScan(_ checkpoint: IngestCheckpoint?, parserVersion: Stri
     return savedInode != inode || savedOffset != size || savedMtime != Int64(mtime)
 }
 
-private func skipOversizedJSONLLine(handle: FileHandle, from startOffset: Int64,
-                                    fileSize: Int64, maxBytes: Int64) throws -> (offset: Int64, foundNewline: Bool) {
+func skipOversizedJSONLLine(handle: FileHandle, from startOffset: Int64,
+                            fileSize: Int64, maxBytes: Int64) throws -> (offset: Int64, foundNewline: Bool) {
     var cursor = startOffset
     var remaining = max(0, maxBytes)
     try handle.seek(toOffset: UInt64(cursor))
@@ -598,7 +617,7 @@ func scanJSONL(path: String, checkpointSource: String, store: HistoryStore,
     }
 }
 
-private func jsonlFiles(in root: String, prefix: String? = nil, suffix: String = ".jsonl") -> [String] {
+func jsonlFiles(in root: String, prefix: String? = nil, suffix: String = ".jsonl") -> [String] {
     guard let enumerator = FileManager.default.enumerator(atPath: root) else { return [] }
     var result: [String] = []
     while let relative = enumerator.nextObject() as? String {
@@ -609,7 +628,7 @@ private func jsonlFiles(in root: String, prefix: String? = nil, suffix: String =
     return result
 }
 
-private func openReadOnly(_ path: String) -> OpaquePointer? {
+func openReadOnly(_ path: String) -> OpaquePointer? {
     var db: OpaquePointer?
     guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
         if let db { sqlite3_close_v2(db) }
@@ -619,13 +638,13 @@ private func openReadOnly(_ path: String) -> OpaquePointer? {
     return db
 }
 
-private enum SQLiteTablePresence {
+enum SQLiteTablePresence {
     case present
     case missing
     case error
 }
 
-private func sqliteTablePresence(_ db: OpaquePointer, named name: String) -> SQLiteTablePresence {
+func sqliteTablePresence(_ db: OpaquePointer, named name: String) -> SQLiteTablePresence {
     var statement: OpaquePointer?
     let sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1"
     guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
@@ -645,7 +664,7 @@ private func sqliteTablePresence(_ db: OpaquePointer, named name: String) -> SQL
     }
 }
 
-private func columnText(_ statement: OpaquePointer?, _ column: Int32) -> String? {
+func columnText(_ statement: OpaquePointer?, _ column: Int32) -> String? {
     guard let pointer = sqlite3_column_text(statement, column) else { return nil }
     let count = Int(sqlite3_column_bytes(statement, column))
     guard count > 0 else { return "" }
@@ -901,6 +920,7 @@ final class CodexUsageCollector: UsageSourceCollector {
             (home as NSString).appendingPathComponent("sessions"),
             (home as NSString).appendingPathComponent("archived_sessions")
         ]
+        let savedCheckpoints = store.checkpoints(source: "codex")
         var files: [(path: String, date: Date, needsScan: Bool, checkpoint: IngestCheckpoint?)] = []
         for root in roots {
             for path in jsonlFiles(in: root, prefix: "rollout-") {
@@ -908,7 +928,7 @@ final class CodexUsageCollector: UsageSourceCollector {
                       let size = (attrs[.size] as? NSNumber)?.int64Value,
                       let date = attrs[.modificationDate] as? Date else { continue }
                 let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
-                let checkpoint = store.checkpoint(source: "codex", location: path)
+                let checkpoint = savedCheckpoints[path]
                 let needsScan = jsonlNeedsScan(
                     checkpoint,
                     parserVersion: codexParserVersion,
@@ -1032,13 +1052,14 @@ final class ClaudeUsageCollector: UsageSourceCollector {
 
     func collectWithReport(store: HistoryStore, now: Date) -> SourceCollectReport {
         let root = (home as NSString).appendingPathComponent("projects")
+        let savedCheckpoints = store.checkpoints(source: "claude")
         var files: [(path: String, date: Date, needsScan: Bool, checkpoint: IngestCheckpoint?)] = []
         for path in jsonlFiles(in: root) {
             guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
                   let size = (attrs[.size] as? NSNumber)?.int64Value,
                   let date = attrs[.modificationDate] as? Date else { continue }
             let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
-            let checkpoint = store.checkpoint(source: "claude", location: path)
+            let checkpoint = savedCheckpoints[path]
             let needsScan = jsonlNeedsScan(
                 checkpoint,
                 parserVersion: claudeParserVersion,
@@ -1437,9 +1458,15 @@ final class AntigravityUsageCollector: UsageSourceCollector {
         return shift == 0 ? result : nil
     }
 
-    private func collect(conversation path: String, id: String, store: HistoryStore, now: Date) -> (written: Int, error: String?) {
+    private func collect(conversation path: String, id: String, store: HistoryStore, now: Date,
+                         existingCheckpoint: IngestCheckpoint?? = nil) -> (written: Int, error: String?) {
         guard let before = SQLiteDatabaseStamp(path) else { return (0, nil) }
-        let checkpoint = store.checkpoint(source: "antigravity", location: path)
+        let checkpoint: IngestCheckpoint?
+        if let existingCheckpoint {
+            checkpoint = existingCheckpoint
+        } else {
+            checkpoint = store.checkpoint(source: "antigravity", location: path)
+        }
         var previous: Int64 = -1
         if let checkpoint, checkpoint.parserVersion == Self.parserVersion {
             let parts = checkpoint.progress.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
@@ -1557,6 +1584,7 @@ final class AntigravityUsageCollector: UsageSourceCollector {
     }
 
     func collectWithReport(store: HistoryStore, now: Date) -> SourceCollectReport {
+        let savedCheckpoints = store.checkpoints(source: "antigravity")
         var foundSummaryDB = false
         var totalWritten = 0
         var attempts = 0
@@ -1577,7 +1605,8 @@ final class AntigravityUsageCollector: UsageSourceCollector {
                 let conversationPath = "\(root)/conversations/\(id).db"
                 guard FileManager.default.fileExists(atPath: conversationPath) else { continue }
                 attempts += 1
-                let result = collect(conversation: conversationPath, id: id, store: store, now: now)
+                let result = collect(conversation: conversationPath, id: id, store: store, now: now,
+                                     existingCheckpoint: .some(savedCheckpoints[conversationPath]))
                 totalWritten += result.written
                 if let error = result.error {
                     errorCount += 1
