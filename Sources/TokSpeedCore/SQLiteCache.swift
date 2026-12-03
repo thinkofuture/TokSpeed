@@ -20,12 +20,20 @@ struct LocalFileStamp: Equatable {
         changedSeconds = info.st_ctimespec.tv_sec
         changedNanos = info.st_ctimespec.tv_nsec
     }
+
+    var fingerprint: String {
+        "\(device):\(inode):\(size):\(modifiedSeconds).\(modifiedNanos):\(changedSeconds).\(changedNanos)"
+    }
 }
 
 // A writer can reuse a preallocated WAL without changing either file's size.
 struct SQLiteDatabaseStamp: Equatable {
     private let database: LocalFileStamp
     private let wal: LocalFileStamp?
+
+    var fingerprint: String {
+        "\(database.fingerprint)|\(wal?.fingerprint ?? "-")"
+    }
 
     var lastWrite: Date {
         func modified(_ file: LocalFileStamp) -> Date {

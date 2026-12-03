@@ -11,6 +11,7 @@ final class CursorReader: SpeedSourceReader {
 
     private(set) var samples: [Sample] = []
     private(set) var sampleIDs: [String] = []
+    private var entries: [(sample: Sample, id: String)] = []
     private(set) var sessionID = ""
     private(set) var readable = false
     private(set) var inFlightStart: Date?
@@ -176,14 +177,14 @@ final class CursorReader: SpeedSourceReader {
                                 model: start.model.isEmpty ? model : start.model,
                                 input: input, cachedInput: cached, output: output,
                                 reasoning: reasoning, total: input + output)
-            samples.append(sample)
-            sampleIDs.append("cursor:" + identity)
-            conversationSamples[conversation] = sample
-            samples.sort { $0.completedAt < $1.completedAt }
-            if samples.count > maxSamples {
-                samples.removeFirst(samples.count - maxSamples)
-                sampleIDs.removeFirst(sampleIDs.count - maxSamples)
+            entries.append((sample, "cursor:" + identity))
+            entries.sort { $0.sample.completedAt < $1.sample.completedAt }
+            if entries.count > maxSamples {
+                entries.removeFirst(entries.count - maxSamples)
             }
+            samples = entries.map(\.sample)
+            sampleIDs = entries.map(\.id)
+            conversationSamples[conversation] = sample
             sessionID = conversation
         default:
             break
@@ -281,6 +282,7 @@ final class CursorReader: SpeedSourceReader {
     }
 
     private func clear() {
+        entries.removeAll()
         samples = []
         sampleIDs = []
         sessionID = ""

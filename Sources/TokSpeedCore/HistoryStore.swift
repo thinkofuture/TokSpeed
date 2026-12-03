@@ -388,6 +388,27 @@ final class HistoryStore {
 
     private final class UsageWriteCount { var value = 0 }
 
+    /// Earlier versions encoded Claude scopes with an embedded NUL byte
+    /// (`call:<messageID>\0<requestID>`), which SQLite truncated to
+    /// `call:<messageID>` (or `call:` when messageID was empty). When writing
+    /// the length-prefixed format `call:<byteLen>:<messageID>:<requestID>`,
+    /// identify the corresponding legacy truncated key so upgrades never
+    /// double-count rescanned or continued streaming calls.
+    private static func legacyTruncatedClaudeScope(for scope: String) -> (scope: String, matchBySlot: Bool)? {
+        guard scope.hasPrefix("call:") else { return nil }
+        let afterPrefix = scope.dropFirst(5)
+        guard let colon = afterPrefix.firstIndex(of: ":") else { return nil }
+        let lengthText = afterPrefix[..<colon]
+        guard !lengthText.isEmpty, lengthText.allSatisfy(\.isASCII),
+              let byteCount = Int(lengthText), byteCount >= 0 else { return nil }
+        let remainder = afterPrefix[afterPrefix.index(after: colon)...].utf8
+        guard remainder.count > byteCount else { return nil }
+        let messageEnd = remainder.index(remainder.startIndex, offsetBy: byteCount)
+        guard remainder[messageEnd] == 0x3A else { return nil }
+        let messageID = String(decoding: remainder[..<messageEnd], as: UTF8.self)
+        return ("call:" + messageID, messageID.isEmpty)
+    }
+
     private func usageStatements(_ buckets: [UsageBucket], written: UsageWriteCount) -> [(OpaquePointer) -> Bool] {
         let valid = buckets.filter(\.isValid)
         guard !valid.isEmpty else { return [] }
@@ -412,11 +433,57 @@ final class HistoryStore {
                 quality=excluded.quality
             WHERE excluded.quality > usage_buckets.quality
             """
+        let deleteLegacyByIDSQL = """
+            DELETE FROM usage_buckets
+            WHERE source = 'claude' AND scope = ? AND bucket_kind = ?
+            """
+        let deleteLegacyBySlotSQL = """
+            DELETE FROM usage_buckets
+            WHERE source = 'claude' AND scope = ? AND model = ? AND bucket_kind = ? AND bucket_start = ?
+            """
+        let hasClaude = valid.contains { $0.source == .claude }
         let statements: [(OpaquePointer) -> Bool] = [{ db in
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(db, upsertSQL, -1, &statement, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(statement) }
+            var deleteByIDStatement: OpaquePointer?
+            var deleteBySlotStatement: OpaquePointer?
+            defer {
+                if let deleteByIDStatement { sqlite3_finalize(deleteByIDStatement) }
+                if let deleteBySlotStatement { sqlite3_finalize(deleteBySlotStatement) }
+            }
+            if hasClaude {
+                guard sqlite3_prepare_v2(db, deleteLegacyByIDSQL, -1, &deleteByIDStatement, nil) == SQLITE_OK,
+                      sqlite3_prepare_v2(db, deleteLegacyBySlotSQL, -1, &deleteBySlotStatement, nil) == SQLITE_OK else {
+                    return false
+                }
+            }
             for bucket in valid {
-                var statement: OpaquePointer?
-                guard sqlite3_prepare_v2(db, upsertSQL, -1, &statement, nil) == SQLITE_OK else { return false }
-                defer { sqlite3_finalize(statement) }
+                if bucket.source == .claude, let legacy = Self.legacyTruncatedClaudeScope(for: bucket.scope) {
+                    if legacy.matchBySlot {
+                        sqlite3_reset(deleteBySlotStatement)
+                        sqlite3_clear_bindings(deleteBySlotStatement)
+                        let deleteValues: [Bind] = [
+                            .text(legacy.scope),
+                            .text(bucket.model),
+                            .text(bucket.kind.rawValue),
+                            .real(bucket.start.timeIntervalSince1970)
+                        ]
+                        guard self.bind(deleteValues, to: deleteBySlotStatement) &&
+                                sqlite3_step(deleteBySlotStatement) == SQLITE_DONE else { return false }
+                    } else {
+                        sqlite3_reset(deleteByIDStatement)
+                        sqlite3_clear_bindings(deleteByIDStatement)
+                        let deleteValues: [Bind] = [
+                            .text(legacy.scope),
+                            .text(bucket.kind.rawValue)
+                        ]
+                        guard self.bind(deleteValues, to: deleteByIDStatement) &&
+                                sqlite3_step(deleteByIDStatement) == SQLITE_DONE else { return false }
+                    }
+                }
+                sqlite3_reset(statement)
+                sqlite3_clear_bindings(statement)
                 let values: [Bind] = [
                     .text(bucket.source.rawValue), .text(bucket.scope), .text(bucket.model),
                     .text(bucket.kind.rawValue), .real(bucket.start.timeIntervalSince1970),
@@ -564,7 +631,17 @@ final class HistoryStore {
             let position = Int32(index + 1)
             let status: Int32
             switch value {
-            case .text(let text): status = text.withCString { sqlite3_bind_text(statement, position, $0, -1, historyTransient) }
+            case .text(let text):
+                var copy = text
+                status = copy.withUTF8 { buffer in
+                    guard buffer.count <= Int(Int32.max) else { return SQLITE_TOOBIG }
+                    guard let base = buffer.baseAddress else {
+                        return "".withCString { sqlite3_bind_text(statement, position, $0, 0, historyTransient) }
+                    }
+                    return base.withMemoryRebound(to: CChar.self, capacity: buffer.count) { pointer in
+                        sqlite3_bind_text(statement, position, pointer, Int32(buffer.count), historyTransient)
+                    }
+                }
             case .integer(let number): status = sqlite3_bind_int64(statement, position, number)
             case .optionalInteger(let number):
                 status = number.map { sqlite3_bind_int64(statement, position, $0) } ?? sqlite3_bind_null(statement, position)
@@ -579,6 +656,8 @@ final class HistoryStore {
 
     private func text(_ statement: OpaquePointer?, _ column: Int32) -> String? {
         guard let pointer = sqlite3_column_text(statement, column) else { return nil }
-        return String(cString: pointer)
+        let count = Int(sqlite3_column_bytes(statement, column))
+        guard count > 0 else { return "" }
+        return String(decoding: UnsafeBufferPointer(start: pointer, count: count), as: UTF8.self)
     }
 }

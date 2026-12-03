@@ -141,6 +141,22 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
 
     private var samples: [SpeedHistorySample] = []
     private var usageRows: [UsageBucket] = []
+    private let queryQueue = DispatchQueue(label: "io.github.thinkofuture.tokspeed.history-query", qos: .userInitiated)
+    private let generationLock = NSLock()
+    private var reloadGeneration: UInt64 = 0
+
+    private func nextReloadGeneration() -> UInt64 {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        reloadGeneration &+= 1
+        return reloadGeneration
+    }
+
+    private func currentReloadGeneration() -> UInt64 {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        return reloadGeneration
+    }
     private static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateStyle = .short
@@ -272,60 +288,80 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
         let selectedTool = toolPopup.indexOfSelectedItem - 1
         let sources: Set<SourceMode>? = selectedTool >= 0 && selectedTool < SourceMode.allTools.count
             ? [SourceMode.allTools[selectedTool]] : nil
-        if isSpeed {
-            refreshModels(sources: sources, usage: false)
-        } else {
-            refreshModels(sources: sources, usage: true)
-        }
-        let model = modelPopup.indexOfSelectedItem > 0 ? modelPopup.titleOfSelectedItem : nil
+        let selectedModel = modelPopup.indexOfSelectedItem > 0 ? modelPopup.titleOfSelectedItem : nil
         let range = HistoryRange(rawValue: rangePopup.indexOfSelectedItem) ?? .week
-        if isSpeed {
-            var query = SpeedHistoryQuery()
-            query.sources = sources
-            query.from = range.from()
-            query.model = model
-            query.basis = BasisFilter(rawValue: basisPopup.indexOfSelectedItem)?.bases
-            let stats = store.speedStats(query: query)
-            samples = stats.samples
-            trend.points = stats.byDay
-            let pieces = [L10n.text("Samples: %d", stats.count),
-                          stats.median.map { L10n.text("Median: %@ tok/s", Fmt.tps($0)) },
-                          stats.p90.map { L10n.text("P90: %@ tok/s", Fmt.tps($0)) },
-                          stats.medianFirstToken.map { L10n.text("First token median: %@", Fmt.secs($0)) }]
-            summaryLabel.stringValue = pieces.compactMap { $0 }.joined(separator: " · ")
-            if pieces.isEmpty { summaryLabel.stringValue = L10n.text("No history samples yet") }
-            tableView.reloadData()
-        } else {
-            var query = UsageQuery()
-            query.sources = sources
-            query.from = range.from()
-            query.model = model
-            let stats = store.usageStats(query: query)
-            usageRows = Array(stats.buckets.suffix(200))
-            usageTrend.points = stats.byDay.map { ($0.day, Double($0.output + ($0.input ?? 0)), $0.count) }
-            var pieces = [L10n.text("Calls: %d", stats.count),
-                          stats.input.map { L10n.text("Input: %@", Fmt.int($0)) }
-                              ?? L10n.text("Input: missing"),
-                          stats.cachedInput.map { L10n.text("Cached: %@", Fmt.int($0)) }
-                              ?? L10n.text("Cached: missing"),
-                          L10n.text("Output: %@", Fmt.int(stats.output)),
-                          L10n.text("Total: %@", Fmt.int(stats.total))]
-            if stats.reasoning > 0 {
-                pieces.append(L10n.text("Reasoning: %@", Fmt.int(stats.reasoning)))
+        let from = range.from()
+        let basis = BasisFilter(rawValue: basisPopup.indexOfSelectedItem)?.bases
+
+        let generation = nextReloadGeneration()
+        let store = self.store
+        queryQueue.async { [weak self] in
+            guard let self, self.currentReloadGeneration() == generation else { return }
+            let models = isSpeed ? store.distinctModels(sources: sources)
+                                 : store.distinctUsageModels(sources: sources)
+            guard self.currentReloadGeneration() == generation else { return }
+            let effectiveModel = selectedModel.flatMap { models.contains($0) ? $0 : nil }
+            if isSpeed {
+                var query = SpeedHistoryQuery()
+                query.sources = sources
+                query.from = from
+                query.model = effectiveModel
+                query.basis = basis
+                let stats = store.speedStats(query: query)
+                DispatchQueue.main.async {
+                    guard self.currentReloadGeneration() == generation else { return }
+                    self.applyModels(models, selected: effectiveModel)
+                    self.applySpeedStats(stats)
+                }
+            } else {
+                var query = UsageQuery()
+                query.sources = sources
+                query.from = from
+                query.model = effectiveModel
+                let stats = store.usageStats(query: query)
+                DispatchQueue.main.async {
+                    guard self.currentReloadGeneration() == generation else { return }
+                    self.applyModels(models, selected: effectiveModel)
+                    self.applyUsageStats(stats)
+                }
             }
-            usageSummaryLabel.stringValue = pieces.joined(separator: " · ")
-            usageLabel.isHidden = !usageRows.isEmpty
-            usageScrollView.isHidden = usageRows.isEmpty
-            usageTrendCaption.isHidden = usageRows.isEmpty
-            usageTrend.isHidden = usageRows.isEmpty
-            usageTableView.reloadData()
         }
     }
 
-    private func refreshModels(sources: Set<SourceMode>?, usage: Bool) {
-        let models = usage ? store.distinctUsageModels(sources: sources)
-                           : store.distinctModels(sources: sources)
-        let selected = modelPopup.indexOfSelectedItem > 0 ? modelPopup.titleOfSelectedItem : nil
+    private func applySpeedStats(_ stats: SpeedHistoryStats) {
+        samples = stats.samples
+        trend.points = stats.byDay
+        let pieces = [L10n.text("Samples: %d", stats.count),
+                      stats.median.map { L10n.text("Median: %@ tok/s", Fmt.tps($0)) },
+                      stats.p90.map { L10n.text("P90: %@ tok/s", Fmt.tps($0)) },
+                      stats.medianFirstToken.map { L10n.text("First token median: %@", Fmt.secs($0)) }]
+        summaryLabel.stringValue = pieces.compactMap { $0 }.joined(separator: " · ")
+        if pieces.isEmpty { summaryLabel.stringValue = L10n.text("No history samples yet") }
+        tableView.reloadData()
+    }
+
+    private func applyUsageStats(_ stats: UsageStats) {
+        usageRows = Array(stats.buckets.suffix(200))
+        usageTrend.points = stats.byDay.map { ($0.day, Double(clampedAdd($0.output, $0.input ?? 0)), $0.count) }
+        var pieces = [L10n.text("Calls: %d", stats.count),
+                      stats.input.map { L10n.text("Input: %@", Fmt.int($0)) }
+                          ?? L10n.text("Input: missing"),
+                      stats.cachedInput.map { L10n.text("Cached: %@", Fmt.int($0)) }
+                          ?? L10n.text("Cached: missing"),
+                      L10n.text("Output: %@", Fmt.int(stats.output)),
+                      L10n.text("Total: %@", Fmt.int(stats.total))]
+        if stats.reasoning > 0 {
+            pieces.append(L10n.text("Reasoning: %@", Fmt.int(stats.reasoning)))
+        }
+        usageSummaryLabel.stringValue = pieces.joined(separator: " · ")
+        usageLabel.isHidden = !usageRows.isEmpty
+        usageScrollView.isHidden = usageRows.isEmpty
+        usageTrendCaption.isHidden = usageRows.isEmpty
+        usageTrend.isHidden = usageRows.isEmpty
+        usageTableView.reloadData()
+    }
+
+    private func applyModels(_ models: [String], selected: String?) {
         modelPopup.removeAllItems()
         modelPopup.addItem(withTitle: L10n.text("All models"))
         modelPopup.addItems(withTitles: models)

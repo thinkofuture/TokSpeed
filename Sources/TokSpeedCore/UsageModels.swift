@@ -1,5 +1,11 @@
 import Foundation
 
+func clampedAdd(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+    let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+    if !overflow { return sum }
+    return rhs >= 0 ? .max : .min
+}
+
 /// One locally observed token-usage record. Unlike a speed sample, a usage
 /// bucket does not need a reliable duration: a call with token counts alone
 /// still belongs in the usage totals and trend.
@@ -36,7 +42,7 @@ struct UsageBucket: Equatable {
     /// sources that report them, so they are shown separately, never added.
     var effectiveInput: Int64 { inputReported ? input : 0 }
 
-    var effectiveTotal: Int64 { effectiveInput + output }
+    var effectiveTotal: Int64 { clampedAdd(effectiveInput, output) }
 
     /// Ranking used to keep the richest copy of one call. A transcript copied
     /// into another directory can carry zeroed usage, and streaming emits an
@@ -47,8 +53,9 @@ struct UsageBucket: Equatable {
         // truncated copy must never displace a finished call, even when its
         // partially counted numbers happen to look larger.
         let rank: Int64 = complete ? 1_000_000_000_000 : 0
-        return rank + input + output + (cachedInput ?? 0) +
-            (inputReported ? 1 : 0) + (cachedInput == nil ? 0 : 1)
+        let tokenScore = clampedAdd(clampedAdd(input, output), max(0, cachedInput ?? 0))
+        let flags: Int64 = (inputReported ? 1 : 0) + (cachedInput == nil ? 0 : 1)
+        return clampedAdd(clampedAdd(rank, tokenScore), flags)
     }
 }
 
@@ -68,18 +75,18 @@ struct UsageStats {
     /// nil means no source in the selection reported this field.
     var input: Int64? {
         let values = buckets.filter(\.inputReported).map(\.input)
-        return values.isEmpty ? nil : values.reduce(0, +)
+        return values.isEmpty ? nil : values.reduce(0, clampedAdd)
     }
 
     var cachedInput: Int64? {
         let values = buckets.compactMap(\.cachedInput)
-        return values.isEmpty ? nil : values.reduce(0, +)
+        return values.isEmpty ? nil : values.reduce(0, clampedAdd)
     }
 
-    var output: Int64 { buckets.reduce(0) { $0 + $1.output } }
-    var reasoning: Int64 { buckets.reduce(0) { $0 + $1.reasoning } }
+    var output: Int64 { buckets.reduce(0) { clampedAdd($0, $1.output) } }
+    var reasoning: Int64 { buckets.reduce(0) { clampedAdd($0, $1.reasoning) } }
 
-    var total: Int64 { buckets.reduce(0) { $0 + $1.effectiveTotal } }
+    var total: Int64 { buckets.reduce(0) { clampedAdd($0, $1.effectiveTotal) } }
 
     /// Daily totals in the machine's local calendar. Optional fields stay nil
     /// when every record in that day omits them.
@@ -91,9 +98,9 @@ struct UsageStats {
             let reportedInput = records.filter(\.inputReported).map(\.input)
             let caches = records.compactMap(\.cachedInput)
             return (day,
-                    reportedInput.isEmpty ? nil : reportedInput.reduce(0, +),
-                    caches.isEmpty ? nil : caches.reduce(0, +),
-                    records.reduce(0) { $0 + $1.output },
+                    reportedInput.isEmpty ? nil : reportedInput.reduce(0, clampedAdd),
+                    caches.isEmpty ? nil : caches.reduce(0, clampedAdd),
+                    records.reduce(0) { clampedAdd($0, $1.output) },
                     records.count)
         }
     }
@@ -105,9 +112,9 @@ struct UsageStats {
             let reportedInput = records.filter(\.inputReported).map(\.input)
             let caches = records.compactMap(\.cachedInput)
             return (source,
-                    reportedInput.isEmpty ? nil : reportedInput.reduce(0, +),
-                    caches.isEmpty ? nil : caches.reduce(0, +),
-                    records.reduce(0) { $0 + $1.output },
+                    reportedInput.isEmpty ? nil : reportedInput.reduce(0, clampedAdd),
+                    caches.isEmpty ? nil : caches.reduce(0, clampedAdd),
+                    records.reduce(0) { clampedAdd($0, $1.output) },
                     records.count)
         }
     }
