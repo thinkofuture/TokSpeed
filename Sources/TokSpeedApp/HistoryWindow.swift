@@ -34,6 +34,15 @@ enum HistoryRange: Int, CaseIterable {
         }
     }
 
+    var shortLabel: String {
+        switch self {
+        case .today: return L10n.text("Today")
+        case .week: return L10n.text("7 days")
+        case .month: return L10n.text("30 days")
+        case .all: return L10n.text("All")
+        }
+    }
+
     /// The start of the first local day included, in the machine's time zone.
     func from(now: Date = Date(), calendar: Calendar = .current) -> Date? {
         let midnight = calendar.startOfDay(for: now)
@@ -42,6 +51,48 @@ enum HistoryRange: Int, CaseIterable {
         case .week: return calendar.date(byAdding: .day, value: -6, to: midnight)
         case .month: return calendar.date(byAdding: .day, value: -29, to: midnight)
         case .all: return nil
+        }
+    }
+}
+
+enum UsageChartMode: Int, CaseIterable {
+    case byTool
+    case byModel
+    case heatmap
+
+    var label: String {
+        switch self {
+        case .byTool: return L10n.text("By tool")
+        case .byModel: return L10n.text("By model")
+        case .heatmap: return L10n.text("Heatmap")
+        }
+    }
+}
+
+enum UsageSubView: Int, CaseIterable {
+    case calls
+    case bySource
+    case byDay
+
+    var label: String {
+        switch self {
+        case .calls: return L10n.text("Call details")
+        case .bySource: return L10n.text("By tool")
+        case .byDay: return L10n.text("By day")
+        }
+    }
+}
+
+enum SpeedSubView: Int, CaseIterable {
+    case comparison
+    case samples
+    case byDay
+
+    var label: String {
+        switch self {
+        case .comparison: return L10n.text("Model comparison")
+        case .samples: return L10n.text("Sample details")
+        case .byDay: return L10n.text("By day")
         }
     }
 }
@@ -61,104 +112,167 @@ private enum BasisFilter: Int, CaseIterable {
     var bases: Set<SpeedHistorySample.Basis>? {
         switch self {
         case .all: return nil
-        case .streaming: return [.stream, .streamEstimate]
-        case .endToEnd: return [.e2e, .hook, .log]
-        case .turn: return [.turn]
+        case .streaming: return SpeedBasisGroup.streaming.bases
+        case .endToEnd: return SpeedBasisGroup.endToEnd.bases
+        case .turn: return SpeedBasisGroup.wholeTurn.bases
+        }
+    }
+
+    init(group: SpeedBasisGroup) {
+        switch group {
+        case .streaming: self = .streaming
+        case .endToEnd: self = .endToEnd
+        case .wholeTurn: self = .turn
         }
     }
 }
 
-final class HistoryTrendView: NSView {
-    var points: [(day: Date, average: Double, count: Int)] = [] {
-        didSet { needsDisplay = true }
+final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
+    private struct TableColumnSpec {
+        let id: String
+        let title: String
+        let width: CGFloat
+        let minWidth: CGFloat
+        let alignment: NSTextAlignment
+        let defaultAscending: Bool
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard !points.isEmpty else { return }
-        let plot = bounds.insetBy(dx: 8, dy: 8)
-        let peak = max(points.map(\.average).max() ?? 1, 0.001)
-        let step = plot.width / CGFloat(points.count)
-        let accent = NSColor.controlAccentColor.withAlphaComponent(0.75)
-        for (index, point) in points.enumerated() {
-            let height = CGFloat(point.average / peak) * plot.height * 0.88
-            let bar = NSRect(x: plot.minX + CGFloat(index) * step + 2, y: plot.minY,
-                             width: max(1, step - 4), height: height)
-            accent.setFill()
-            NSBezierPath(roundedRect: bar, xRadius: 2, yRadius: 2).fill()
-        }
-        NSColor.separatorColor.setStroke()
-        let baseline = NSBezierPath()
-        baseline.move(to: NSPoint(x: plot.minX, y: plot.minY))
-        baseline.line(to: NSPoint(x: plot.maxX, y: plot.minY))
-        baseline.stroke()
-    }
-}
-
-final class HistoryUsageTrendView: NSView {
-    var points: [(day: Date, total: Double, count: Int)] = [] {
-        didSet { needsDisplay = true }
+    private struct UsageLoadPayload {
+        let availableSources: Set<SourceMode>
+        let models: [String]
+        let effectiveModel: String?
+        let query: UsageQuery
+        let summary: UsageSummary
+        let breakdown: [UsageDailySeriesPoint]
+        let daily: [UsageDailyPoint]
+        let callsPage: HistoryPageResult<UsageBucket>?
+        let bySource: [UsageSourceSummary]?
+        let range: HistoryRange
+        let chartMode: UsageChartMode
+        let subView: UsageSubView
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard !points.isEmpty else { return }
-        let plot = bounds.insetBy(dx: 8, dy: 8)
-        let peak = max(points.map(\.total).max() ?? 1, 1)
-        let step = plot.width / CGFloat(points.count)
-        let accent = NSColor.controlAccentColor.withAlphaComponent(0.75)
-        for (index, point) in points.enumerated() {
-            let height = CGFloat(point.total / peak) * plot.height * 0.88
-            let bar = NSRect(x: plot.minX + CGFloat(index) * step + 2, y: plot.minY,
-                             width: max(1, step - 4), height: height)
-            accent.setFill()
-            NSBezierPath(roundedRect: bar, xRadius: 2, yRadius: 2).fill()
-        }
-        NSColor.separatorColor.setStroke()
-        let baseline = NSBezierPath()
-        baseline.move(to: NSPoint(x: plot.minX, y: plot.minY))
-        baseline.line(to: NSPoint(x: plot.maxX, y: plot.minY))
-        baseline.stroke()
+    private struct SpeedLoadPayload {
+        let availableSources: Set<SourceMode>
+        let models: [String]
+        let effectiveModel: String?
+        let query: SpeedHistoryQuery
+        let summary: SpeedHistorySummary
+        let daily: [SpeedDailyPoint]
+        let comparison: [SpeedComparisonRow]?
+        let samplesPage: HistoryPageResult<SpeedHistorySample>?
+        let range: HistoryRange
+        let basisFilter: BasisFilter
+        let subView: SpeedSubView
     }
-}
 
-final class HistoryWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate {
+    private static let pageSize = 200
+    private static let cellIdentifier = NSUserInterfaceItemIdentifier("HistoryTableCell")
+
     let store: HistoryStore
-    let pagePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    let pageControl: NSSegmentedControl
+    let rangeControl: NSSegmentedControl
     let toolPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    let rangePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    let basisPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     let modelPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    let summaryLabel = NSTextField(labelWithString: "")
-    let trend = HistoryTrendView()
-    let tableView = NSTableView(frame: .zero)
-    let usageSummaryLabel = NSTextField(labelWithString: "")
-    let usageTrend = HistoryUsageTrendView()
+    let basisPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    let usageChartModeControl: NSSegmentedControl
+    let speedMetricControl: NSSegmentedControl
+    let usageSubViewControl: NSSegmentedControl
+    let speedSubViewControl: NSSegmentedControl
+
+    let kpiStrip = HistoryKPIStripView(count: 4)
+    let basisSummaryView = HistoryBasisSummaryView()
+    let chartContainer = HistoryCardContainerView()
+    let usageBarChart = UsageStackedBarChartView()
+    let usageHeatmapChart = UsageHeatmapChartView()
+    let speedTrendChart = SpeedTrendChartView()
+
     let usageTableView = NSTableView(frame: .zero)
-    let usageLabel = NSTextField(labelWithString: L10n.text("Local usage appears here after the collectors run"))
-    private let trendCaption = NSTextField(labelWithString: L10n.text("Daily average"))
-    private let usageTrendCaption = NSTextField(labelWithString: L10n.text("Daily tokens"))
-    private let scrollView = NSScrollView(frame: .zero)
+    let speedTableView = NSTableView(frame: .zero)
+    let loadMoreButton = NSButton(title: L10n.text("Load more"), target: nil, action: nil)
+    let rowCountLabel = NSTextField(labelWithString: "")
+    let loadingIndicator = NSProgressIndicator()
+    let loadingLabel = NSTextField(labelWithString: L10n.text("Loading…"))
+
+    private let tableContainer = HistorySurfaceView()
     private let usageScrollView = NSScrollView(frame: .zero)
+    private let speedScrollView = NSScrollView(frame: .zero)
+    private let emptyTableLabel = NSTextField(labelWithString: "")
 
     private let installedSourcesProvider: (() -> Set<SourceMode>)?
     private(set) var displayedTools: [SourceMode]
-    private var samples: [SpeedHistorySample] = []
-    private var usageRows: [UsageBucket] = []
-    private let queryQueue = DispatchQueue(label: "io.github.thinkofuture.tokspeed.history-query", qos: .userInitiated)
+    private(set) var usageSummary: UsageSummary = .empty
+    private(set) var speedSummary: SpeedHistorySummary = .empty
+    private(set) var usageHasMore = false
+    private(set) var speedHasMore = false
+    private(set) var isLoading = false
+    private(set) var isLoadingMore = false
+    private(set) var reloadCount = 0
+
+    // Active table backing datasets.
+    private var usageCallRows: [UsageBucket] = []
+    private var usageSourceRows: [UsageSourceSummary] = []
+    private var usageDayRows: [UsageDailyPoint] = []
+
+    private var speedComparisonRows: [SpeedComparisonRow] = []
+    private var speedSampleRows: [SpeedHistorySample] = []
+    private var speedDailyPoints: [SpeedDailyPoint] = []
+    private var speedDayRows: [SpeedDailyPoint] = []
+
+    // Active queries for pagination and local redraws.
+    private var activeUsageQuery = UsageQuery()
+    private var activeSpeedQuery = SpeedHistoryQuery()
+    private var activeRange: HistoryRange = .week
+
+    // Per-subview sort state.
+    private var usageCallSort = UsageSort(column: .time, direction: .descending)
+    private var usageSourceSort: (column: String, ascending: Bool) = ("total", false)
+    private var usageDaySort: (column: String, ascending: Bool) = ("date", false)
+
+    private var speedComparisonSort = SpeedComparisonSort(column: .median, direction: .descending)
+    private var speedSampleSort = SpeedSort(column: .time, direction: .descending)
+    private var speedDaySort: (column: String, ascending: Bool) = ("date", false)
+
+    private var isSyncingSortDescriptors = false
+    private var configuredUsageSubView: UsageSubView?
+    private var configuredSpeedSubView: SpeedSubView?
+    private var scrollObservers: [NSObjectProtocol] = []
+
     private let generationLock = NSLock()
     private var reloadGeneration: UInt64 = 0
 
     var selectedPage: HistoryPage {
-        HistoryPage(rawValue: pagePopup.indexOfSelectedItem) ?? .speed
+        HistoryPage(rawValue: pageControl.selectedSegment) ?? .speed
     }
 
     var selectedRange: HistoryRange {
-        HistoryRange(rawValue: rangePopup.indexOfSelectedItem) ?? .week
+        HistoryRange(rawValue: rangeControl.selectedSegment) ?? .week
     }
 
     var selectedSource: SourceMode? {
         let index = toolPopup.indexOfSelectedItem - 1
         guard displayedTools.indices.contains(index) else { return nil }
         return displayedTools[index]
+    }
+
+    var selectedUsageChartMode: UsageChartMode {
+        UsageChartMode(rawValue: usageChartModeControl.selectedSegment) ?? .byTool
+    }
+
+    var selectedSpeedMetric: SpeedChartMetric {
+        SpeedChartMetric(rawValue: speedMetricControl.selectedSegment) ?? .median
+    }
+
+    var selectedUsageSubView: UsageSubView {
+        UsageSubView(rawValue: usageSubViewControl.selectedSegment) ?? .calls
+    }
+
+    var selectedSpeedSubView: SpeedSubView {
+        SpeedSubView(rawValue: speedSubViewControl.selectedSegment) ?? .comparison
+    }
+
+    private var selectedBasisFilter: BasisFilter {
+        BasisFilter(rawValue: basisPopup.indexOfSelectedItem) ?? .all
     }
 
     private func nextReloadGeneration() -> UInt64 {
@@ -173,10 +287,20 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
         defer { generationLock.unlock() }
         return reloadGeneration
     }
+
     private static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: L10n.language)
         formatter.dateStyle = .short
         formatter.timeStyle = .short
+        return formatter
+    }()
+
+    private static let dateOnlyFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: L10n.language)
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .none
         return formatter
     }()
 
@@ -186,124 +310,292 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
         self.installedSourcesProvider = installedSourcesProvider
         if let provider = installedSourcesProvider {
             let installed = provider()
-            let initial = SourceMode.allTools.filter { installed.contains($0) }
-            self.displayedTools = initial.isEmpty ? SourceMode.allTools : initial
+            self.displayedTools = SourceMode.allTools.filter { installed.contains($0) }
         } else {
-            self.displayedTools = SourceMode.allTools
+            self.displayedTools = []
         }
-        let window = HistoryWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 520),
+
+        self.pageControl = NSSegmentedControl(labels: HistoryPage.allCases.map(\.label),
+                                              trackingMode: .selectOne, target: nil, action: nil)
+        self.rangeControl = NSSegmentedControl(labels: HistoryRange.allCases.map(\.shortLabel),
+                                               trackingMode: .selectOne, target: nil, action: nil)
+        self.usageChartModeControl = NSSegmentedControl(labels: UsageChartMode.allCases.map(\.label),
+                                                        trackingMode: .selectOne, target: nil, action: nil)
+        self.speedMetricControl = NSSegmentedControl(labels: SpeedChartMetric.allCases.map(\.label),
+                                                     trackingMode: .selectOne, target: nil, action: nil)
+        self.usageSubViewControl = NSSegmentedControl(labels: UsageSubView.allCases.map(\.label),
+                                                      trackingMode: .selectOne, target: nil, action: nil)
+        self.speedSubViewControl = NSSegmentedControl(labels: SpeedSubView.allCases.map(\.label),
+                                                      trackingMode: .selectOne, target: nil, action: nil)
+
+        let window = HistoryWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 680),
             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = L10n.text("History")
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 560, height: 380)
+        window.minSize = NSSize(width: 760, height: 560)
         super.init(window: window)
+        window.delegate = self
         buildUI()
         reload()
     }
 
     required init?(coder: NSCoder) { nil }
 
-    private func buildUI() {
-        pagePopup.addItems(withTitles: HistoryPage.allCases.map(\.label))
-        rangePopup.addItems(withTitles: HistoryRange.allCases.map(\.label))
-        rangePopup.selectItem(at: HistoryRange.week.rawValue)
-        basisPopup.addItems(withTitles: BasisFilter.allCases.map(\.label))
-        toolPopup.addItems(withTitles: [L10n.text("All tools")] + displayedTools.map(\.label))
-        modelPopup.addItem(withTitle: L10n.text("All models"))
-        for popup in [pagePopup, toolPopup, rangePopup, basisPopup, modelPopup] {
-            popup.target = self
-            popup.action = #selector(controlChanged(_:))
+    deinit {
+        for observer in scrollObservers {
+            NotificationCenter.default.removeObserver(observer)
         }
-
-        summaryLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        summaryLabel.lineBreakMode = .byWordWrapping
-        summaryLabel.maximumNumberOfLines = 0
-        usageSummaryLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        usageSummaryLabel.lineBreakMode = .byWordWrapping
-        usageSummaryLabel.maximumNumberOfLines = 0
-        trendCaption.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
-        usageTrendCaption.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
-        usageLabel.font = .systemFont(ofSize: 13)
-        usageLabel.alignment = .center
-        usageLabel.isHidden = true
-
-        tableView.style = .inset
-        tableView.rowHeight = 24
-        tableView.headerView = NSTableHeaderView()
-        tableView.usesAlternatingRowBackgroundColors = true
-        tableView.dataSource = self
-        tableView.delegate = self
-        let titles = [L10n.text("Time"), L10n.text("Tool"), L10n.text("Model"),
-                      L10n.text("Speed"), L10n.text("Basis"), L10n.text("First token")]
-        let widths: [CGFloat] = [140, 110, 150, 90, 110, 100]
-        for (index, title) in titles.enumerated() {
-            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(rawValue: "history-\(index)"))
-            column.title = title
-            column.width = widths[index]
-            tableView.addTableColumn(column)
-        }
-        scrollView.documentView = tableView
-        scrollView.hasVerticalScroller = true
-        scrollView.drawsBackground = true
-
-        usageTableView.style = .inset
-        usageTableView.rowHeight = 24
-        usageTableView.headerView = NSTableHeaderView()
-        usageTableView.usesAlternatingRowBackgroundColors = true
-        usageTableView.dataSource = self
-        usageTableView.delegate = self
-        let usageTitles = [L10n.text("Time"), L10n.text("Tool"), L10n.text("Model"),
-                           L10n.text("Input"), L10n.text("Cached"), L10n.text("Output"),
-                           L10n.text("Total")]
-        let usageWidths: [CGFloat] = [130, 100, 130, 90, 90, 90, 90]
-        for (index, title) in usageTitles.enumerated() {
-            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(rawValue: "usage-\(index)"))
-            column.title = title
-            column.width = usageWidths[index]
-            usageTableView.addTableColumn(column)
-        }
-        usageScrollView.documentView = usageTableView
-        usageScrollView.hasVerticalScroller = true
-        usageScrollView.drawsBackground = true
-
-        guard let content = window?.contentView else { return }
-        let controls = NSStackView(views: [pagePopup, toolPopup, rangePopup, basisPopup, modelPopup])
-        controls.orientation = .horizontal
-        controls.spacing = 8
-        let body = NSStackView(views: [summaryLabel, trendCaption, trend, scrollView,
-                                       usageSummaryLabel, usageTrendCaption, usageTrend,
-                                       usageLabel, usageScrollView])
-        body.orientation = .vertical
-        body.spacing = 8
-        let root = NSStackView(views: [controls, body])
-        root.orientation = .vertical
-        root.spacing = 12
-        root.translatesAutoresizingMaskIntoConstraints = false
-        content.addSubview(root)
-        NSLayoutConstraint.activate([
-            root.topAnchor.constraint(equalTo: content.topAnchor, constant: 16),
-            root.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
-            root.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
-            root.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16),
-            trend.heightAnchor.constraint(equalToConstant: 110),
-            usageTrend.heightAnchor.constraint(equalToConstant: 110),
-            scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 220),
-            usageScrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 220)
-        ])
     }
 
-    @objc private func controlChanged(_ sender: Any?) {
+    // MARK: - Window Lifecycle
+
+    func windowDidDeminiaturize(_ notification: Notification) {
         reload()
     }
+
+    // MARK: - UI Construction
+
+    private func buildUI() {
+        pageControl.selectedSegment = HistoryPage.speed.rawValue
+        pageControl.segmentStyle = .automatic
+        pageControl.target = self
+        pageControl.action = #selector(pageChanged(_:))
+
+        rangeControl.selectedSegment = HistoryRange.week.rawValue
+        rangeControl.segmentStyle = .automatic
+        rangeControl.target = self
+        rangeControl.action = #selector(filterChanged(_:))
+
+        usageChartModeControl.selectedSegment = UsageChartMode.byTool.rawValue
+        usageChartModeControl.controlSize = .small
+        usageChartModeControl.font = .systemFont(ofSize: 11)
+        usageChartModeControl.target = self
+        usageChartModeControl.action = #selector(usageChartModeChanged(_:))
+
+        speedMetricControl.selectedSegment = SpeedChartMetric.median.rawValue
+        speedMetricControl.controlSize = .small
+        speedMetricControl.font = .systemFont(ofSize: 11)
+        speedMetricControl.target = self
+        speedMetricControl.action = #selector(speedMetricChanged(_:))
+
+        usageSubViewControl.selectedSegment = UsageSubView.calls.rawValue
+        usageSubViewControl.controlSize = .small
+        usageSubViewControl.font = .systemFont(ofSize: 11.5)
+        usageSubViewControl.target = self
+        usageSubViewControl.action = #selector(usageSubViewChanged(_:))
+
+        speedSubViewControl.selectedSegment = SpeedSubView.comparison.rawValue
+        speedSubViewControl.controlSize = .small
+        speedSubViewControl.font = .systemFont(ofSize: 11.5)
+        speedSubViewControl.target = self
+        speedSubViewControl.action = #selector(speedSubViewChanged(_:))
+
+        populateToolPopup(tools: displayedTools, selected: nil)
+        modelPopup.addItem(withTitle: L10n.text("All models"))
+        basisPopup.addItems(withTitles: BasisFilter.allCases.map(\.label))
+
+        for popup in [toolPopup, modelPopup, basisPopup] {
+            popup.controlSize = .small
+            popup.font = .systemFont(ofSize: 11.5)
+            popup.target = self
+            popup.action = #selector(filterChanged(_:))
+        }
+        toolPopup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        modelPopup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        basisPopup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        loadingIndicator.style = .spinning
+        loadingIndicator.controlSize = .small
+        loadingIndicator.isDisplayedWhenStopped = false
+        loadingLabel.font = .systemFont(ofSize: 11)
+        loadingLabel.textColor = .secondaryLabelColor
+        loadingLabel.isHidden = true
+
+        basisSummaryView.isHidden = true
+        basisSummaryView.onSelectGroup = { [weak self] group in
+            guard let self else { return }
+            self.basisPopup.selectItem(at: BasisFilter(group: group).rawValue)
+            self.reload()
+        }
+
+        chartContainer.installChart(usageBarChart)
+        chartContainer.installChart(usageHeatmapChart)
+        chartContainer.installChart(speedTrendChart)
+
+        configureTableView(usageTableView)
+        configureTableView(speedTableView)
+        configureScrollView(usageScrollView, documentView: usageTableView)
+        configureScrollView(speedScrollView, documentView: speedTableView)
+
+        rebuildUsageColumns(for: .calls)
+        rebuildSpeedColumns(for: .comparison)
+
+        emptyTableLabel.font = .systemFont(ofSize: 12.5)
+        emptyTableLabel.textColor = .secondaryLabelColor
+        emptyTableLabel.alignment = .center
+        emptyTableLabel.isHidden = true
+        emptyTableLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        tableContainer.cornerRadius = 10
+        tableContainer.setContentHuggingPriority(.init(1), for: .vertical)
+
+        let tableClipView = NSView()
+        tableClipView.wantsLayer = true
+        tableClipView.layer?.cornerRadius = 9
+        tableClipView.layer?.masksToBounds = true
+        tableClipView.translatesAutoresizingMaskIntoConstraints = false
+        tableContainer.addSubview(tableClipView)
+        NSLayoutConstraint.activate([
+            tableClipView.topAnchor.constraint(equalTo: tableContainer.topAnchor, constant: 1),
+            tableClipView.leadingAnchor.constraint(equalTo: tableContainer.leadingAnchor, constant: 1),
+            tableClipView.trailingAnchor.constraint(equalTo: tableContainer.trailingAnchor, constant: -1),
+            tableClipView.bottomAnchor.constraint(equalTo: tableContainer.bottomAnchor, constant: -1)
+        ])
+
+        for sub in [usageScrollView, speedScrollView] {
+            sub.translatesAutoresizingMaskIntoConstraints = false
+            tableClipView.addSubview(sub)
+            NSLayoutConstraint.activate([
+                sub.topAnchor.constraint(equalTo: tableClipView.topAnchor),
+                sub.leadingAnchor.constraint(equalTo: tableClipView.leadingAnchor),
+                sub.trailingAnchor.constraint(equalTo: tableClipView.trailingAnchor),
+                sub.bottomAnchor.constraint(equalTo: tableClipView.bottomAnchor)
+            ])
+        }
+        tableClipView.addSubview(emptyTableLabel)
+        NSLayoutConstraint.activate([
+            emptyTableLabel.centerXAnchor.constraint(equalTo: tableClipView.centerXAnchor),
+            emptyTableLabel.centerYAnchor.constraint(equalTo: tableClipView.centerYAnchor),
+            emptyTableLabel.leadingAnchor.constraint(greaterThanOrEqualTo: tableClipView.leadingAnchor, constant: 16),
+            emptyTableLabel.trailingAnchor.constraint(lessThanOrEqualTo: tableClipView.trailingAnchor, constant: -16)
+        ])
+
+        rowCountLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        rowCountLabel.textColor = .secondaryLabelColor
+        rowCountLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        loadMoreButton.bezelStyle = .rounded
+        loadMoreButton.controlSize = .small
+        loadMoreButton.target = self
+        loadMoreButton.action = #selector(loadMoreClicked(_:))
+        loadMoreButton.isHidden = true
+
+        // Row 1: Primary navigation
+        let loadingStack = NSStackView(views: [loadingIndicator, loadingLabel])
+        loadingStack.orientation = .horizontal
+        loadingStack.alignment = .centerY
+        loadingStack.spacing = 4
+
+        let topNavRow = NSStackView(views: [pageControl, loadingStack, NSView(), rangeControl])
+        topNavRow.orientation = .horizontal
+        topNavRow.alignment = .centerY
+        topNavRow.spacing = 10
+
+        // Row 2: Compact filters & chart controls
+        let filterRow = NSStackView(views: [toolPopup, modelPopup, basisPopup, NSView(), usageChartModeControl, speedMetricControl])
+        filterRow.orientation = .horizontal
+        filterRow.alignment = .centerY
+        filterRow.spacing = 8
+
+        // Row 5: Sub-view switch & row count / pagination
+        let subViewRow = NSStackView(views: [usageSubViewControl, speedSubViewControl, NSView(), rowCountLabel, loadMoreButton])
+        subViewRow.orientation = .horizontal
+        subViewRow.alignment = .centerY
+        subViewRow.spacing = 8
+
+        let root = NSStackView(views: [topNavRow, filterRow, kpiStrip, basisSummaryView, chartContainer, subViewRow, tableContainer])
+        root.orientation = .vertical
+        root.alignment = .leading
+        root.spacing = 10
+        root.translatesAutoresizingMaskIntoConstraints = false
+
+        guard let content = window?.contentView else { return }
+        content.addSubview(root)
+
+        for item in [topNavRow, filterRow, kpiStrip, basisSummaryView, chartContainer, subViewRow, tableContainer] {
+            item.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
+        }
+
+        NSLayoutConstraint.activate([
+            root.topAnchor.constraint(equalTo: content.topAnchor, constant: 14),
+            root.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            root.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+            root.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -14),
+
+            toolPopup.widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
+            toolPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 168),
+            modelPopup.widthAnchor.constraint(greaterThanOrEqualToConstant: 136),
+            modelPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 230),
+            basisPopup.widthAnchor.constraint(greaterThanOrEqualToConstant: 116),
+            basisPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 156),
+
+            chartContainer.heightAnchor.constraint(equalToConstant: 214),
+            tableContainer.heightAnchor.constraint(greaterThanOrEqualToConstant: 180)
+        ])
+
+        syncVisibilityForCurrentSelection()
+    }
+
+    private func configureTableView(_ tableView: NSTableView) {
+        tableView.style = .plain
+        tableView.rowHeight = 25
+        tableView.intercellSpacing = NSSize(width: 8, height: 2)
+        tableView.headerView = NSTableHeaderView()
+        tableView.usesAlternatingRowBackgroundColors = true
+        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        tableView.allowsColumnReordering = false
+        tableView.allowsMultipleSelection = false
+        tableView.backgroundColor = .clear
+        tableView.dataSource = self
+        tableView.delegate = self
+    }
+
+    private func configureScrollView(_ scrollView: NSScrollView, documentView: NSTableView) {
+        scrollView.documentView = documentView
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        let observer = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView,
+            queue: .main
+        ) { [weak self, weak scrollView] _ in
+            guard let self, let scrollView else { return }
+            self.handleScrollBoundsChanged(scrollView)
+        }
+        scrollObservers.append(observer)
+    }
+
+    private func handleScrollBoundsChanged(_ scrollView: NSScrollView) {
+        guard !isLoading, !isLoadingMore else { return }
+        if scrollView === usageScrollView {
+            guard selectedPage == .usage, selectedUsageSubView == .calls, usageHasMore else { return }
+        } else if scrollView === speedScrollView {
+            guard selectedPage == .speed, selectedSpeedSubView == .samples, speedHasMore else { return }
+        } else {
+            return
+        }
+        guard let documentView = scrollView.documentView else { return }
+        let visibleMaxY = scrollView.contentView.bounds.maxY
+        let docHeight = documentView.bounds.height
+        if docHeight > 0 && visibleMaxY >= docHeight - 100 {
+            loadMore()
+        }
+    }
+
+    // MARK: - Public Contract
 
     func configure(page: HistoryPage? = nil,
                    range: HistoryRange? = nil,
                    source: SourceMode? = nil) {
         if let page {
-            pagePopup.selectItem(at: page.rawValue)
+            pageControl.selectedSegment = page.rawValue
         }
         if let range {
-            rangePopup.selectItem(at: range.rawValue)
+            rangeControl.selectedSegment = range.rawValue
         }
         if let source {
             if source == .auto {
@@ -334,119 +626,305 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
         window?.makeKeyAndOrderFront(sender)
     }
 
-    func reload() {
-        let page = selectedPage
-        let isSpeed = page == .speed
-        basisPopup.isHidden = !isSpeed
-        trendCaption.isHidden = !isSpeed
-        trend.isHidden = !isSpeed
-        scrollView.isHidden = !isSpeed
-        summaryLabel.isHidden = !isSpeed
-        usageSummaryLabel.isHidden = isSpeed
-        usageTrendCaption.isHidden = isSpeed
-        usageTrend.isHidden = isSpeed
-        usageScrollView.isHidden = isSpeed
-        if isSpeed { usageLabel.isHidden = true }
+    func selectUsageChartMode(_ mode: UsageChartMode) {
+        usageChartModeControl.selectedSegment = mode.rawValue
+        usageChartModeChanged(usageChartModeControl)
+    }
 
+    func selectSpeedMetric(_ metric: SpeedChartMetric) {
+        speedMetricControl.selectedSegment = metric.rawValue
+        speedMetricChanged(speedMetricControl)
+    }
+
+    func selectUsageSubView(_ subView: UsageSubView) {
+        usageSubViewControl.selectedSegment = subView.rawValue
+        usageSubViewChanged(usageSubViewControl)
+    }
+
+    func selectSpeedSubView(_ subView: SpeedSubView) {
+        speedSubViewControl.selectedSegment = subView.rawValue
+        speedSubViewChanged(speedSubViewControl)
+    }
+
+    // MARK: - Actions
+
+    @objc private func pageChanged(_ sender: Any?) {
+        reload()
+    }
+
+    @objc private func filterChanged(_ sender: Any?) {
+        reload()
+    }
+
+    @objc private func usageChartModeChanged(_ sender: Any?) {
+        syncVisibilityForCurrentSelection()
+        reload()
+    }
+
+    @objc private func speedMetricChanged(_ sender: Any?) {
+        speedTrendChart.update(points: speedDailyPoints, range: activeRange, metric: selectedSpeedMetric)
+        chartContainer.legendView.items = speedTrendChart.legendItems
+    }
+
+    @objc private func usageSubViewChanged(_ sender: Any?) {
+        rebuildUsageColumns(for: selectedUsageSubView)
+        reload()
+    }
+
+    @objc private func speedSubViewChanged(_ sender: Any?) {
+        rebuildSpeedColumns(for: selectedSpeedSubView)
+        reload()
+    }
+
+    @objc private func loadMoreClicked(_ sender: Any?) {
+        loadMore()
+    }
+
+    // MARK: - Async Reload & Pagination
+
+    func reload() {
+        reloadCount += 1
+        syncVisibilityForCurrentSelection()
+
+        let page = selectedPage
+        let range = selectedRange
         let currentSource = selectedSource
         let sources: Set<SourceMode>? = currentSource.map { [$0] }
         let selectedModel = modelPopup.indexOfSelectedItem > 0 ? modelPopup.titleOfSelectedItem : nil
-        let range = selectedRange
         let from = range.from()
-        let basis = BasisFilter(rawValue: basisPopup.indexOfSelectedItem)?.bases
+        let basisFilter = selectedBasisFilter
+        let chartMode = selectedUsageChartMode
+        let usageSubView = selectedUsageSubView
+        let speedSubView = selectedSpeedSubView
+        let currentUsageCallSort = usageCallSort
+        let currentSpeedCompSort = speedComparisonSort
+        let currentSpeedSampleSort = speedSampleSort
 
         let generation = nextReloadGeneration()
-        let store = self.store
-        let shouldFilterTools = installedSourcesProvider != nil
-        queryQueue.async { [weak self] in
-            guard let self, self.currentReloadGeneration() == generation else { return }
-            let available = shouldFilterTools ? store.availableSources().all : []
-            guard self.currentReloadGeneration() == generation else { return }
-            let models = isSpeed ? store.distinctModels(sources: sources)
-                                 : store.distinctUsageModels(sources: sources)
-            guard self.currentReloadGeneration() == generation else { return }
-            let effectiveModel = selectedModel.flatMap { models.contains($0) ? $0 : nil }
-            if isSpeed {
-                var query = SpeedHistoryQuery()
-                query.sources = sources
-                query.from = from
-                query.model = effectiveModel
-                query.basis = basis
-                let stats = store.speedStats(query: query)
-                DispatchQueue.main.async {
-                    guard self.currentReloadGeneration() == generation else { return }
-                    self.refreshDisplayedTools(availableInStore: available, keeping: currentSource)
-                    self.applyModels(models, selected: effectiveModel)
-                    self.applySpeedStats(stats)
+        setLoadingState(true)
+        isLoadingMore = false
+
+        let isCancelled: () -> Bool = { [weak self] in
+            guard let self else { return true }
+            return self.currentReloadGeneration() != generation
+        }
+
+        if page == .usage {
+            store.readAsync(isCancelled: isCancelled, { store -> UsageLoadPayload in
+                let available = store.availableSources().all
+                let models = store.distinctUsageModels(sources: sources, from: from)
+                let effectiveModel = selectedModel.flatMap { models.contains($0) ? $0 : nil }
+                let query = UsageQuery(sources: sources, from: from, to: nil, model: effectiveModel)
+                let summary = store.usageSummary(query: query)
+
+                let breakdown: [UsageDailySeriesPoint]
+                let daily: [UsageDailyPoint]
+                switch chartMode {
+                case .byTool:
+                    breakdown = store.usageDailyBreakdown(query: query, groupBy: .source)
+                    daily = usageSubView == .byDay ? store.usageDaily(query: query) : []
+                case .byModel:
+                    breakdown = store.usageDailyBreakdown(query: query, groupBy: .model)
+                    daily = usageSubView == .byDay ? store.usageDaily(query: query) : []
+                case .heatmap:
+                    breakdown = []
+                    daily = store.usageDaily(query: query)
                 }
-            } else {
-                var query = UsageQuery()
-                query.sources = sources
-                query.from = from
-                query.model = effectiveModel
-                let stats = store.usageStats(query: query)
-                DispatchQueue.main.async {
-                    guard self.currentReloadGeneration() == generation else { return }
-                    self.refreshDisplayedTools(availableInStore: available, keeping: currentSource)
-                    self.applyModels(models, selected: effectiveModel)
-                    self.applyUsageStats(stats)
+
+                let callsPage: HistoryPageResult<UsageBucket>?
+                let bySource: [UsageSourceSummary]?
+                switch usageSubView {
+                case .calls:
+                    callsPage = store.usagePage(query: query, sort: currentUsageCallSort,
+                                                page: HistoryPageRequest(limit: Self.pageSize, offset: 0))
+                    bySource = nil
+                case .bySource:
+                    callsPage = nil
+                    bySource = store.usageBySource(query: query)
+                case .byDay:
+                    callsPage = nil
+                    bySource = nil
                 }
-            }
+
+                return UsageLoadPayload(
+                    availableSources: available,
+                    models: models,
+                    effectiveModel: effectiveModel,
+                    query: query,
+                    summary: summary,
+                    breakdown: breakdown,
+                    daily: daily,
+                    callsPage: callsPage,
+                    bySource: bySource,
+                    range: range,
+                    chartMode: chartMode,
+                    subView: usageSubView
+                )
+            }, completion: { [weak self] payload in
+                guard let self, self.currentReloadGeneration() == generation else { return }
+                self.setLoadingState(false)
+                self.refreshDisplayedTools(availableInStore: payload.availableSources, keeping: currentSource)
+                self.applyModels(payload.models, selected: payload.effectiveModel)
+                self.applyUsagePayload(payload)
+            })
+        } else {
+            store.readAsync(isCancelled: isCancelled, { store -> SpeedLoadPayload in
+                let available = store.availableSources().all
+                let models = store.distinctModels(sources: sources, from: from)
+                let effectiveModel = selectedModel.flatMap { models.contains($0) ? $0 : nil }
+                let query = SpeedHistoryQuery(sources: sources, from: from, to: nil, model: effectiveModel, basis: basisFilter.bases)
+                let summary = store.speedSummary(query: query)
+                let daily = store.speedDaily(query: query)
+
+                let comparison: [SpeedComparisonRow]?
+                let samplesPage: HistoryPageResult<SpeedHistorySample>?
+                switch speedSubView {
+                case .comparison:
+                    comparison = store.speedComparison(query: query, sort: currentSpeedCompSort)
+                    samplesPage = nil
+                case .samples:
+                    comparison = nil
+                    samplesPage = store.speedPage(query: query, sort: currentSpeedSampleSort,
+                                                  page: HistoryPageRequest(limit: Self.pageSize, offset: 0))
+                case .byDay:
+                    comparison = nil
+                    samplesPage = nil
+                }
+
+                return SpeedLoadPayload(
+                    availableSources: available,
+                    models: models,
+                    effectiveModel: effectiveModel,
+                    query: query,
+                    summary: summary,
+                    daily: daily,
+                    comparison: comparison,
+                    samplesPage: samplesPage,
+                    range: range,
+                    basisFilter: basisFilter,
+                    subView: speedSubView
+                )
+            }, completion: { [weak self] payload in
+                guard let self, self.currentReloadGeneration() == generation else { return }
+                self.setLoadingState(false)
+                self.refreshDisplayedTools(availableInStore: payload.availableSources, keeping: currentSource)
+                self.applyModels(payload.models, selected: payload.effectiveModel)
+                self.applySpeedPayload(payload)
+            })
         }
     }
 
+    func loadMore() {
+        guard !isLoading, !isLoadingMore else { return }
+        let generation = currentReloadGeneration()
+        let isCancelled: () -> Bool = { [weak self] in
+            guard let self else { return true }
+            return self.currentReloadGeneration() != generation
+        }
+
+        if selectedPage == .usage && selectedUsageSubView == .calls && usageHasMore {
+            let query = activeUsageQuery
+            let sort = usageCallSort
+            let offset = usageCallRows.count
+            isLoadingMore = true
+            updatePaginationFooter()
+            store.readAsync(isCancelled: isCancelled, { store in
+                store.usagePage(query: query, sort: sort, page: HistoryPageRequest(limit: Self.pageSize, offset: offset))
+            }, completion: { [weak self] result in
+                guard let self, self.currentReloadGeneration() == generation else { return }
+                self.isLoadingMore = false
+                self.usageCallRows.append(contentsOf: result.items)
+                self.usageHasMore = result.hasMore
+                self.usageTableView.reloadData()
+                self.updatePaginationFooter()
+            })
+        } else if selectedPage == .speed && selectedSpeedSubView == .samples && speedHasMore {
+            let query = activeSpeedQuery
+            let sort = speedSampleSort
+            let offset = speedSampleRows.count
+            isLoadingMore = true
+            updatePaginationFooter()
+            store.readAsync(isCancelled: isCancelled, { store in
+                store.speedPage(query: query, sort: sort, page: HistoryPageRequest(limit: Self.pageSize, offset: offset))
+            }, completion: { [weak self] result in
+                guard let self, self.currentReloadGeneration() == generation else { return }
+                self.isLoadingMore = false
+                self.speedSampleRows.append(contentsOf: result.items)
+                self.speedHasMore = result.hasMore
+                self.speedTableView.reloadData()
+                self.updatePaginationFooter()
+            })
+        }
+    }
+
+    private func setLoadingState(_ loading: Bool) {
+        isLoading = loading
+        loadingLabel.isHidden = !loading
+        if loading {
+            loadingIndicator.startAnimation(nil)
+        } else {
+            loadingIndicator.stopAnimation(nil)
+        }
+    }
+
+    private func syncVisibilityForCurrentSelection() {
+        let isSpeed = selectedPage == .speed
+        basisPopup.isHidden = !isSpeed
+        speedMetricControl.isHidden = !isSpeed
+        usageChartModeControl.isHidden = isSpeed
+        speedSubViewControl.isHidden = !isSpeed
+        usageSubViewControl.isHidden = isSpeed
+        speedScrollView.isHidden = !isSpeed
+        usageScrollView.isHidden = isSpeed
+
+        if isSpeed {
+            usageBarChart.isHidden = true
+            usageHeatmapChart.isHidden = true
+            speedTrendChart.isHidden = false
+            chartContainer.titleLabel.stringValue = L10n.text("Speed trend by basis")
+            rebuildSpeedColumns(for: selectedSpeedSubView)
+        } else {
+            basisSummaryView.isHidden = true
+            speedTrendChart.isHidden = true
+            let isHeatmap = selectedUsageChartMode == .heatmap
+            usageBarChart.isHidden = isHeatmap
+            usageHeatmapChart.isHidden = !isHeatmap
+            chartContainer.titleLabel.stringValue = isHeatmap
+                ? L10n.text("Daily activity heatmap")
+                : L10n.text("Daily token breakdown")
+            rebuildUsageColumns(for: selectedUsageSubView)
+        }
+    }
+
+    // MARK: - Filter Popups
+
     private func refreshDisplayedTools(availableInStore: Set<SourceMode>, keeping selected: SourceMode?) {
-        guard let provider = installedSourcesProvider else { return }
-        var visible = provider().union(availableInStore)
-        if let selected, selected != .auto { visible.insert(selected) }
+        var visible = (installedSourcesProvider?() ?? []).union(availableInStore)
+        if let selected, selected != .auto {
+            visible.insert(selected)
+        }
         let filtered = SourceMode.allTools.filter { visible.contains($0) }
-        let resolved = filtered.isEmpty ? SourceMode.allTools : filtered
-        applyTools(resolved, selected: selected)
+        applyTools(filtered, selected: selected)
     }
 
     private func applyTools(_ tools: [SourceMode], selected: SourceMode?) {
         guard tools != displayedTools || selectedSource != selected else { return }
         displayedTools = tools
+        populateToolPopup(tools: tools, selected: selected)
+    }
+
+    private func populateToolPopup(tools: [SourceMode], selected: SourceMode?) {
         toolPopup.removeAllItems()
-        toolPopup.addItems(withTitles: [L10n.text("All tools")] + tools.map(\.label))
+        toolPopup.addItem(withTitle: L10n.text("All tools"))
+        for tool in tools {
+            toolPopup.addItem(withTitle: tool.label)
+            toolPopup.lastItem?.image = ProviderLogo.image(tool)
+        }
         if let selected, let index = tools.firstIndex(of: selected) {
             toolPopup.selectItem(at: index + 1)
         } else {
             toolPopup.selectItem(at: 0)
         }
-    }
-
-    private func applySpeedStats(_ stats: SpeedHistoryStats) {
-        samples = stats.samples
-        trend.points = stats.byDay
-        let pieces = [L10n.text("Samples: %d", stats.count),
-                      stats.median.map { L10n.text("Median: %@ tok/s", Fmt.tps($0)) },
-                      stats.p90.map { L10n.text("P90: %@ tok/s", Fmt.tps($0)) },
-                      stats.medianFirstToken.map { L10n.text("First token median: %@", Fmt.secs($0)) }]
-        summaryLabel.stringValue = pieces.compactMap { $0 }.joined(separator: " · ")
-        if pieces.isEmpty { summaryLabel.stringValue = L10n.text("No history samples yet") }
-        tableView.reloadData()
-    }
-
-    private func applyUsageStats(_ stats: UsageStats) {
-        usageRows = Array(stats.buckets.suffix(200))
-        usageTrend.points = stats.byDay.map { ($0.day, Double(clampedAdd($0.output, $0.input ?? 0)), $0.count) }
-        var pieces = [L10n.text("Calls: %d", stats.count),
-                      stats.input.map { L10n.text("Input: %@", Fmt.int($0)) }
-                          ?? L10n.text("Input: missing"),
-                      stats.cachedInput.map { L10n.text("Cached: %@", Fmt.int($0)) }
-                          ?? L10n.text("Cached: missing"),
-                      L10n.text("Output: %@", Fmt.int(stats.output)),
-                      L10n.text("Total: %@", Fmt.int(stats.total))]
-        if stats.reasoning > 0 {
-            pieces.append(L10n.text("Reasoning: %@", Fmt.int(stats.reasoning)))
-        }
-        usageSummaryLabel.stringValue = pieces.joined(separator: " · ")
-        usageLabel.isHidden = !usageRows.isEmpty
-        usageScrollView.isHidden = usageRows.isEmpty
-        usageTrendCaption.isHidden = usageRows.isEmpty
-        usageTrend.isHidden = usageRows.isEmpty
-        usageTableView.reloadData()
     }
 
     private func applyModels(_ models: [String], selected: String?) {
@@ -455,41 +933,861 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
         modelPopup.addItems(withTitles: models)
         if let selected, let index = models.firstIndex(of: selected) {
             modelPopup.selectItem(at: index + 1)
+        } else {
+            modelPopup.selectItem(at: 0)
         }
     }
 
-    func numberOfRows(in tableView: NSTableView) -> Int {
-        tableView === usageTableView ? usageRows.count : samples.count
+    // MARK: - Apply Payloads
+
+    private func applyUsagePayload(_ payload: UsageLoadPayload) {
+        activeUsageQuery = payload.query
+        activeRange = payload.range
+        usageSummary = payload.summary
+
+        updateUsageKPICards(payload.summary)
+        basisSummaryView.isHidden = true
+
+        let hasFilters = payload.query.sources != nil || payload.query.model != nil
+        let emptyChartMsg = hasFilters
+            ? L10n.text("No matching records")
+            : L10n.text("Local usage appears here after the collectors run")
+        usageBarChart.emptyMessage = emptyChartMsg
+        usageHeatmapChart.emptyMessage = emptyChartMsg
+
+        switch payload.chartMode {
+        case .byTool:
+            usageBarChart.update(points: payload.breakdown, groupBy: .source, range: payload.range)
+            chartContainer.legendView.items = usageBarChart.legendItems
+        case .byModel:
+            usageBarChart.update(points: payload.breakdown, groupBy: .model, range: payload.range)
+            chartContainer.legendView.items = usageBarChart.legendItems
+        case .heatmap:
+            usageHeatmapChart.update(points: payload.daily, range: payload.range)
+            chartContainer.legendView.items = []
+        }
+
+        rebuildUsageColumns(for: payload.subView)
+        switch payload.subView {
+        case .calls:
+            usageCallRows = payload.callsPage?.items ?? []
+            usageHasMore = payload.callsPage?.hasMore ?? false
+        case .bySource:
+            usageSourceRows = sortedUsageSources(payload.bySource ?? [])
+            usageHasMore = false
+        case .byDay:
+            usageDayRows = sortedUsageDays(payload.daily)
+            usageHasMore = false
+        }
+        usageTableView.reloadData()
+        updateEmptyTableLabel(hasFilters: hasFilters)
+        updatePaginationFooter()
     }
 
-    func tableView(_ tableView: NSTableView, objectValueFor column: NSTableColumn?, row: Int) -> Any? {
-        guard let identifier = column?.identifier.rawValue else { return nil }
-        if tableView === usageTableView {
-            guard let index = Int(identifier.replacingOccurrences(of: "usage-", with: "")),
-                  usageRows.indices.contains(row) else { return nil }
-            let bucket = usageRows[row]
-            switch index {
-            case 0: return Self.timeFormatter.string(from: bucket.start)
-            case 1: return bucket.source.label
-            case 2: return bucket.model
-            case 3: return bucket.inputReported ? Fmt.int(bucket.input) : L10n.text("Missing")
-            case 4: return bucket.cachedInput.map(Fmt.int) ?? L10n.text("Missing")
-            case 5: return Fmt.int(bucket.output)
-            case 6: return Fmt.int(bucket.effectiveTotal)
-            default: return nil
+    private func applySpeedPayload(_ payload: SpeedLoadPayload) {
+        activeSpeedQuery = payload.query
+        activeRange = payload.range
+        speedSummary = payload.summary
+        speedDailyPoints = payload.daily
+
+        updateSpeedKPICards(payload.summary, basisFilter: payload.basisFilter)
+        if payload.basisFilter == .all && payload.summary.byBasisGroup.count > 1 {
+            basisSummaryView.update(byBasisGroup: payload.summary.byBasisGroup)
+        } else {
+            basisSummaryView.isHidden = true
+        }
+
+        let hasFilters = payload.query.sources != nil || payload.query.model != nil || payload.query.basis != nil
+        speedTrendChart.emptyMessage = hasFilters
+            ? L10n.text("No matching records")
+            : L10n.text("No history samples yet")
+        speedTrendChart.update(points: payload.daily, range: payload.range, metric: selectedSpeedMetric)
+        chartContainer.legendView.items = speedTrendChart.legendItems
+
+        rebuildSpeedColumns(for: payload.subView)
+        switch payload.subView {
+        case .comparison:
+            speedComparisonRows = payload.comparison ?? []
+            speedHasMore = false
+        case .samples:
+            speedSampleRows = payload.samplesPage?.items ?? []
+            speedHasMore = payload.samplesPage?.hasMore ?? false
+        case .byDay:
+            speedDayRows = sortedSpeedDays(payload.daily)
+            speedHasMore = false
+        }
+        speedTableView.reloadData()
+        updateEmptyTableLabel(hasFilters: hasFilters)
+        updatePaginationFooter()
+    }
+
+    private func updateUsageKPICards(_ summary: UsageSummary) {
+        let totalValue = summary.count > 0 ? Fmt.compact(summary.total) : "—"
+        let totalSub = summary.count > 0
+            ? L10n.text("%@ calls", Fmt.compact(Int64(summary.count)))
+            : L10n.text("No data")
+        let totalTip = [
+            L10n.text("Total: %@", Fmt.int(summary.total)),
+            L10n.text("Calls: %d", summary.count)
+        ].joined(separator: "\n")
+
+        let inputCompact = summary.input.map { Fmt.compact($0) } ?? "—"
+        let outputCompact = Fmt.compact(summary.output)
+        let inOutValue = summary.count > 0 ? "\(inputCompact) / \(outputCompact)" : "—"
+        let inOutSub: String
+        if summary.count == 0 {
+            inOutSub = L10n.text("No data")
+        } else if summary.input == nil {
+            inOutSub = L10n.text("Input: missing")
+        } else if summary.inputReportedCount < summary.count {
+            inOutSub = L10n.text("%@ / %@ reported",
+                                 Fmt.compact(Int64(summary.inputReportedCount)),
+                                 Fmt.compact(Int64(summary.count)))
+        } else {
+            inOutSub = L10n.text("In / Out tokens")
+        }
+        let inOutTip = [
+            summary.input.map { L10n.text("Input: %@", Fmt.int($0)) } ?? L10n.text("Input: missing"),
+            L10n.text("Output: %@", Fmt.int(summary.output))
+        ].joined(separator: "\n")
+
+        let cacheValue = summary.cacheHitRate.map { Fmt.percent($0) } ?? "—"
+        let cacheSub: String
+        if summary.count == 0 {
+            cacheSub = L10n.text("No data")
+        } else if let cached = summary.cachedInput {
+            cacheSub = L10n.text("Cached: %@", Fmt.compact(cached))
+        } else {
+            cacheSub = L10n.text("Cached: missing")
+        }
+        var cacheTipLines: [String] = []
+        if let cached = summary.cachedInput {
+            cacheTipLines.append(L10n.text("Cached: %@", Fmt.int(cached)))
+            cacheTipLines.append(L10n.text("%@ / %@ reported",
+                                           Fmt.int(Int64(summary.cachedReportedCount)),
+                                           Fmt.int(Int64(summary.count))))
+            cacheTipLines.append(L10n.text("Cached tokens are included in input and not added again to total."))
+        } else {
+            cacheTipLines.append(L10n.text("Cached: missing"))
+        }
+
+        let reasoningValue = summary.reasoningRate.map { Fmt.percent($0) } ?? "—"
+        let reasoningSub: String
+        if summary.count == 0 {
+            reasoningSub = L10n.text("No data")
+        } else if summary.reasoning > 0 {
+            reasoningSub = L10n.text("Reasoning: %@", Fmt.compact(summary.reasoning))
+        } else {
+            reasoningSub = L10n.text("Not reported")
+        }
+        var reasoningTipLines: [String] = []
+        if summary.reasoning > 0 {
+            reasoningTipLines.append(L10n.text("Reasoning: %@", Fmt.int(summary.reasoning)))
+            reasoningTipLines.append(L10n.text("%@ / %@ reported",
+                                               Fmt.int(Int64(summary.reasoningPositiveRowCount)),
+                                               Fmt.int(Int64(summary.count))))
+            reasoningTipLines.append(L10n.text("Reasoning tokens are shown separately and not added again to total."))
+        } else {
+            reasoningTipLines.append(L10n.text("Not reported"))
+        }
+
+        kpiStrip.update([
+            HistoryKPICardModel(title: L10n.text("Total tokens"), value: totalValue, subtitle: totalSub, tooltip: totalTip),
+            HistoryKPICardModel(title: L10n.text("Input / Output"), value: inOutValue, subtitle: inOutSub, tooltip: inOutTip),
+            HistoryKPICardModel(title: L10n.text("Cache hit rate"), value: cacheValue, subtitle: cacheSub, tooltip: cacheTipLines.joined(separator: "\n")),
+            HistoryKPICardModel(title: L10n.text("Reasoning share"), value: reasoningValue, subtitle: reasoningSub, tooltip: reasoningTipLines.joined(separator: "\n"))
+        ])
+    }
+
+    private func updateSpeedKPICards(_ summary: SpeedHistorySummary, basisFilter: BasisFilter) {
+        let activeGroups = SpeedBasisGroup.allCases.compactMap { summary.byBasisGroup[$0] }.filter { $0.count > 0 }
+        let isMixedBases = basisFilter == .all && activeGroups.count > 1
+        // Pick the dominant single basis when multiple bases coexist so median/P90
+        // never blend incompatible measurement bases into one misleading headline number.
+        let dominantGroup = activeGroups.max { lhs, rhs in
+            if lhs.count != rhs.count { return lhs.count < rhs.count }
+            return lhs.group.rawValue > rhs.group.rawValue
+        }
+
+        let medianValue: String
+        let medianSub: String
+        let medianTip: String
+
+        let p90Value: String
+        let p90Sub: String
+        let p90Tip: String
+
+        if let dominant = dominantGroup {
+            medianValue = Fmt.tps(dominant.median)
+            p90Value = Fmt.tps(dominant.p90)
+            if isMixedBases {
+                medianSub = L10n.text("%@ (dominant)", dominant.group.label)
+                p90Sub = L10n.text("%@ (dominant)", dominant.group.label)
+                let perBasisMedianLines = activeGroups.map { group in
+                    L10n.text("%@: %@ tok/s (P90 %@ · %@)",
+                              group.group.label,
+                              Fmt.tps(group.median),
+                              Fmt.tps(group.p90),
+                              L10n.text("%@ samples", Fmt.int(Int64(group.count))))
+                }
+                medianTip = (perBasisMedianLines + [L10n.text("Filter by basis to compare one measurement type")]).joined(separator: "\n")
+                p90Tip = medianTip
+            } else {
+                medianSub = L10n.text("%@ · %@", dominant.group.label, L10n.text("Mean: %@ tok/s", Fmt.tps(dominant.mean)))
+                p90Sub = dominant.group.label
+                medianTip = [
+                    L10n.text("Median: %@ tok/s", Fmt.tps(dominant.median)),
+                    L10n.text("Mean: %@ tok/s", Fmt.tps(dominant.mean)),
+                    L10n.text("Samples: %d", dominant.count)
+                ].joined(separator: "\n")
+                p90Tip = [
+                    L10n.text("P90: %@ tok/s", Fmt.tps(dominant.p90)),
+                    L10n.text("Samples: %d", dominant.count)
+                ].joined(separator: "\n")
+            }
+        } else {
+            medianValue = "—"
+            medianSub = L10n.text("No data")
+            medianTip = L10n.text("No history samples yet")
+            p90Value = "—"
+            p90Sub = L10n.text("No data")
+            p90Tip = L10n.text("No history samples yet")
+        }
+
+        let ttftValue = summary.medianFirstToken.map(Fmt.secs) ?? "—"
+        let ttftSub: String
+        if summary.count == 0 {
+            ttftSub = L10n.text("No data")
+        } else if summary.firstTokenCount > 0 {
+            ttftSub = L10n.text("%@ with TTFT", Fmt.compact(Int64(summary.firstTokenCount)))
+        } else {
+            ttftSub = L10n.text("Not reported")
+        }
+        let ttftTip = summary.medianFirstToken.map {
+            [
+                L10n.text("First token median: %@", Fmt.secs($0)),
+                L10n.text("%@ / %@ reported", Fmt.int(Int64(summary.firstTokenCount)), Fmt.int(Int64(summary.count)))
+            ].joined(separator: "\n")
+        } ?? L10n.text("Not reported")
+
+        let countValue = summary.count > 0 ? Fmt.compact(Int64(summary.count)) : "—"
+        let countSub: String
+        if summary.count == 0 {
+            countSub = L10n.text("No data")
+        } else if activeGroups.count > 1 {
+            countSub = L10n.text("%@ bases", Fmt.int(Int64(activeGroups.count)))
+        } else if let only = activeGroups.first {
+            countSub = only.group.label
+        } else {
+            countSub = L10n.text("%@ samples", Fmt.compact(Int64(summary.count)))
+        }
+        var countTipLines = [L10n.text("Samples: %d", summary.count)]
+        for group in activeGroups {
+            countTipLines.append(L10n.text("%@ · %@", group.group.label, L10n.text("%@ samples", Fmt.int(Int64(group.count)))))
+        }
+
+        kpiStrip.update([
+            HistoryKPICardModel(title: L10n.text("Median speed"), value: medianValue, unitSuffix: "tok/s", subtitle: medianSub, tooltip: medianTip),
+            HistoryKPICardModel(title: L10n.text("P90 speed"), value: p90Value, unitSuffix: "tok/s", subtitle: p90Sub, tooltip: p90Tip),
+            HistoryKPICardModel(title: L10n.text("First token (TTFT)"), value: ttftValue, subtitle: ttftSub, tooltip: ttftTip),
+            HistoryKPICardModel(title: L10n.text("Valid samples"), value: countValue, subtitle: countSub, tooltip: countTipLines.joined(separator: "\n"))
+        ])
+    }
+
+    private func updateEmptyTableLabel(hasFilters: Bool) {
+        let count: Int
+        if selectedPage == .usage {
+            count = numberOfRows(in: usageTableView)
+            emptyTableLabel.stringValue = hasFilters
+                ? L10n.text("No matching records")
+                : L10n.text("Local usage appears here after the collectors run")
+        } else {
+            count = numberOfRows(in: speedTableView)
+            emptyTableLabel.stringValue = hasFilters
+                ? L10n.text("No matching records")
+                : L10n.text("No history samples yet")
+        }
+        emptyTableLabel.isHidden = count > 0
+    }
+
+    private func updatePaginationFooter() {
+        let count: Int
+        let hasMore: Bool
+        if selectedPage == .usage {
+            count = numberOfRows(in: usageTableView)
+            hasMore = selectedUsageSubView == .calls && usageHasMore
+        } else {
+            count = numberOfRows(in: speedTableView)
+            hasMore = selectedSpeedSubView == .samples && speedHasMore
+        }
+
+        if count == 0 {
+            rowCountLabel.stringValue = ""
+            loadMoreButton.isHidden = true
+            return
+        }
+        if hasMore {
+            rowCountLabel.stringValue = L10n.text("Showing %@ rows · more available", Fmt.int(Int64(count)))
+            loadMoreButton.title = isLoadingMore ? L10n.text("Loading…") : L10n.text("Load more")
+            loadMoreButton.isEnabled = !isLoadingMore
+            loadMoreButton.isHidden = false
+        } else {
+            rowCountLabel.stringValue = L10n.text("Showing %@ rows", Fmt.int(Int64(count)))
+            loadMoreButton.isHidden = true
+        }
+    }
+
+    // MARK: - Table Column Configuration
+
+    private func usageColumnSpecs(for subView: UsageSubView) -> [TableColumnSpec] {
+        switch subView {
+        case .calls:
+            return [
+                .init(id: "time", title: L10n.text("Time"), width: 128, minWidth: 105, alignment: .left, defaultAscending: false),
+                .init(id: "source", title: L10n.text("Tool"), width: 106, minWidth: 84, alignment: .left, defaultAscending: true),
+                .init(id: "model", title: L10n.text("Model"), width: 170, minWidth: 110, alignment: .left, defaultAscending: true),
+                .init(id: "input", title: L10n.text("Input"), width: 84, minWidth: 66, alignment: .right, defaultAscending: false),
+                .init(id: "cached", title: L10n.text("Cached"), width: 84, minWidth: 66, alignment: .right, defaultAscending: false),
+                .init(id: "output", title: L10n.text("Output"), width: 82, minWidth: 66, alignment: .right, defaultAscending: false),
+                .init(id: "reasoning", title: L10n.text("Reasoning"), width: 84, minWidth: 66, alignment: .right, defaultAscending: false),
+                .init(id: "total", title: L10n.text("Total"), width: 92, minWidth: 72, alignment: .right, defaultAscending: false)
+            ]
+        case .bySource:
+            return [
+                .init(id: "source", title: L10n.text("Tool"), width: 132, minWidth: 96, alignment: .left, defaultAscending: true),
+                .init(id: "calls", title: L10n.text("Calls"), width: 78, minWidth: 60, alignment: .right, defaultAscending: false),
+                .init(id: "input", title: L10n.text("Input"), width: 96, minWidth: 70, alignment: .right, defaultAscending: false),
+                .init(id: "cached", title: L10n.text("Cached"), width: 96, minWidth: 70, alignment: .right, defaultAscending: false),
+                .init(id: "cacheHit", title: L10n.text("Cache hit"), width: 88, minWidth: 70, alignment: .right, defaultAscending: false),
+                .init(id: "output", title: L10n.text("Output"), width: 92, minWidth: 70, alignment: .right, defaultAscending: false),
+                .init(id: "reasoning", title: L10n.text("Reasoning"), width: 92, minWidth: 70, alignment: .right, defaultAscending: false),
+                .init(id: "total", title: L10n.text("Total"), width: 104, minWidth: 78, alignment: .right, defaultAscending: false)
+            ]
+        case .byDay:
+            return [
+                .init(id: "date", title: L10n.text("Date"), width: 136, minWidth: 100, alignment: .left, defaultAscending: false),
+                .init(id: "calls", title: L10n.text("Calls"), width: 84, minWidth: 64, alignment: .right, defaultAscending: false),
+                .init(id: "input", title: L10n.text("Input"), width: 108, minWidth: 76, alignment: .right, defaultAscending: false),
+                .init(id: "cached", title: L10n.text("Cached"), width: 108, minWidth: 76, alignment: .right, defaultAscending: false),
+                .init(id: "output", title: L10n.text("Output"), width: 104, minWidth: 76, alignment: .right, defaultAscending: false),
+                .init(id: "reasoning", title: L10n.text("Reasoning"), width: 104, minWidth: 76, alignment: .right, defaultAscending: false),
+                .init(id: "total", title: L10n.text("Total"), width: 116, minWidth: 82, alignment: .right, defaultAscending: false)
+            ]
+        }
+    }
+
+    private func speedColumnSpecs(for subView: SpeedSubView) -> [TableColumnSpec] {
+        switch subView {
+        case .comparison:
+            return [
+                .init(id: "model", title: L10n.text("Model"), width: 186, minWidth: 120, alignment: .left, defaultAscending: true),
+                .init(id: "source", title: L10n.text("Tool"), width: 112, minWidth: 88, alignment: .left, defaultAscending: true),
+                .init(id: "basisGroup", title: L10n.text("Basis"), width: 106, minWidth: 84, alignment: .left, defaultAscending: true),
+                .init(id: "count", title: L10n.text("Samples"), width: 76, minWidth: 60, alignment: .right, defaultAscending: false),
+                .init(id: "median", title: L10n.text("Median"), width: 92, minWidth: 72, alignment: .right, defaultAscending: false),
+                .init(id: "p90", title: L10n.text("P90"), width: 84, minWidth: 66, alignment: .right, defaultAscending: false),
+                .init(id: "mean", title: L10n.text("Mean"), width: 84, minWidth: 66, alignment: .right, defaultAscending: false),
+                .init(id: "firstToken", title: L10n.text("TTFT"), width: 82, minWidth: 64, alignment: .right, defaultAscending: true)
+            ]
+        case .samples:
+            return [
+                .init(id: "time", title: L10n.text("Time"), width: 132, minWidth: 108, alignment: .left, defaultAscending: false),
+                .init(id: "source", title: L10n.text("Tool"), width: 108, minWidth: 84, alignment: .left, defaultAscending: true),
+                .init(id: "model", title: L10n.text("Model"), width: 182, minWidth: 115, alignment: .left, defaultAscending: true),
+                .init(id: "speed", title: L10n.text("Speed"), width: 96, minWidth: 74, alignment: .right, defaultAscending: false),
+                .init(id: "basis", title: L10n.text("Basis"), width: 104, minWidth: 82, alignment: .left, defaultAscending: true),
+                .init(id: "firstToken", title: L10n.text("TTFT"), width: 82, minWidth: 64, alignment: .right, defaultAscending: true),
+                .init(id: "output", title: L10n.text("Output"), width: 84, minWidth: 64, alignment: .right, defaultAscending: false)
+            ]
+        case .byDay:
+            return [
+                .init(id: "date", title: L10n.text("Date"), width: 148, minWidth: 110, alignment: .left, defaultAscending: false),
+                .init(id: "basisGroup", title: L10n.text("Basis"), width: 128, minWidth: 96, alignment: .left, defaultAscending: true),
+                .init(id: "count", title: L10n.text("Samples"), width: 96, minWidth: 72, alignment: .right, defaultAscending: false),
+                .init(id: "median", title: L10n.text("Median"), width: 118, minWidth: 84, alignment: .right, defaultAscending: false),
+                .init(id: "mean", title: L10n.text("Mean"), width: 118, minWidth: 84, alignment: .right, defaultAscending: false),
+                .init(id: "p90", title: L10n.text("P90"), width: 118, minWidth: 84, alignment: .right, defaultAscending: false)
+            ]
+        }
+    }
+
+    private func rebuildUsageColumns(for subView: UsageSubView) {
+        if configuredUsageSubView != subView {
+            configuredUsageSubView = subView
+            applyColumns(usageColumnSpecs(for: subView), to: usageTableView)
+        }
+        let active: (key: String, ascending: Bool)
+        switch subView {
+        case .calls:
+            active = (usageCallSort.column.rawValue, usageCallSort.direction == .ascending)
+        case .bySource:
+            active = (usageSourceSort.column, usageSourceSort.ascending)
+        case .byDay:
+            active = (usageDaySort.column, usageDaySort.ascending)
+        }
+        syncSortDescriptor(key: active.key, ascending: active.ascending, on: usageTableView)
+    }
+
+    private func rebuildSpeedColumns(for subView: SpeedSubView) {
+        if configuredSpeedSubView != subView {
+            configuredSpeedSubView = subView
+            applyColumns(speedColumnSpecs(for: subView), to: speedTableView)
+        }
+        let active: (key: String, ascending: Bool)
+        switch subView {
+        case .comparison:
+            active = (speedComparisonSort.column.rawValue, speedComparisonSort.direction == .ascending)
+        case .samples:
+            active = (speedSampleSort.column.rawValue, speedSampleSort.direction == .ascending)
+        case .byDay:
+            active = (speedDaySort.column, speedDaySort.ascending)
+        }
+        syncSortDescriptor(key: active.key, ascending: active.ascending, on: speedTableView)
+    }
+
+    private func applyColumns(_ specs: [TableColumnSpec], to tableView: NSTableView) {
+        for column in tableView.tableColumns {
+            tableView.removeTableColumn(column)
+        }
+        for spec in specs {
+            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(rawValue: spec.id))
+            column.title = spec.title
+            column.width = spec.width
+            column.minWidth = spec.minWidth
+            column.headerCell.alignment = spec.alignment
+            column.sortDescriptorPrototype = NSSortDescriptor(key: spec.id, ascending: spec.defaultAscending)
+            tableView.addTableColumn(column)
+        }
+        tableView.sizeToFit()
+    }
+
+    private func syncSortDescriptor(key: String, ascending: Bool, on tableView: NSTableView) {
+        isSyncingSortDescriptors = true
+        tableView.sortDescriptors = [NSSortDescriptor(key: key, ascending: ascending)]
+        isSyncingSortDescriptors = false
+    }
+
+    func toggleSort(columnIdentifier: String, for tableView: NSTableView) {
+        guard let column = tableView.tableColumns.first(where: { $0.identifier.rawValue == columnIdentifier }),
+              let prototype = column.sortDescriptorPrototype else { return }
+        let current = tableView.sortDescriptors.first
+        let nextAscending: Bool
+        if current?.key == columnIdentifier {
+            nextAscending = !(current?.ascending ?? prototype.ascending)
+        } else {
+            nextAscending = prototype.ascending
+        }
+        tableView.sortDescriptors = [NSSortDescriptor(key: columnIdentifier, ascending: nextAscending)]
+    }
+
+    // MARK: - Sorting (Memory Summaries)
+
+    private func compareOptional<T: Comparable>(_ lhs: T?, _ rhs: T?, ascending: Bool) -> ComparisonResult {
+        switch (lhs, rhs) {
+        case (nil, nil): return .orderedSame
+        case (nil, .some): return .orderedDescending // NULLS LAST
+        case (.some, nil): return .orderedAscending  // NULLS LAST
+        case let (a?, b?):
+            if a == b { return .orderedSame }
+            let asc = a < b
+            return (ascending ? asc : !asc) ? .orderedAscending : .orderedDescending
+        }
+    }
+
+    private func sortedUsageSources(_ rows: [UsageSourceSummary]) -> [UsageSourceSummary] {
+        let (col, asc) = usageSourceSort
+        return rows.sorted { lhs, rhs in
+            let primary: ComparisonResult
+            switch col {
+            case "source":
+                primary = compareOptional(lhs.source.label, rhs.source.label, ascending: asc)
+            case "calls":
+                primary = compareOptional(lhs.count, rhs.count, ascending: asc)
+            case "input":
+                primary = compareOptional(lhs.input, rhs.input, ascending: asc)
+            case "cached":
+                primary = compareOptional(lhs.cachedInput, rhs.cachedInput, ascending: asc)
+            case "cacheHit":
+                primary = compareOptional(lhs.cacheHitRate, rhs.cacheHitRate, ascending: asc)
+            case "output":
+                primary = compareOptional(lhs.output, rhs.output, ascending: asc)
+            case "reasoning":
+                let lr: Int64? = lhs.reasoning > 0 ? lhs.reasoning : nil
+                let rr: Int64? = rhs.reasoning > 0 ? rhs.reasoning : nil
+                primary = compareOptional(lr, rr, ascending: asc)
+            default:
+                primary = compareOptional(lhs.total, rhs.total, ascending: asc)
+            }
+            if primary != .orderedSame { return primary == .orderedAscending }
+            if lhs.total != rhs.total { return lhs.total > rhs.total }
+            return lhs.source.rawValue < rhs.source.rawValue
+        }
+    }
+
+    private func sortedUsageDays(_ rows: [UsageDailyPoint]) -> [UsageDailyPoint] {
+        let (col, asc) = usageDaySort
+        return rows.sorted { lhs, rhs in
+            let primary: ComparisonResult
+            switch col {
+            case "date":
+                primary = compareOptional(lhs.dayKey, rhs.dayKey, ascending: asc)
+            case "calls":
+                primary = compareOptional(lhs.count, rhs.count, ascending: asc)
+            case "input":
+                primary = compareOptional(lhs.input, rhs.input, ascending: asc)
+            case "cached":
+                primary = compareOptional(lhs.cachedInput, rhs.cachedInput, ascending: asc)
+            case "output":
+                primary = compareOptional(lhs.output, rhs.output, ascending: asc)
+            case "reasoning":
+                let lr: Int64? = lhs.reasoning > 0 ? lhs.reasoning : nil
+                let rr: Int64? = rhs.reasoning > 0 ? rhs.reasoning : nil
+                primary = compareOptional(lr, rr, ascending: asc)
+            default:
+                primary = compareOptional(lhs.total, rhs.total, ascending: asc)
+            }
+            if primary != .orderedSame { return primary == .orderedAscending }
+            return lhs.dayKey > rhs.dayKey
+        }
+    }
+
+    private func sortedSpeedDays(_ rows: [SpeedDailyPoint]) -> [SpeedDailyPoint] {
+        let (col, asc) = speedDaySort
+        func groupRank(_ g: SpeedBasisGroup) -> Int {
+            switch g {
+            case .streaming: return 0
+            case .endToEnd: return 1
+            case .wholeTurn: return 2
             }
         }
-        guard let index = Int(identifier.replacingOccurrences(of: "history-", with: "")),
-              samples.indices.contains(row) else { return nil }
-        let sample = samples[row]
-        switch index {
-        case 0: return Self.timeFormatter.string(from: sample.completedAt)
-        case 1: return sample.source.label
-        case 2: return sample.model
-        case 3: return Fmt.tps(sample.speed)
-        case 4: return sample.basis.label
-        case 5: return sample.firstToken.map(Fmt.secs) ?? "—"
-        default: return nil
+        return rows.sorted { lhs, rhs in
+            let primary: ComparisonResult
+            switch col {
+            case "date":
+                primary = compareOptional(lhs.dayKey, rhs.dayKey, ascending: asc)
+            case "basisGroup":
+                primary = compareOptional(groupRank(lhs.basisGroup), groupRank(rhs.basisGroup), ascending: asc)
+            case "count":
+                primary = compareOptional(lhs.count, rhs.count, ascending: asc)
+            case "median":
+                primary = compareOptional(lhs.median, rhs.median, ascending: asc)
+            case "mean":
+                primary = compareOptional(lhs.mean, rhs.mean, ascending: asc)
+            default:
+                primary = compareOptional(lhs.p90, rhs.p90, ascending: asc)
+            }
+            if primary != .orderedSame { return primary == .orderedAscending }
+            if lhs.dayKey != rhs.dayKey { return lhs.dayKey > rhs.dayKey }
+            return groupRank(lhs.basisGroup) < groupRank(rhs.basisGroup)
         }
+    }
+
+    // MARK: - NSTableViewDataSource
+
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        if tableView === usageTableView {
+            switch selectedUsageSubView {
+            case .calls: return usageCallRows.count
+            case .bySource: return usageSourceRows.count
+            case .byDay: return usageDayRows.count
+            }
+        }
+        switch selectedSpeedSubView {
+        case .comparison: return speedComparisonRows.count
+        case .samples: return speedSampleRows.count
+        case .byDay: return speedDayRows.count
+        }
+    }
+
+    func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
+        guard !isSyncingSortDescriptors,
+              let descriptor = tableView.sortDescriptors.first,
+              let key = descriptor.key else { return }
+        let ascending = descriptor.ascending
+        let direction: SortDirection = ascending ? .ascending : .descending
+
+        if tableView === usageTableView {
+            switch selectedUsageSubView {
+            case .calls:
+                if let col = UsageSortColumn(rawValue: key) {
+                    usageCallSort = UsageSort(column: col, direction: direction)
+                    reload()
+                }
+            case .bySource:
+                usageSourceSort = (key, ascending)
+                usageSourceRows = sortedUsageSources(usageSourceRows)
+                usageTableView.reloadData()
+            case .byDay:
+                usageDaySort = (key, ascending)
+                usageDayRows = sortedUsageDays(usageDayRows)
+                usageTableView.reloadData()
+            }
+        } else {
+            switch selectedSpeedSubView {
+            case .comparison:
+                if let col = SpeedComparisonSortColumn(rawValue: key) {
+                    speedComparisonSort = SpeedComparisonSort(column: col, direction: direction)
+                    reload()
+                }
+            case .samples:
+                if let col = SpeedSortColumn(rawValue: key) {
+                    speedSampleSort = SpeedSort(column: col, direction: direction)
+                    reload()
+                }
+            case .byDay:
+                speedDaySort = (key, ascending)
+                speedDayRows = sortedSpeedDays(speedDayRows)
+                speedTableView.reloadData()
+            }
+        }
+    }
+
+    // MARK: - NSTableViewDelegate
+
+    func cellText(tableView: NSTableView, columnIdentifier: String, row: Int) -> String {
+        cellSpec(tableView: tableView, columnIdentifier: columnIdentifier, row: row)?.text ?? ""
+    }
+
+    private struct CellSpec {
+        let text: String
+        let alignment: NSTextAlignment
+        let monospaced: Bool
+        let emphasized: Bool
+        let muted: Bool
+        let dotColor: NSColor?
+        let tooltip: String?
+    }
+
+    private func cellSpec(tableView: NSTableView, columnIdentifier: String, row: Int) -> CellSpec? {
+        if tableView === usageTableView {
+            switch selectedUsageSubView {
+            case .calls:
+                guard usageCallRows.indices.contains(row) else { return nil }
+                let bucket = usageCallRows[row]
+                switch columnIdentifier {
+                case "time":
+                    return .init(text: Self.timeFormatter.string(from: bucket.start), alignment: .left,
+                                 monospaced: true, emphasized: false, muted: false, dotColor: nil, tooltip: nil)
+                case "source":
+                    return .init(text: bucket.source.label, alignment: .left, monospaced: false, emphasized: false,
+                                 muted: false, dotColor: HistoryChartPalette.sourceColor(bucket.source), tooltip: nil)
+                case "model":
+                    let modelText = bucket.model.isEmpty ? "—" : bucket.model
+                    return .init(text: modelText, alignment: .left, monospaced: false, emphasized: false,
+                                 muted: bucket.model.isEmpty, dotColor: nil, tooltip: bucket.model.isEmpty ? nil : bucket.model)
+                case "input":
+                    let text = bucket.inputReported ? Fmt.int(bucket.input) : "—"
+                    return .init(text: text, alignment: .right, monospaced: true, emphasized: false,
+                                 muted: !bucket.inputReported, dotColor: nil,
+                                 tooltip: bucket.inputReported ? nil : L10n.text("Missing"))
+                case "cached":
+                    let text = bucket.cachedInput.map(Fmt.int) ?? "—"
+                    return .init(text: text, alignment: .right, monospaced: true, emphasized: false,
+                                 muted: bucket.cachedInput == nil, dotColor: nil,
+                                 tooltip: bucket.cachedInput == nil ? L10n.text("Missing") : nil)
+                case "output":
+                    return .init(text: Fmt.int(bucket.output), alignment: .right, monospaced: true,
+                                 emphasized: false, muted: false, dotColor: nil, tooltip: nil)
+                case "reasoning":
+                    let hasReasoning = bucket.reasoning > 0
+                    return .init(text: hasReasoning ? Fmt.int(bucket.reasoning) : "—", alignment: .right,
+                                 monospaced: true, emphasized: false, muted: !hasReasoning, dotColor: nil,
+                                 tooltip: hasReasoning ? nil : L10n.text("Not reported"))
+                case "total":
+                    return .init(text: Fmt.int(bucket.effectiveTotal), alignment: .right, monospaced: true,
+                                 emphasized: true, muted: false, dotColor: nil, tooltip: nil)
+                default:
+                    return nil
+                }
+
+            case .bySource:
+                guard usageSourceRows.indices.contains(row) else { return nil }
+                let item = usageSourceRows[row]
+                switch columnIdentifier {
+                case "source":
+                    return .init(text: item.source.label, alignment: .left, monospaced: false, emphasized: true,
+                                 muted: false, dotColor: HistoryChartPalette.sourceColor(item.source), tooltip: nil)
+                case "calls":
+                    return .init(text: Fmt.int(Int64(item.count)), alignment: .right, monospaced: true,
+                                 emphasized: false, muted: false, dotColor: nil, tooltip: nil)
+                case "input":
+                    let text = item.input.map(Fmt.int) ?? "—"
+                    return .init(text: text, alignment: .right, monospaced: true, emphasized: false,
+                                 muted: item.input == nil, dotColor: nil,
+                                 tooltip: item.input == nil ? L10n.text("Missing") : nil)
+                case "cached":
+                    let text = item.cachedInput.map(Fmt.int) ?? "—"
+                    return .init(text: text, alignment: .right, monospaced: true, emphasized: false,
+                                 muted: item.cachedInput == nil, dotColor: nil,
+                                 tooltip: item.cachedInput == nil ? L10n.text("Missing") : nil)
+                case "cacheHit":
+                    let text = item.cacheHitRate.map { Fmt.percent($0) } ?? "—"
+                    return .init(text: text, alignment: .right, monospaced: true, emphasized: false,
+                                 muted: item.cacheHitRate == nil, dotColor: nil,
+                                 tooltip: item.cacheHitRate == nil ? L10n.text("Missing") : nil)
+                case "output":
+                    return .init(text: Fmt.int(item.output), alignment: .right, monospaced: true,
+                                 emphasized: false, muted: false, dotColor: nil, tooltip: nil)
+                case "reasoning":
+                    let hasReasoning = item.reasoning > 0
+                    return .init(text: hasReasoning ? Fmt.int(item.reasoning) : "—", alignment: .right,
+                                 monospaced: true, emphasized: false, muted: !hasReasoning, dotColor: nil,
+                                 tooltip: hasReasoning ? nil : L10n.text("Not reported"))
+                case "total":
+                    return .init(text: Fmt.int(item.total), alignment: .right, monospaced: true,
+                                 emphasized: true, muted: false, dotColor: nil, tooltip: nil)
+                default:
+                    return nil
+                }
+
+            case .byDay:
+                guard usageDayRows.indices.contains(row) else { return nil }
+                let item = usageDayRows[row]
+                switch columnIdentifier {
+                case "date":
+                    return .init(text: Self.dateOnlyFormatter.string(from: item.day), alignment: .left,
+                                 monospaced: true, emphasized: false, muted: false, dotColor: nil, tooltip: item.dayKey)
+                case "calls":
+                    return .init(text: Fmt.int(Int64(item.count)), alignment: .right, monospaced: true,
+                                 emphasized: false, muted: false, dotColor: nil, tooltip: nil)
+                case "input":
+                    let text = item.input.map(Fmt.int) ?? "—"
+                    return .init(text: text, alignment: .right, monospaced: true, emphasized: false,
+                                 muted: item.input == nil, dotColor: nil,
+                                 tooltip: item.input == nil ? L10n.text("Missing") : nil)
+                case "cached":
+                    let text = item.cachedInput.map(Fmt.int) ?? "—"
+                    return .init(text: text, alignment: .right, monospaced: true, emphasized: false,
+                                 muted: item.cachedInput == nil, dotColor: nil,
+                                 tooltip: item.cachedInput == nil ? L10n.text("Missing") : nil)
+                case "output":
+                    return .init(text: Fmt.int(item.output), alignment: .right, monospaced: true,
+                                 emphasized: false, muted: false, dotColor: nil, tooltip: nil)
+                case "reasoning":
+                    let hasReasoning = item.reasoning > 0
+                    return .init(text: hasReasoning ? Fmt.int(item.reasoning) : "—", alignment: .right,
+                                 monospaced: true, emphasized: false, muted: !hasReasoning, dotColor: nil,
+                                 tooltip: hasReasoning ? nil : L10n.text("Not reported"))
+                case "total":
+                    return .init(text: Fmt.int(item.total), alignment: .right, monospaced: true,
+                                 emphasized: true, muted: false, dotColor: nil, tooltip: nil)
+                default:
+                    return nil
+                }
+            }
+        }
+
+        switch selectedSpeedSubView {
+        case .comparison:
+            guard speedComparisonRows.indices.contains(row) else { return nil }
+            let item = speedComparisonRows[row]
+            switch columnIdentifier {
+            case "model":
+                let text = item.model.isEmpty ? "—" : item.model
+                return .init(text: text, alignment: .left, monospaced: false, emphasized: true,
+                             muted: item.model.isEmpty, dotColor: nil, tooltip: item.model.isEmpty ? nil : item.model)
+            case "source":
+                return .init(text: item.source.label, alignment: .left, monospaced: false, emphasized: false,
+                             muted: false, dotColor: HistoryChartPalette.sourceColor(item.source), tooltip: nil)
+            case "basisGroup":
+                return .init(text: item.basisGroup.label, alignment: .left, monospaced: false, emphasized: false,
+                             muted: false, dotColor: HistoryChartPalette.basisColor(for: item.basisGroup), tooltip: nil)
+            case "count":
+                return .init(text: Fmt.int(Int64(item.count)), alignment: .right, monospaced: true,
+                             emphasized: false, muted: false, dotColor: nil, tooltip: nil)
+            case "median":
+                return .init(text: Fmt.tps(item.median) + " tok/s", alignment: .right, monospaced: true,
+                             emphasized: true, muted: false, dotColor: nil, tooltip: nil)
+            case "p90":
+                return .init(text: Fmt.tps(item.p90) + " tok/s", alignment: .right, monospaced: true,
+                             emphasized: false, muted: false, dotColor: nil, tooltip: nil)
+            case "mean":
+                return .init(text: Fmt.tps(item.mean) + " tok/s", alignment: .right, monospaced: true,
+                             emphasized: false, muted: false, dotColor: nil, tooltip: nil)
+            case "firstToken":
+                let text = item.medianFirstToken.map(Fmt.secs) ?? "—"
+                return .init(text: text, alignment: .right, monospaced: true, emphasized: false,
+                             muted: item.medianFirstToken == nil, dotColor: nil,
+                             tooltip: item.medianFirstToken == nil ? L10n.text("Not reported") : L10n.text("%@ with TTFT", Fmt.int(Int64(item.firstTokenCount))))
+            default:
+                return nil
+            }
+
+        case .samples:
+            guard speedSampleRows.indices.contains(row) else { return nil }
+            let sample = speedSampleRows[row]
+            switch columnIdentifier {
+            case "time":
+                return .init(text: Self.timeFormatter.string(from: sample.completedAt), alignment: .left,
+                             monospaced: true, emphasized: false, muted: false, dotColor: nil, tooltip: nil)
+            case "source":
+                return .init(text: sample.source.label, alignment: .left, monospaced: false, emphasized: false,
+                             muted: false, dotColor: HistoryChartPalette.sourceColor(sample.source), tooltip: nil)
+            case "model":
+                let text = sample.model.isEmpty ? "—" : sample.model
+                return .init(text: text, alignment: .left, monospaced: false, emphasized: false,
+                             muted: sample.model.isEmpty, dotColor: nil, tooltip: sample.model.isEmpty ? nil : sample.model)
+            case "speed":
+                return .init(text: Fmt.tps(sample.speed) + " tok/s", alignment: .right, monospaced: true,
+                             emphasized: true, muted: false, dotColor: nil, tooltip: nil)
+            case "basis":
+                return .init(text: sample.basis.label, alignment: .left, monospaced: false, emphasized: false,
+                             muted: false, dotColor: HistoryChartPalette.basisColor(for: sample.basis.group), tooltip: nil)
+            case "firstToken":
+                let text = sample.firstToken.map(Fmt.secs) ?? "—"
+                return .init(text: text, alignment: .right, monospaced: true, emphasized: false,
+                             muted: sample.firstToken == nil, dotColor: nil,
+                             tooltip: sample.firstToken == nil ? L10n.text("Not reported") : nil)
+            case "output":
+                return .init(text: Fmt.int(sample.output), alignment: .right, monospaced: true,
+                             emphasized: false, muted: false, dotColor: nil, tooltip: nil)
+            default:
+                return nil
+            }
+
+        case .byDay:
+            guard speedDayRows.indices.contains(row) else { return nil }
+            let item = speedDayRows[row]
+            switch columnIdentifier {
+            case "date":
+                return .init(text: Self.dateOnlyFormatter.string(from: item.day), alignment: .left,
+                             monospaced: true, emphasized: false, muted: false, dotColor: nil, tooltip: item.dayKey)
+            case "basisGroup":
+                return .init(text: item.basisGroup.label, alignment: .left, monospaced: false, emphasized: false,
+                             muted: false, dotColor: HistoryChartPalette.basisColor(for: item.basisGroup), tooltip: nil)
+            case "count":
+                return .init(text: Fmt.int(Int64(item.count)), alignment: .right, monospaced: true,
+                             emphasized: false, muted: false, dotColor: nil, tooltip: nil)
+            case "median":
+                return .init(text: Fmt.tps(item.median) + " tok/s", alignment: .right, monospaced: true,
+                             emphasized: true, muted: false, dotColor: nil, tooltip: nil)
+            case "mean":
+                return .init(text: Fmt.tps(item.mean) + " tok/s", alignment: .right, monospaced: true,
+                             emphasized: false, muted: false, dotColor: nil, tooltip: nil)
+            case "p90":
+                return .init(text: Fmt.tps(item.p90) + " tok/s", alignment: .right, monospaced: true,
+                             emphasized: false, muted: false, dotColor: nil, tooltip: nil)
+            default:
+                return nil
+            }
+        }
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard let columnID = tableColumn?.identifier.rawValue,
+              let spec = cellSpec(tableView: tableView, columnIdentifier: columnID, row: row) else { return nil }
+        let cell = (tableView.makeView(withIdentifier: Self.cellIdentifier, owner: self) as? HistoryTableCellView)
+            ?? HistoryTableCellView(frame: .zero)
+        cell.identifier = Self.cellIdentifier
+        cell.configure(
+            text: spec.text,
+            alignment: spec.alignment,
+            monospaced: spec.monospaced,
+            emphasized: spec.emphasized,
+            muted: spec.muted,
+            dotColor: spec.dotColor,
+            tooltip: spec.tooltip
+        )
+        return cell
     }
 }

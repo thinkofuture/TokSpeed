@@ -301,9 +301,9 @@ func testMenuPreferences(delegate: AppDelegate, defaults: UserDefaults) {
     send(buttons[0])
     let historyController = delegate.testHistoryController!
     precondition(historyController.window?.isVisible == true)
-    precondition(historyController.pagePopup.numberOfItems == HistoryPage.allCases.count)
+    precondition(historyController.pageControl.segmentCount == HistoryPage.allCases.count)
     precondition(historyController.toolPopup.numberOfItems == SourceMode.allTools.count + 1)
-    precondition(historyController.rangePopup.numberOfItems == HistoryRange.allCases.count)
+    precondition(historyController.rangeControl.segmentCount == HistoryRange.allCases.count)
     let historyClose = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
         timestamp: 0, windowNumber: historyController.window!.windowNumber, context: nil,
         characters: "w", charactersIgnoringModifiers: "w", isARepeat: false, keyCode: 13)!
@@ -834,6 +834,95 @@ func testPanel(previewDirectory: String?) throws {
             versionText: L10n.text("Version %@", "0.1.0")
         ))
         try capture(settings.window!.contentView!.superview!, name: dark ? "settings-dark.png" : "settings-light.png")
+    }
+
+    // History dashboard previews (dark & light, usage & speed)
+    let historyPreviewDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("tokspeed-history-preview-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: historyPreviewDir) }
+    try FileManager.default.createDirectory(at: historyPreviewDir, withIntermediateDirectories: true)
+    let previewStore = HistoryStore(path: historyPreviewDir.appendingPathComponent("history.sqlite").path)
+    let calendar = Calendar.current
+    let todayNoon = calendar.date(byAdding: .hour, value: 12, to: calendar.startOfDay(for: now)) ?? now
+
+    var previewUsage: [UsageBucket] = []
+    var previewSpeed: [SpeedHistorySample] = []
+    let usageFixtures: [(Int, SourceMode, String, Int64, Int64?, Int64, Int64)] = [
+        (0, .claude, "claude-opus-4-6", 184_000, 128_000, 14_200, 3_600),
+        (0, .codex, "gpt-5.3-codex", 142_000, 96_000, 11_800, 4_200),
+        (0, .opencode, "claude-sonnet-4-5", 64_000, 32_000, 6_400, 0),
+        (1, .claude, "claude-opus-4-6", 220_000, 165_000, 18_500, 5_100),
+        (1, .antigravity, "gemini-3-pro", 95_000, 48_000, 9_200, 2_800),
+        (2, .codex, "gpt-5.3-codex", 168_000, 112_000, 13_400, 3_900),
+        (2, .hermes, "qwen3-coder", 52_000, nil, 5_100, 0),
+        (3, .claude, "claude-sonnet-4-5", 130_000, 82_000, 9_800, 1_400),
+        (4, .opencode, "gpt-5.3-codex", 88_000, 44_000, 7_600, 0),
+        (5, .claude, "claude-opus-4-6", 196_000, 140_000, 15_900, 4_400),
+        (5, .cursor, "claude-sonnet-4-5", 46_000, nil, 4_100, 0),
+        (6, .codex, "gpt-5.3-codex", 118_000, 72_000, 8_900, 2_100)
+    ]
+    for (idx, item) in usageFixtures.enumerated() {
+        let ts = calendar.date(byAdding: .day, value: -item.0, to: todayNoon)!.addingTimeInterval(Double(idx) * 180)
+        previewUsage.append(UsageBucket(
+            source: item.1, scope: "preview:\(idx)", model: item.2, kind: .call, start: ts,
+            input: item.3, inputReported: true, cachedInput: item.4, output: item.5,
+            reasoning: item.6, total: nil, complete: true
+        ))
+    }
+    _ = previewStore.saveUsage(previewUsage)
+
+    let speedFixtures: [(Int, SourceMode, String, SpeedHistorySample.Basis, Double, Double?)] = [
+        (0, .claude, "claude-opus-4-6", .stream, 92.4, 0.84),
+        (0, .claude, "claude-opus-4-6", .stream, 86.1, 0.92),
+        (0, .codex, "gpt-5.3-codex", .stream, 118.5, 0.56),
+        (0, .opencode, "claude-sonnet-4-5", .e2e, 54.2, 1.15),
+        (0, .cursor, "claude-sonnet-4-5", .turn, 21.4, nil),
+        (1, .claude, "claude-opus-4-6", .stream, 88.0, 0.78),
+        (1, .codex, "gpt-5.3-codex", .stream, 124.0, 0.49),
+        (1, .antigravity, "gemini-3-pro", .e2e, 63.8, 1.05),
+        (2, .claude, "claude-opus-4-6", .stream, 95.3, 0.81),
+        (2, .opencode, "claude-sonnet-4-5", .e2e, 48.6, 1.28),
+        (2, .cursor, "claude-sonnet-4-5", .turn, 18.7, nil),
+        (3, .codex, "gpt-5.3-codex", .stream, 112.0, 0.62),
+        (3, .antigravity, "gemini-3-pro", .e2e, 58.2, 1.12),
+        (4, .claude, "claude-opus-4-6", .stream, 84.5, 0.95),
+        (5, .codex, "gpt-5.3-codex", .stream, 129.4, 0.51),
+        (5, .opencode, "claude-sonnet-4-5", .e2e, 51.9, 1.18),
+        (5, .cursor, "claude-sonnet-4-5", .turn, 24.1, nil),
+        (6, .claude, "claude-opus-4-6", .stream, 90.2, 0.88),
+        (6, .codex, "gpt-5.3-codex", .stream, 115.6, 0.59)
+    ]
+    for (idx, item) in speedFixtures.enumerated() {
+        let ts = calendar.date(byAdding: .day, value: -item.0, to: todayNoon)!.addingTimeInterval(Double(idx) * 240)
+        previewSpeed.append(SpeedHistorySample(
+            source: item.1, sampleID: "preview-spd-\(idx)", completedAt: ts,
+            output: 1200, duration: 1200.0 / item.4, speed: item.4,
+            basis: item.3, model: item.2, firstToken: item.5
+        ))
+    }
+    _ = previewStore.saveSpeedSamples(previewSpeed)
+
+    func waitHistoryReady(_ controller: HistoryWindowController, expectedRows: @escaping () -> Int) {
+        let deadline = Date().addingTimeInterval(4)
+        while (controller.isLoading || expectedRows() == 0) && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    }
+
+    let historyPreview = HistoryWindowController(store: previewStore, installedSourcesProvider: { Set(ToolOrder.popular) })
+    defer { historyPreview.window?.close() }
+    for dark in [true, false] {
+        let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        historyPreview.window?.appearance = appearance
+
+        historyPreview.configure(page: .usage, range: .week)
+        waitHistoryReady(historyPreview) { historyPreview.numberOfRows(in: historyPreview.usageTableView) }
+        try capture(historyPreview.window!.contentView!.superview!, name: dark ? "history-usage-dark.png" : "history-usage-light.png")
+
+        historyPreview.configure(page: .speed, range: .week)
+        waitHistoryReady(historyPreview) { historyPreview.numberOfRows(in: historyPreview.speedTableView) }
+        try capture(historyPreview.window!.contentView!.superview!, name: dark ? "history-speed-dark.png" : "history-speed-light.png")
     }
 }
 
