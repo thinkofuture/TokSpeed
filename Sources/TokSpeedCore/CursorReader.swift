@@ -18,16 +18,111 @@ final class CursorReader: SpeedSourceReader {
     private(set) var inFlightModel = ""
     private let path: String
 
-    private struct Pending {
+    struct Pending {
         let start: Date
         let model: String
         let conversation: String
     }
 
-    private var pending: [String: Pending] = [:]
+    /// Pure `beforeSubmitPrompt` / `stop` pairing engine shared by live
+    /// `CursorReader` polling and unbounded historical speed backfill.
+    final class EventParser {
+        var pending: [String: Pending] = [:]
+        private var finished: Set<String> = []
+        private var finishedOrder: [String] = []
+        let maxLineBytes: Int
+        private let maxFinished: Int?
+
+        init(maxLineBytes: Int = 1024 * 1024, maxFinished: Int? = 500) {
+            self.maxLineBytes = maxLineBytes
+            self.maxFinished = maxFinished
+        }
+
+        func reset() {
+            pending.removeAll()
+            finished.removeAll()
+            finishedOrder.removeAll()
+        }
+
+        func ingest(_ line: Data) -> (sample: Sample, id: String, conversation: String)? {
+            guard line.count > 2, line.count <= maxLineBytes,
+                  let decoded = try? JSONSerialization.jsonObject(with: line),
+                  let object = decoded as? [String: Any] else { return nil }
+            let event = (object["event"] as? String) ?? (object["hook_event_name"] as? String) ?? ""
+            let ids = object["ids"] as? [String: Any] ?? [:]
+            guard let conversation = Self.safeString(ids["conversation_id"]) ?? Self.safeString(ids["conversationId"])
+                    ?? Self.safeString(ids["session_id"]) ?? Self.safeString(ids["sessionId"])
+                    ?? Self.safeString(object["conversation_id"]) ?? Self.safeString(object["session_id"]) else { return nil }
+            let generation = Self.safeString(ids["generation_id"]) ?? Self.safeString(ids["generationId"])
+                ?? Self.safeString(object["generation_id"]) ?? ""
+            let key = generation.isEmpty ? conversation : conversation + "|" + generation
+            let model = Self.safeString(object["model"]) ?? Self.safeString(object["model_id"])
+                ?? Self.safeString(object["modelId"]) ?? ""
+            guard let nanoseconds = Self.integer(object["received_unix_ns"]), nanoseconds > 0,
+                  let date = Self.timestamp(nanoseconds) else { return nil }
+
+            switch event {
+            case "beforeSubmitPrompt":
+                // Only the newest generation in a conversation can be active.
+                for existing in pending.keys where existing != key && pending[existing]?.conversation == conversation {
+                    pending.removeValue(forKey: existing)
+                }
+                pending[key] = Pending(start: date, model: model, conversation: conversation)
+                return nil
+            case "stop":
+                guard let start = pending.removeValue(forKey: key) else { return nil }
+                guard object["status"] as? String == "completed" else { return nil }
+                let measurements = object["measurements"] as? [String: Any] ?? [:]
+                guard let output = Self.integer(measurements["output_tokens"] ?? measurements["outputTokens"]),
+                      output > 0 else { return nil }
+                let input = Self.integer(measurements["input_tokens"] ?? measurements["inputTokens"]) ?? 0
+                let cached = Self.integer(measurements["cache_read_tokens"] ?? measurements["cacheReadTokens"]) ?? 0
+                let reasoning = Self.integer(measurements["reasoning_tokens"] ?? measurements["reasoningTokens"]) ?? 0
+                guard date > start.start, input <= Int64.max - output else { return nil }
+                let identity = generation.isEmpty
+                    ? conversation + "|stop|" + String(nanoseconds)
+                    : key
+                guard finished.insert(identity).inserted else { return nil }
+                if let maxFinished {
+                    finishedOrder.append(identity)
+                    if finishedOrder.count > maxFinished {
+                        finished.remove(finishedOrder.removeFirst())
+                    }
+                }
+                let sample = Sample(startedAt: start.start, completedAt: date, firstOutputAt: nil,
+                                    model: start.model.isEmpty ? model : start.model,
+                                    input: input, cachedInput: cached, output: output,
+                                    reasoning: reasoning, total: input + output)
+                return (sample, "cursor:" + identity, conversation)
+            default:
+                return nil
+            }
+        }
+
+        private static func safeString(_ value: Any?) -> String? {
+            guard let value = value as? String, !value.isEmpty, value.utf8.count <= 160 else { return nil }
+            let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:/@+-")
+            guard value.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
+            return value
+        }
+
+        private static func integer(_ value: Any?) -> Int64? {
+            guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+            let double = number.doubleValue
+            guard double.isFinite, double >= 0, double < Double(Int64.max),
+                  double.rounded(.towardZero) == double else { return nil }
+            return number.int64Value
+        }
+
+        private static func timestamp(_ nanoseconds: Int64) -> Date? {
+            let seconds = Double(nanoseconds) / 1_000_000_000
+            guard seconds.isFinite, seconds > 0, seconds < 100_000_000_000 else { return nil }
+            return Date(timeIntervalSince1970: seconds)
+        }
+    }
+
+    private let parser = EventParser()
     private var conversationSamples: [String: Sample] = [:]
-    private var finished: Set<String> = []
-    private var finishedOrder: [String] = []
     private var offset: UInt64 = 0
     private var fileID: UInt64?
     private var remainder = Data()
@@ -73,7 +168,7 @@ final class CursorReader: SpeedSourceReader {
             return
         }
         if fileID != nil && active.id != fileID && !followedRotation {
-            pending.removeAll()
+            parser.pending.removeAll()
         }
         read(active)
         updateActive(now: now)
@@ -99,7 +194,7 @@ final class CursorReader: SpeedSourceReader {
 
     private func read(_ file: LogFile) {
         if file.id != fileID || file.size < offset {
-            if file.id == fileID { pending.removeAll() }
+            if file.id == fileID { parser.pending.removeAll() }
             // A turn can start in the backup and finish in the active log.
             offset = 0
             remainder = Data()
@@ -134,69 +229,24 @@ final class CursorReader: SpeedSourceReader {
     }
 
     private func ingest(_ line: Data) {
-        guard line.count > 2, line.count <= maxLineBytes,
-              let decoded = try? JSONSerialization.jsonObject(with: line),
-              let object = decoded as? [String: Any] else { return }
-        let event = (object["event"] as? String) ?? (object["hook_event_name"] as? String) ?? ""
-        let ids = object["ids"] as? [String: Any] ?? [:]
-        guard let conversation = safeString(ids["conversation_id"]) ?? safeString(ids["conversationId"])
-                ?? safeString(ids["session_id"]) ?? safeString(ids["sessionId"])
-                ?? safeString(object["conversation_id"]) ?? safeString(object["session_id"]) else { return }
-        let generation = safeString(ids["generation_id"]) ?? safeString(ids["generationId"])
-            ?? safeString(object["generation_id"]) ?? ""
-        let key = generation.isEmpty ? conversation : conversation + "|" + generation
-        let model = safeString(object["model"]) ?? safeString(object["model_id"])
-            ?? safeString(object["modelId"]) ?? ""
-        guard let nanoseconds = integer(object["received_unix_ns"]), nanoseconds > 0,
-              let date = timestamp(nanoseconds) else { return }
-
-        switch event {
-        case "beforeSubmitPrompt":
-            // Only the newest generation in a conversation can be active.
-            for existing in pending.keys where existing != key && pending[existing]?.conversation == conversation {
-                pending.removeValue(forKey: existing)
-            }
-            pending[key] = Pending(start: date, model: model, conversation: conversation)
-        case "stop":
-            guard let start = pending.removeValue(forKey: key) else { return }
-            guard object["status"] as? String == "completed" else { return }
-            let measurements = object["measurements"] as? [String: Any] ?? [:]
-            guard let output = integer(measurements["output_tokens"] ?? measurements["outputTokens"]),
-                  output > 0 else { return }
-            let input = integer(measurements["input_tokens"] ?? measurements["inputTokens"]) ?? 0
-            let cached = integer(measurements["cache_read_tokens"] ?? measurements["cacheReadTokens"]) ?? 0
-            let reasoning = integer(measurements["reasoning_tokens"] ?? measurements["reasoningTokens"]) ?? 0
-            guard date > start.start, input <= Int64.max - output else { return }
-            let identity = generation.isEmpty
-                ? conversation + "|stop|" + String(nanoseconds)
-                : key
-            guard finished.insert(identity).inserted else { return }
-            finishedOrder.append(identity)
-            if finishedOrder.count > 500 { finished.remove(finishedOrder.removeFirst()) }
-            let sample = Sample(startedAt: start.start, completedAt: date, firstOutputAt: nil,
-                                model: start.model.isEmpty ? model : start.model,
-                                input: input, cachedInput: cached, output: output,
-                                reasoning: reasoning, total: input + output)
-            entries.append((sample, "cursor:" + identity))
-            entries.sort { $0.sample.completedAt < $1.sample.completedAt }
-            if entries.count > maxSamples {
-                entries.removeFirst(entries.count - maxSamples)
-            }
-            samples = entries.map(\.sample)
-            sampleIDs = entries.map(\.id)
-            conversationSamples[conversation] = sample
-            sessionID = conversation
-        default:
-            break
+        guard let produced = parser.ingest(line) else { return }
+        entries.append((produced.sample, produced.id))
+        entries.sort { $0.sample.completedAt < $1.sample.completedAt }
+        if entries.count > maxSamples {
+            entries.removeFirst(entries.count - maxSamples)
         }
+        samples = entries.map(\.sample)
+        sampleIDs = entries.map(\.id)
+        conversationSamples[produced.conversation] = produced.sample
+        sessionID = produced.conversation
     }
 
     private func updateActive(now: Date) {
         let cutoff = now.addingTimeInterval(-pendingLifetime)
-        pending = pending.filter { $0.value.start >= cutoff }
+        parser.pending = parser.pending.filter { $0.value.start >= cutoff }
         let sessionCutoff = now.addingTimeInterval(-SpeedSummary.multiSessionWindow)
         conversationSamples = conversationSamples.filter { $0.value.completedAt >= sessionCutoff }
-        let active = pending.values.max { $0.start < $1.start }
+        let active = parser.pending.values.max { $0.start < $1.start }
         inFlightStart = active?.start
         inFlightModel = active?.model ?? ""
         if let active { sessionID = active.conversation }
@@ -204,12 +254,12 @@ final class CursorReader: SpeedSourceReader {
 
     func sessions(now: Date = Date()) -> [SessionSummary] {
         let cutoff = now.addingTimeInterval(-SpeedSummary.multiSessionWindow)
-        var ids = Set(pending.values.map(\.conversation))
+        var ids = Set(parser.pending.values.map(\.conversation))
         for (conversation, sample) in conversationSamples where sample.completedAt >= cutoff {
             ids.insert(conversation)
         }
         return ids.compactMap { conversation -> SessionSummary? in
-            let activePending = pending.values.filter { $0.conversation == conversation }.max { $0.start < $1.start }
+            let activePending = parser.pending.values.filter { $0.conversation == conversation }.max { $0.start < $1.start }
             let lastSample = conversationSamples[conversation]
             let isActive = activePending != nil
             let activityAt = max(activePending?.start ?? .distantPast, lastSample?.completedAt ?? .distantPast)
@@ -226,11 +276,94 @@ final class CursorReader: SpeedSourceReader {
         }
     }
 
+    static func historySample(sample: Sample, id: String) -> SpeedHistorySample? {
+        SpeedHistorySample(
+            source: .cursor,
+            sampleID: id,
+            sample: sample,
+            basis: .turn,
+            duration: sample.elapsed,
+            speed: sample.effectiveTPS
+        )
+    }
+
     func completedSpeedSamples(now: Date = Date()) -> [SpeedHistorySample] {
         zip(samples, sampleIDs).compactMap { sample, id in
-            SpeedHistorySample(source: source, sampleID: id, sample: sample, basis: .turn,
-                               duration: sample.elapsed, speed: sample.effectiveTPS)
+            Self.historySample(sample: sample, id: id)
         }
+    }
+
+    /// Streams `events.jsonl.1` followed by `events.jsonl` without the live
+    /// 200-sample cap or wall-clock pending expiry so historical turns older
+    /// than 60 minutes are paired accurately. Returns nil on I/O failure.
+    static func readAllHistorySamples(logPath: String) -> (samples: [SpeedHistorySample], filesRead: Int)? {
+        let parser = EventParser(maxLineBytes: 1024 * 1024, maxFinished: nil)
+        let rotatedPath = logPath + ".1"
+        let backup = LogFile(rotatedPath)
+        defer { try? backup?.handle.close() }
+        let active = LogFile(logPath)
+        defer { try? active?.handle.close() }
+
+        var files: [LogFile] = []
+        if let backup, backup.id != active?.id {
+            files.append(backup)
+        }
+        if let active {
+            files.append(active)
+        }
+        if files.isEmpty {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: rotatedPath) || fm.fileExists(atPath: logPath) {
+                return nil
+            }
+            return ([], 0)
+        }
+
+        var samples: [SpeedHistorySample] = []
+        for file in files {
+            var offset: UInt64 = 0
+            var remainder = Data()
+            var skippingOversized = false
+            do {
+                try file.handle.seek(toOffset: 0)
+                while offset < file.size {
+                    let count = Int(min(UInt64(1 << 20), file.size - offset))
+                    guard let chunk = try file.handle.read(upToCount: count), !chunk.isEmpty else { break }
+                    offset += UInt64(chunk.count)
+                    var cursor = chunk.startIndex
+                    if skippingOversized {
+                        if let nl = chunk[cursor...].firstIndex(of: 0x0A) {
+                            cursor = nl + 1
+                            skippingOversized = false
+                        } else {
+                            continue
+                        }
+                    }
+                    if cursor < chunk.endIndex {
+                        remainder.append(chunk[cursor...])
+                    }
+                    var lineStart = remainder.startIndex
+                    while let nl = remainder[lineStart...].firstIndex(of: 0x0A) {
+                        if let produced = parser.ingest(Data(remainder[lineStart..<nl])),
+                           let history = Self.historySample(sample: produced.sample, id: produced.id) {
+                            samples.append(history)
+                        }
+                        lineStart = nl + 1
+                    }
+                    if lineStart > remainder.startIndex {
+                        remainder.removeSubrange(remainder.startIndex..<lineStart)
+                    }
+                    if remainder.count > parser.maxLineBytes {
+                        remainder.removeAll(keepingCapacity: false)
+                        skippingOversized = true
+                    }
+                }
+            } catch {
+                return nil
+            }
+        }
+        samples.sort { $0.completedAt < $1.completedAt }
+        return (samples, files.count)
     }
 
     func snapshot(now: Date = Date()) -> SourceSnapshot {
@@ -289,33 +422,10 @@ final class CursorReader: SpeedSourceReader {
         readable = false
         inFlightStart = nil
         inFlightModel = ""
-        pending.removeAll()
+        parser.reset()
         conversationSamples.removeAll()
-        finished.removeAll()
-        finishedOrder.removeAll()
         offset = 0
         fileID = nil
         remainder = Data()
-    }
-
-    private func safeString(_ value: Any?) -> String? {
-        guard let value = value as? String, !value.isEmpty, value.utf8.count <= 160 else { return nil }
-        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:/@+-")
-        guard value.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
-        return value
-    }
-
-    private func integer(_ value: Any?) -> Int64? {
-        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
-        let double = number.doubleValue
-        guard double.isFinite, double >= 0, double < Double(Int64.max),
-              double.rounded(.towardZero) == double else { return nil }
-        return number.int64Value
-    }
-
-    private func timestamp(_ nanoseconds: Int64) -> Date? {
-        let seconds = Double(nanoseconds) / 1_000_000_000
-        guard seconds.isFinite, seconds > 0, seconds < 100_000_000_000 else { return nil }
-        return Date(timeIntervalSince1970: seconds)
     }
 }
