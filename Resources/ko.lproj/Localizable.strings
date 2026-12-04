@@ -218,3 +218,17 @@
 /* M2.2 Gemini & LM Studio */
 "LM Studio: recorded generation speed when available, otherwise end to end." = "LM Studio: 기록된 생성 속도를 우선 사용하고, 없으면 종단 간 속도를 사용합니다.";
 "Gemini CLI logs do not include response timing. Token usage is tracked in History." = "Gemini CLI 로그에는 응답 시간이 없어 기록에서 토큰 사용량만 추적합니다.";
+
+/* M3.4 Long-Turn Notifications */
+"Notify when long turns finish" = "긴 턴 완료 시 알림 보내기";
+"Long-turn notification threshold" = "긴 턴 알림 기준 시간";
+"Notify after a turn runs at least this long." = "턴이 이 시간 이상 지속된 뒤 완료되면 알림을 보냅니다.";
+"Install TokSpeed.app to enable notifications." = "알림을 사용하려면 TokSpeed.app을 설치하세요.";
+"%@ finished" = "%@ 완료";
+"Completed in %@ · %@ tok/s" = "소요 시간 %@ · %@ tok/s";
+"Completed in %@" = "소요 시간 %@";
+"%ds" = "%d초";
+"%dm" = "%d분";
+"%dm %ds" = "%d분 %d초";
+"%dh" = "%d시간";
+"%dh %dm" = "%d시간 %d분";

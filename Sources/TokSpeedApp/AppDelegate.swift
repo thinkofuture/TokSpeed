@@ -71,6 +71,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var diagnosticsController: DiagnosticsWindowController?
     private let historyStore: HistoryStore
     private let usageCollector: UsageCollector
+    private let turnNotifier: any NotificationDelivering
+    private let turnNotificationTracker: TurnNotificationTracker
+    private var notificationAuthRequestGeneration = 0
     private var persistedSampleKeys: Set<String>
     private var launchAtLoginOverride: Bool?
     private(set) var todayUsageTotal: TodayUsageTotal?
@@ -95,14 +98,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             hermesPluginStatus: latestSnapshot.hermesPluginStatus,
             versionText: version,
             showIdleTodayTokens: showIdleTodayTokens,
-            showConcurrentActiveCount: showConcurrentActiveCount
+            showConcurrentActiveCount: showConcurrentActiveCount,
+            longTurnNotificationEnabled: longTurnNotificationEnabled && turnNotifier.isAvailable,
+            longTurnNotificationThresholdSeconds: longTurnNotificationThresholdSeconds,
+            longTurnNotificationAvailable: turnNotifier.isAvailable
         )
     }
 
     init(defaults: UserDefaults = .standard,
          detectInstalledTools: (() -> Set<SourceMode>)? = nil,
          historyStore: HistoryStore? = nil,
-         usageCollector: UsageCollector? = nil) {
+         usageCollector: UsageCollector? = nil,
+         turnNotifier: any NotificationDelivering = SystemTurnNotifier(),
+         turnNotificationTracker: TurnNotificationTracker = TurnNotificationTracker()) {
         self.defaults = defaults
         self.detectInstalledTools = detectInstalledTools ?? { InstalledTools.detect() }
         let initialInstalled = detectInstalledTools?() ?? []
@@ -113,6 +121,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.historyStore = store
         let collector = usageCollector ?? UsageCollector(store: store)
         self.usageCollector = collector
+        self.turnNotifier = turnNotifier
+        self.turnNotificationTracker = turnNotificationTracker
         self.persistedSampleKeys = []
         super.init()
         collector.onChange = { [weak self] in
@@ -153,6 +163,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var showConcurrentActiveCount: Bool {
         get { defaults.bool(forKey: "showConcurrentActiveCount") }
         set { defaults.set(newValue, forKey: "showConcurrentActiveCount") }
+    }
+
+    var longTurnNotificationEnabled: Bool {
+        get { defaults.bool(forKey: "longTurnNotificationEnabled") }
+        set { defaults.set(newValue, forKey: "longTurnNotificationEnabled") }
+    }
+
+    var longTurnNotificationThresholdSeconds: Int {
+        get {
+            TurnNotificationTracker.normalizedThresholdSeconds(
+                defaults.integer(forKey: "longTurnNotificationThresholdSeconds")
+            )
+        }
+        set {
+            defaults.set(
+                TurnNotificationTracker.normalizedThresholdSeconds(newValue),
+                forKey: "longTurnNotificationThresholdSeconds"
+            )
+        }
     }
 
     var hiddenSources: Set<SourceMode> {
@@ -272,6 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         isSleeping = true
         timer?.invalidate()
         timer = nil
+        turnNotificationTracker.reset()
     }
 
     func handleWake() {
@@ -410,6 +440,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsController?.update(settingsState)
         if let diagnostics = diagnosticsController, diagnostics.window?.isVisible == true {
             diagnostics.updateLivePayload(buildDiagnosticsLivePayload())
+        }
+        let notificationsEnabled = longTurnNotificationEnabled && turnNotifier.isAvailable
+        let observationNow = snapshot.capturedAt > .distantPast ? snapshot.capturedAt : Date()
+        let completedTurns = turnNotificationTracker.process(
+            snapshots: snapshot.snapshots,
+            enabled: notificationsEnabled,
+            thresholdSeconds: longTurnNotificationThresholdSeconds,
+            now: observationNow
+        )
+        for event in completedTurns {
+            turnNotifier.deliver(event)
         }
     }
 
@@ -692,6 +733,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.showConcurrentActiveCount = enabled
             self?.settingsChanged()
         }
+        controller.onLongTurnNotificationToggle = { [weak self] enabled in
+            self?.setLongTurnNotificationEnabled(enabled)
+        }
+        controller.onLongTurnNotificationThresholdChange = { [weak self] seconds in
+            self?.setLongTurnNotificationThreshold(seconds)
+        }
         controller.onToggleTool = { [weak self] source, visible in
             self?.setToolVisible(source, visible: visible)
         }
@@ -795,6 +842,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             launchAtLoginOverride = nil
             presentAlert(title: L10n.text("Launch at login"), message: error.localizedDescription)
         }
+        settingsController?.update(settingsState)
+    }
+
+    func setLongTurnNotificationEnabled(_ enabled: Bool) {
+        notificationAuthRequestGeneration += 1
+        let generation = notificationAuthRequestGeneration
+
+        guard enabled else {
+            longTurnNotificationEnabled = false
+            turnNotificationTracker.reset()
+            settingsController?.update(settingsState)
+            return
+        }
+
+        guard turnNotifier.isAvailable else {
+            longTurnNotificationEnabled = false
+            turnNotificationTracker.reset()
+            settingsController?.update(settingsState)
+            return
+        }
+
+        turnNotifier.requestAuthorization { [weak self] granted in
+            let apply: () -> Void = {
+                guard let self, self.notificationAuthRequestGeneration == generation else { return }
+                if granted {
+                    self.longTurnNotificationEnabled = true
+                } else {
+                    self.longTurnNotificationEnabled = false
+                    self.turnNotificationTracker.reset()
+                }
+                self.settingsController?.update(self.settingsState)
+            }
+            if Thread.isMainThread {
+                apply()
+            } else {
+                DispatchQueue.main.async(execute: apply)
+            }
+        }
+    }
+
+    func setLongTurnNotificationThreshold(_ seconds: Int) {
+        longTurnNotificationThresholdSeconds = seconds
         settingsController?.update(settingsState)
     }
 

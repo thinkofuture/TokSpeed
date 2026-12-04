@@ -218,3 +218,17 @@
 /* M2.2 Gemini & LM Studio */
 "LM Studio: recorded generation speed when available, otherwise end to end." = "LM Studio : vitesse de génération enregistrée si disponible, sinon de bout en bout.";
 "Gemini CLI logs do not include response timing. Token usage is tracked in History." = "Les journaux Gemini CLI n’incluent pas la durée des réponses. L’utilisation de jetons est suivie dans l’historique.";
+
+/* M3.4 Long-Turn Notifications */
+"Notify when long turns finish" = "Notifier la fin des tours longs";
+"Long-turn notification threshold" = "Seuil de notification des tours longs";
+"Notify after a turn runs at least this long." = "Notifie lorsqu’un tour dure au moins ce temps.";
+"Install TokSpeed.app to enable notifications." = "Installez TokSpeed.app pour activer les notifications.";
+"%@ finished" = "%@ terminé";
+"Completed in %@ · %@ tok/s" = "Terminé en %@ · %@ tok/s";
+"Completed in %@" = "Terminé en %@";
+"%ds" = "%d s";
+"%dm" = "%d min";
+"%dm %ds" = "%d min %d s";
+"%dh" = "%d h";
+"%dh %dm" = "%d h %d min";

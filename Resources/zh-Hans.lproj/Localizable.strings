@@ -218,3 +218,17 @@
 /* M2.2 Gemini & LM Studio */
 "LM Studio: recorded generation speed when available, otherwise end to end." = "LM Studio：优先使用日志记录的生成速度，否则回退为端到端速度。";
 "Gemini CLI logs do not include response timing. Token usage is tracked in History." = "Gemini CLI 日志不包含响应耗时，仅在历史记录中统计 Token 用量。";
+
+/* M3.4 Long-Turn Notifications */
+"Notify when long turns finish" = "长回合完成时发送通知";
+"Long-turn notification threshold" = "长回合通知阈值";
+"Notify after a turn runs at least this long." = "回合持续达到该时长后在完成时通知。";
+"Install TokSpeed.app to enable notifications." = "请从已安装的 TokSpeed.app 启动以启用通知。";
+"%@ finished" = "%@ 已完成";
+"Completed in %@ · %@ tok/s" = "耗时 %@ · %@ tok/s";
+"Completed in %@" = "耗时 %@";
+"%ds" = "%d 秒";
+"%dm" = "%d 分钟";
+"%dm %ds" = "%d 分 %d 秒";
+"%dh" = "%d 小时";
+"%dh %dm" = "%d 小时 %d 分";
