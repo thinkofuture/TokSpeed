@@ -26,30 +26,39 @@ enum GooseHome {
     }
 
     /// Pure-Foundation desktop bundle check used by `SourceRegistry` `customDetector`
-    /// (zero AppKit imports). Checks `~/Applications` for `Goose.app` or any `.app`
-    /// bundle identifying as `com.block.goose` / `com.electron.goose` with a valid
-    /// executable binary. Never treats `~/.config/goose` or `~/.local/share/goose`
+    /// (zero AppKit imports). Checks Launch Services (`context.applicationURL`) for
+    /// `com.block.goose` and `com.electron.goose` (excluding `.Trash`), and traverses
+    /// `context.applicationDirectories` (`/Applications`, `~/Applications`, or test-injected
+    /// directories) for `Goose.app` or any `.app` bundle matching those bundle IDs with a
+    /// valid executable binary. Never treats `~/.config/goose` or `~/.local/share/goose`
     /// as an installation.
     static func isDesktopAppInstalled(context: InstallDetectionContext) -> Bool {
-        let userApplications = (context.home as NSString).appendingPathComponent("Applications")
-        let gooseAppURL = URL(fileURLWithPath: userApplications).appendingPathComponent("Goose.app")
-        if isValidAppBundle(at: gooseAppURL, context: context) {
-            return true
+        for bundleID in desktopBundleIDs.sorted() {
+            if let url = context.applicationURL(bundleID),
+               isValidAppBundle(at: url, context: context) {
+                return true
+            }
         }
-        guard let entries = try? context.fileManager.contentsOfDirectory(atPath: userApplications) else {
-            return false
-        }
-        for entry in entries where entry.hasSuffix(".app") {
-            let appURL = URL(fileURLWithPath: userApplications).appendingPathComponent(entry)
-            guard !appURL.pathComponents.contains(".Trash"),
-                  let bundle = Bundle(url: appURL),
-                  let bundleID = bundle.bundleIdentifier,
-                  desktopBundleIDs.contains(bundleID),
-                  let execPath = bundle.executableURL?.path,
-                  context.executable(execPath) else {
+        for appDir in context.applicationDirectories {
+            let gooseAppURL = URL(fileURLWithPath: appDir).appendingPathComponent("Goose.app")
+            if isValidAppBundle(at: gooseAppURL, context: context) {
+                return true
+            }
+            guard let entries = try? context.fileManager.contentsOfDirectory(atPath: appDir) else {
                 continue
             }
-            return true
+            for entry in entries where entry.hasSuffix(".app") {
+                let appURL = URL(fileURLWithPath: appDir).appendingPathComponent(entry)
+                guard !appURL.pathComponents.contains(".Trash"),
+                      let bundle = Bundle(url: appURL),
+                      let bundleID = bundle.bundleIdentifier,
+                      desktopBundleIDs.contains(bundleID),
+                      let execPath = bundle.executableURL?.path,
+                      context.executable(execPath) else {
+                    continue
+                }
+                return true
+            }
         }
         return false
     }

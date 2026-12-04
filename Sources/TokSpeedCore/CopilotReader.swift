@@ -857,25 +857,22 @@ final class CopilotUsageCollector: UsageSourceCollector {
                 updatedAt: now
             )
 
-            let committed: (written: Int, ok: Bool)
-            if parsed.buckets.isEmpty {
-                let ok = store.saveUsageCommit([], checkpoint: cp)
-                committed = (0, ok)
-            } else {
-                let written = store.saveUsage(parsed.buckets, checkpoint: cp)
-                if written > 0 {
-                    committed = (written, true)
-                } else {
-                    let landed = store.checkpoint(source: cp.source, location: cp.location)
-                    let ok = landed?.progress == cp.progress &&
-                        landed?.parserVersion == cp.parserVersion &&
-                        landed?.complete == cp.complete
-                    committed = (0, ok)
+            var deletingScopePrefixes: [String] = []
+            if parsed.usedPerCallEvents {
+                deletingScopePrefixes.append("copilot:\(parsed.sessionID):shutdown:")
+                if session.sessionID != parsed.sessionID {
+                    deletingScopePrefixes.append("copilot:\(session.sessionID):shutdown:")
                 }
             }
 
-            if committed.ok {
-                totalWritten += committed.written
+            let result = store.saveUsageCommitCount(
+                parsed.buckets,
+                checkpoint: cp,
+                deletingScopePrefixes: deletingScopePrefixes
+            )
+
+            if result.committed {
+                totalWritten += result.written
             } else {
                 errorCount += 1
                 if firstError == nil {

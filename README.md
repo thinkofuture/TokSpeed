@@ -92,14 +92,14 @@ TokSpeed separates measurement bases strictly and never invents speed numbers wh
 
 | Platform | Data Source (Read-Only Local) | Speed Measurement Basis | Notes |
 | --- | --- | --- | --- |
-| **Claude Code** | Local Claude session JSONL logs | Streaming / End-to-end | Uncapped incremental scanning; usage + speed backfill |
-| **Codex** | Local rollout JSONL logs | Streaming / End-to-end (with TTFT when available) | Deduplicates replayed parent history in fork/sub-agent rollouts while keeping new sub-agent calls; `.jsonl.zst` read once plain `.jsonl` exists |
+| **Claude Code** | Local Claude session JSONL logs | End-to-end | Uncapped incremental scanning; usage + speed backfill |
+| **Codex** | Local rollout JSONL logs | End-to-end (with TTFT when available) | Deduplicates replayed parent history in fork/sub-agent rollouts while keeping new sub-agent calls; `.jsonl.zst` read once plain `.jsonl` exists |
 | **OpenCode** | Local OpenCode SQLite (V1 / V2) | Streaming (V2) / End-to-end fallback | Includes cache read/write tokens |
 | **Antigravity** | Desktop, `agy` CLI & T3 Code ACP SQLite + WAL | Streaming / End-to-end fallback + TTFT | Fingerprints `.db` / `.db-wal` to skip unchanged sessions |
 | **Hermes** | `logs/agent.log` or opt-in `tokspeed-metrics` plugin | End-to-end (log) / Streaming estimate + first-chunk time (plugin) | Works zero-setup via log; plugin installed only on explicit user action |
 | **Cursor** | Opt-in `~/.cursor/hooks.json` + `tokspeed-cursor-hook` | Whole turn (prompt submit to loop stop) | Explicit opt-in only; never silently edits `~/.cursor/hooks.json` |
-| **LM Studio** | `~/.lmstudio/conversations/*.json` | Local inference `tokensPerSecond` + TTFT | Reads local recorded inference metrics; excluded from cloud API cost defaults |
-| **Pi** | `~/.pi/agent/sessions/*.jsonl` | Streaming / End-to-end | Zero-setup read-only session logs; usage + speed backfill |
+| **LM Studio** | `~/.lmstudio/conversations/*.json` | Streaming (with TTFT; E2E fallback) | Reads local recorded inference metrics (`tokensPerSecond` / TTFT); excluded from cloud API cost defaults |
+| **Pi** | `~/.pi/agent/sessions/*/*.jsonl` | End-to-end | Zero-setup read-only session logs; usage + speed backfill |
 | **Qwen Code** | `~/.qwen/` session logs | Streaming / End-to-end | Zero-setup read-only session logs; usage + speed backfill |
 
 ### Token Usage Only — Usage-Only (6 Platforms)
@@ -108,12 +108,14 @@ These tools record reliable local token counts without verifiable per-call timin
 
 | Platform | Data Source (Read-Only Local) | Scope |
 | --- | --- | --- |
-| **Gemini CLI** | `~/.gemini/tmp/*/chats/` session JSON | Input, output, cached, and thoughts/reasoning tokens |
-| **Cline** | VS Code `globalStorage` task logs (`ui_messages.json` / `api_conversation_history.json`) | Per-task token usage with idempotent deduplication |
-| **Roo Code** | VS Code `globalStorage` task logs | Per-task token usage with idempotent deduplication |
-| **Kilo Code** | VS Code `globalStorage` task logs | Per-task token usage with idempotent deduplication |
-| **GitHub Copilot CLI** | Local Copilot CLI session/state logs | Local token usage only |
-| **Goose** | Local Goose session database/logs | Local token usage only |
+| **Gemini CLI** | `~/.gemini/tmp/*/chats/` session `.jsonl` & legacy `session-*.json` | Input, output, cached, and thoughts/reasoning tokens |
+| **Cline** | 9 VS Code-family editors' `globalStorage` task logs (`ui_messages.json`, `task_metadata.json`, `history_item.json`) | Per-call token usage, mid-task model switches, and workspace attribution with idempotent deduplication |
+| **Roo Code** | 9 VS Code-family editors' `globalStorage` task logs (`ui_messages.json`, `task_metadata.json`, `history_item.json`) | Per-call token usage, cache read/write, and workspace attribution with idempotent deduplication |
+| **Kilo Code** | 9 VS Code-family editors' `globalStorage` task logs (`ui_messages.json`, `task_metadata.json`, `history_item.json`) | Per-call token usage, cache read/write, and workspace attribution with idempotent deduplication |
+| **GitHub Copilot CLI** | `~/.copilot/session-state/*/events.jsonl` & `workspace.yaml` | Per-call `assistant.usage` or fallback `session.shutdown` token usage; cache tokens treated as included in input by default |
+| **Goose** | `~/.local/share/goose/sessions/sessions.db` (or `~/Library/Application Support/Block/goose/data/sessions/sessions.db`) + legacy `*.jsonl` | Session-level accumulated token usage (WAL-aware read-only SQLite, deduplicated against legacy JSONL) |
+
+> **Accounting notes:** *Cline / Roo Code / Kilo Code* scan 9 macOS VS Code-family editors (`Code`, `Code - Insiders`, `Cursor`, `Windsurf`, `VSCodium`, `Positron`, `Trae`, `Trae CN`, `Antigravity`) and only read `api_conversation_history.json` as a fallback to extract the `<environment_details>` working directory (never storing prompts or replies). *GitHub Copilot CLI* logs can mix OpenAI-style (cache included in `inputTokens`) and Anthropic-style (cache separate from `inputTokens`) provider payloads; TokSpeed conservatively accounts Copilot cache tokens as included in input (falling back to additive denominator only when `cached > input`) so total tokens are never double-counted, which may slightly understate non-cached input on separate-cache Anthropic payloads.
 
 > **Why Windsurf is not included:** Windsurf Cascade stores conversation history in encrypted `.pb` protobuf files and does not emit plaintext local per-call token or timing logs. Because TokSpeed strictly follows read-only local inspection and never decrypts or reverse-engineers private application stores, Windsurf is intentionally omitted unless plaintext local telemetry becomes available.
 
@@ -125,7 +127,7 @@ These tools record reliable local token counts without verifiable per-call timin
 - **Footer Today's Tokens & Shortcuts**: The panel footer displays a compact clickable **Today's total tokens** summary (jumping straight to **History → Token Usage → Today**), a quick chart/list toggle, and standard macOS shortcuts: **`⌘Y`** for **History**, **`⌘,`** for **Settings**, and **`⌘Q`** for **Quit**.
 - **Menu Bar Idle & Concurrency Options**: By default the menu bar shows only the lightning icon while idle for zero visual noise. Optional settings let you display today's token total while idle or inspect all concurrently active tools in the tooltip.
 - **Pin, Reorder & Inspect**: Click a card to pin or unpin the menu bar source. Drag cards (or use VoiceOver custom actions) to reorder them. Hover for the measurement basis, median speed and, when recorded, token counts and first-token or first-chunk latency.
-- **Dedicated Diagnostics Window**: A scrollable Diagnostics window (in addition to `tokspeed --diagnostics`) shows per-collector status and last scan time, `history.sqlite` path and size, stored speed/usage counts, plus **Reveal Database in Finder**, **Copy Diagnostics**, and **Rescan Now**.
+- **Dedicated Diagnostics Window**: A scrollable Diagnostics window (in addition to `tokspeed --diagnostics`) shows per-collector status and last scan time, `history.sqlite` path and size, stored speed/usage counts, plus **Show Database in Finder**, **Copy Diagnostics**, and **Rescan Now**.
 - **Optional Long-Turn Local Notifications (Off by Default)**: Disabled by default; TokSpeed never requests notification permissions at startup. When explicitly enabled in **Settings**, TokSpeed requests `UNUserNotificationCenter` authorization and sends a local notification (tool name, duration, and speed) when a long turn genuinely completes above your chosen threshold (`30s` / `60s` / `120s` / `300s`), automatically filtering sleep/wake gaps and aborted runs.
 - **Explicit Integrations**: Configure **Launch at login**, show/hide installed tools, reset tool order, and explicitly install/remove the **Cursor hook** and **Hermes plugin** from **Settings → Integrations** without silent config edits.
 

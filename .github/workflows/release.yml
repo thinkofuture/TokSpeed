@@ -57,6 +57,10 @@ jobs:
             else
               DRY_RUN="true"
             fi
+            if [[ "$EVENT_NAME" == "workflow_dispatch" && "$DRY_RUN" == "false" && -z "$INPUT_VERSION" ]]; then
+              echo "Error: workflow_dispatch with dry_run=false requires an explicit 'version' input." >&2
+              exit 1
+            fi
           fi
 
           SEMVER_REGEX='^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
@@ -108,6 +112,10 @@ jobs:
           CERT_PATH="$RUNNER_TEMP/tokspeed-signing-cert.p12"
           KEYCHAIN_PASSWORD="$(uuidgen)"
 
+          # Export keychain path before creation so the always() cleanup step removes it
+          # even if a subsequent security command fails mid-step.
+          echo "CODESIGN_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+
           echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
           chmod 600 "$CERT_PATH"
 
@@ -130,10 +138,7 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN_PATH" ${EXISTING_KEYCHAINS[@]+"${EXISTING_KEYCHAINS[@]}"}
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
 
-          {
-            echo "SIGN_IDENTITY=$MACOS_SIGN_IDENTITY"
-            echo "CODESIGN_KEYCHAIN=$KEYCHAIN_PATH"
-          } >> "$GITHUB_ENV"
+          echo "SIGN_IDENTITY=$MACOS_SIGN_IDENTITY" >> "$GITHUB_ENV"
           echo "signed=true" >> "$GITHUB_OUTPUT"
           echo "Imported Developer ID certificate into temporary keychain."
 
@@ -187,18 +192,32 @@ jobs:
         run: |
           set -euo pipefail
           rm -f "$RUNNER_TEMP/tokspeed-signing-cert.p12"
-          if [[ -n "${CODESIGN_KEYCHAIN:-}" && -f "$CODESIGN_KEYCHAIN" ]]; then
-            security delete-keychain "$CODESIGN_KEYCHAIN" || true
+          TARGET_KEYCHAIN="${CODESIGN_KEYCHAIN:-$RUNNER_TEMP/tokspeed-release.keychain-db}"
+          if [[ -f "$TARGET_KEYCHAIN" ]]; then
+            security delete-keychain "$TARGET_KEYCHAIN" || true
           fi
 
+      - name: Upload dry-run release artifacts
+        if: steps.meta.outputs.dry_run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tokspeed-v${{ steps.meta.outputs.version }}-dry-run
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Publish GitHub Release
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && steps.meta.outputs.dry_run != 'true'
+        if: >-
+          steps.meta.outputs.dry_run != 'true' &&
+          ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+           (github.event_name == 'workflow_dispatch' && inputs.version != ''))
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
           IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
           NOTARIZED: ${{ steps.package.outputs.notarized }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
 
@@ -254,6 +273,9 @@ jobs:
               --title "TokSpeed v${VERSION}"
               --notes-file "$NOTES_FILE"
             )
+            if ! git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+              CREATE_ARGS+=(--target "$TARGET_SHA")
+            fi
             if [[ "$IS_PRERELEASE" == "true" ]]; then
               CREATE_ARGS+=(--prerelease)
             fi

@@ -975,14 +975,93 @@ final class HistoryStore {
         return commit(statements) ? written.value : 0
     }
 
-    /// Same atomic write, with an explicit success result for collector loops.
-    func saveUsageCommit(_ buckets: [UsageBucket], checkpoint: IngestCheckpoint) -> Bool {
-        var statements = usageStatements(buckets, written: UsageWriteCount())
+    /// Atomically deletes any stale rows matching `deletingScopePrefixes` for the
+    /// affected source(s), upserts `buckets`, and advances `checkpoint` in a single
+    /// `BEGIN IMMEDIATE` transaction, returning both commit status and written row count.
+    func saveUsageCommitCount(
+        _ buckets: [UsageBucket],
+        checkpoint: IngestCheckpoint,
+        deletingScopePrefixes: [String] = []
+    ) -> (committed: Bool, written: Int) {
+        let written = UsageWriteCount()
+        var statements: [(OpaquePointer) -> Bool] = []
+        let nonEmptyPrefixes = deletingScopePrefixes.filter { !$0.isEmpty }
+        if !nonEmptyPrefixes.isEmpty {
+            var targetSources = Set(buckets.map(\.source.rawValue))
+            if targetSources.isEmpty, let inferred = SourceMode(rawValue: checkpoint.source) {
+                targetSources.insert(inferred.rawValue)
+            }
+            if !targetSources.isEmpty {
+                statements.append(
+                    contentsOf: deleteScopePrefixStatements(
+                        sources: targetSources.sorted(),
+                        prefixes: nonEmptyPrefixes
+                    )
+                )
+            }
+        }
+        statements.append(contentsOf: usageStatements(buckets, written: written))
         statements.append(saveCheckpointStatement(checkpoint))
-        return commit(statements)
+        let committed = commit(statements)
+        return (committed, committed ? written.value : 0)
+    }
+
+    /// Same atomic write, with an explicit success result for collector loops.
+    func saveUsageCommit(
+        _ buckets: [UsageBucket],
+        checkpoint: IngestCheckpoint,
+        deletingScopePrefixes: [String] = []
+    ) -> Bool {
+        saveUsageCommitCount(
+            buckets,
+            checkpoint: checkpoint,
+            deletingScopePrefixes: deletingScopePrefixes
+        ).committed
     }
 
     private final class UsageWriteCount { var value = 0 }
+
+    private static func sqlLikePrefixPattern(_ prefix: String) -> String {
+        var escaped = ""
+        escaped.reserveCapacity(prefix.count + 4)
+        for ch in prefix {
+            switch ch {
+            case "\\", "%", "_":
+                escaped.append("\\")
+                escaped.append(ch)
+            default:
+                escaped.append(ch)
+            }
+        }
+        escaped.append("%")
+        return escaped
+    }
+
+    private func deleteScopePrefixStatements(
+        sources: [String],
+        prefixes: [String]
+    ) -> [(OpaquePointer) -> Bool] {
+        guard !sources.isEmpty && !prefixes.isEmpty else { return [] }
+        let sql = """
+            DELETE FROM usage_buckets
+            WHERE source = ? AND scope LIKE ? ESCAPE '\\'
+            """
+        return [{ db in
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(statement) }
+            for source in sources {
+                for prefix in prefixes {
+                    sqlite3_reset(statement)
+                    sqlite3_clear_bindings(statement)
+                    let pattern = Self.sqlLikePrefixPattern(prefix)
+                    guard self.bind([.text(source), .text(pattern)], to: statement) &&
+                            sqlite3_step(statement) == SQLITE_DONE else { return false }
+                }
+            }
+            return true
+        }]
+    }
 
     /// Earlier versions encoded Claude scopes with an embedded NUL byte
     /// (`call:<messageID>\0<requestID>`), which SQLite truncated to
@@ -1043,20 +1122,48 @@ final class HistoryStore {
             DELETE FROM usage_buckets
             WHERE source = 'claude' AND scope = ? AND model = ? AND bucket_kind = ? AND bucket_start = ?
             """
+        // Prevent 2x double-counting when a session-level summary (e.g. Goose) switches models
+        // mid-session or later fills in a real model name after initially recording model = ''.
+        let deleteSummaryDifferentModelSQL = """
+            DELETE FROM usage_buckets
+            WHERE source = ? AND scope = ? AND bucket_kind = ? AND bucket_start = ? AND model != ?
+            """
+        // Prevent 2x double-counting when a per-call record (e.g. Cline family) is initially
+        // written with model = '' before sidecar metadata (task_metadata.json) lands on disk.
+        let deleteCallEmptyModelSQL = """
+            DELETE FROM usage_buckets
+            WHERE source = ? AND scope = ? AND model = '' AND bucket_kind = ? AND bucket_start = ?
+            """
         let hasClaude = valid.contains { $0.source == .claude }
+        let hasSummaryWithModel = valid.contains { $0.kind == .summary && !$0.model.isEmpty }
+        let hasCallWithModel = valid.contains { $0.kind == .call && !$0.model.isEmpty }
         let statements: [(OpaquePointer) -> Bool] = [{ db in
             var statement: OpaquePointer?
             guard sqlite3_prepare_v2(db, upsertSQL, -1, &statement, nil) == SQLITE_OK else { return false }
             defer { sqlite3_finalize(statement) }
             var deleteByIDStatement: OpaquePointer?
             var deleteBySlotStatement: OpaquePointer?
+            var deleteSummaryDifferentModelStatement: OpaquePointer?
+            var deleteCallEmptyModelStatement: OpaquePointer?
             defer {
                 if let deleteByIDStatement { sqlite3_finalize(deleteByIDStatement) }
                 if let deleteBySlotStatement { sqlite3_finalize(deleteBySlotStatement) }
+                if let deleteSummaryDifferentModelStatement { sqlite3_finalize(deleteSummaryDifferentModelStatement) }
+                if let deleteCallEmptyModelStatement { sqlite3_finalize(deleteCallEmptyModelStatement) }
             }
             if hasClaude {
                 guard sqlite3_prepare_v2(db, deleteLegacyByIDSQL, -1, &deleteByIDStatement, nil) == SQLITE_OK,
                       sqlite3_prepare_v2(db, deleteLegacyBySlotSQL, -1, &deleteBySlotStatement, nil) == SQLITE_OK else {
+                    return false
+                }
+            }
+            if hasSummaryWithModel {
+                guard sqlite3_prepare_v2(db, deleteSummaryDifferentModelSQL, -1, &deleteSummaryDifferentModelStatement, nil) == SQLITE_OK else {
+                    return false
+                }
+            }
+            if hasCallWithModel {
+                guard sqlite3_prepare_v2(db, deleteCallEmptyModelSQL, -1, &deleteCallEmptyModelStatement, nil) == SQLITE_OK else {
                     return false
                 }
             }
@@ -1082,6 +1189,35 @@ final class HistoryStore {
                         ]
                         guard self.bind(deleteValues, to: deleteByIDStatement) &&
                                 sqlite3_step(deleteByIDStatement) == SQLITE_DONE else { return false }
+                    }
+                }
+                if !bucket.model.isEmpty {
+                    switch bucket.kind {
+                    case .summary:
+                        sqlite3_reset(deleteSummaryDifferentModelStatement)
+                        sqlite3_clear_bindings(deleteSummaryDifferentModelStatement)
+                        let deleteValues: [Bind] = [
+                            .text(bucket.source.rawValue),
+                            .text(bucket.scope),
+                            .text(bucket.kind.rawValue),
+                            .real(bucket.start.timeIntervalSince1970),
+                            .text(bucket.model)
+                        ]
+                        guard self.bind(deleteValues, to: deleteSummaryDifferentModelStatement) &&
+                                sqlite3_step(deleteSummaryDifferentModelStatement) == SQLITE_DONE else { return false }
+                    case .call:
+                        sqlite3_reset(deleteCallEmptyModelStatement)
+                        sqlite3_clear_bindings(deleteCallEmptyModelStatement)
+                        let deleteValues: [Bind] = [
+                            .text(bucket.source.rawValue),
+                            .text(bucket.scope),
+                            .text(bucket.kind.rawValue),
+                            .real(bucket.start.timeIntervalSince1970)
+                        ]
+                        guard self.bind(deleteValues, to: deleteCallEmptyModelStatement) &&
+                                sqlite3_step(deleteCallEmptyModelStatement) == SQLITE_DONE else { return false }
+                    case .day:
+                        break
                     }
                 }
                 sqlite3_reset(statement)

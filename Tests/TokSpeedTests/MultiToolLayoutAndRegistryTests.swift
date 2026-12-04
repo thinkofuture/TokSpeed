@@ -116,9 +116,9 @@ final class MultiToolLayoutAndRegistryTests: XCTestCase {
         XCTAssertEqual(opencodeSummary.reasoningRate ?? -1, 40.0 / 100.0, accuracy: 0.0001)
     }
 
-    // MARK: - 2. CardGridLayout (0...12 items) & SpeedPanelView Multi-Row Geometry
+    // MARK: - 2. CardGridLayout (0...15 items) & SpeedPanelView Multi-Row Geometry
 
-    func testCardGridLayoutRowsColumnsGeometryForZeroThroughTwelve() {
+    func testCardGridLayoutRowsColumnsGeometryForZeroThroughFifteen() {
         let width = PanelStyle.plotWidth // 328pt
         let rowHeight = SpeedPanelView.legendHeight // 52pt
         let xOffset = PanelStyle.inset // 16pt
@@ -136,7 +136,10 @@ final class MultiToolLayoutAndRegistryTests: XCTestCase {
             (9, 2, 5),
             (10, 2, 5),
             (11, 3, 4),
-            (12, 3, 4)
+            (12, 3, 4),
+            (13, 3, 5),
+            (14, 3, 5),
+            (15, 3, 5)
         ]
 
         for spec in expected {
@@ -196,6 +199,14 @@ final class MultiToolLayoutAndRegistryTests: XCTestCase {
         let expectedTwoRowDelta = SpeedPanelView.legendHeight + CardGridLayout.rowSpacing
         XCTAssertEqual(twoRowPanel.frame.height, SpeedPanelView.height + expectedTwoRowDelta, accuracy: 0.001)
         XCTAssertEqual(twoRowPanel.chart.frame.minY, SpeedPanelView.chartY + expectedTwoRowDelta, accuracy: 0.001)
+
+        // 15-platform full 3x5 grid panel geometry check.
+        let fullPanel = SpeedPanelView(sources: ToolOrder.popular, layout: .chart)
+        XCTAssertEqual(fullPanel.cards.count, 15)
+        XCTAssertEqual(fullPanel.cardGrid.rows, 3)
+        XCTAssertEqual(fullPanel.cardGrid.columns, 5)
+        XCTAssertEqual(fullPanel.frame.height, SpeedPanelView.height + 2 * expectedTwoRowDelta, accuracy: 0.001)
+        XCTAssertEqual(fullPanel.chart.frame.minY, SpeedPanelView.chartY + 2 * expectedTwoRowDelta, accuracy: 0.001)
 
         // Resizing a .chart SummaryMenuView keeps icon centered and valueLabel spanning width - 4.
         let card = SummaryMenuView(source: .claude, frame: NSRect(x: 0, y: 0, width: 80, height: 52), layout: .chart)
@@ -336,62 +347,63 @@ final class MultiToolLayoutAndRegistryTests: XCTestCase {
         }
     }
 
-    // MARK: - 4. History Multi-Tool Legend Wrapping & 10-Platform Stacked Tooltip
+    // MARK: - 4. History Multi-Tool Legend Wrapping (10 & 15 Platforms) & Stacked Tooltip
 
     @MainActor
-    func testHistoryLegendTenItemWrappingAndBounds() {
+    func testHistoryLegendFifteenPlatformWrappingAndBounds() {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.accessory)
 
-        let labels = [
-            "Claude Code", "Codex", "OpenCode", "Antigravity", "Hermes",
-            "Cursor", "Gemini CLI", "Kimi Code", "Windsurf", "Aider"
-        ]
-        let items = labels.enumerated().map { idx, label in
+        let items = ToolOrder.popular.map { source in
             HistoryLegendItem(
-                id: "tool-\(idx)",
-                label: label,
-                color: HistoryChartPalette.modelColor(at: idx % HistoryChartPalette.modelColors.count)
+                id: source.rawValue,
+                label: source.label,
+                color: PanelStyle.traceColor(for: source)
             )
         }
+        XCTAssertEqual(items.count, 15)
 
         // Single-row compact case (3 items at 600pt) stays 18pt tall.
         let legend = HistoryLegendView(frame: NSRect(x: 0, y: 0, width: 600, height: 18))
         legend.items = Array(items.prefix(3))
         XCTAssertEqual(legend.intrinsicContentSize.height, HistoryLegendView.rowHeight)
 
-        // 10 items at 520pt must wrap cleanly into multiple rows with zero out-of-bounds or overlap.
-        legend.preferredMaxLayoutWidth = 520
-        legend.items = items
-        let intrinsic = legend.intrinsicContentSize
-        XCTAssertGreaterThan(intrinsic.height, HistoryLegendView.rowHeight, "10 items must wrap onto multiple rows")
-        XCTAssertLessThanOrEqual(intrinsic.width, 520.001)
+        // Verify both 10-item and full 15-platform sets wrap cleanly into multiple rows at 520pt with zero overlap.
+        for subsetCount in [10, 15] {
+            let subset = Array(items.prefix(subsetCount))
+            legend.preferredMaxLayoutWidth = 520
+            legend.items = subset
+            let intrinsic = legend.intrinsicContentSize
+            XCTAssertGreaterThan(intrinsic.height, HistoryLegendView.rowHeight, "\(subsetCount) items must wrap onto multiple rows")
+            XCTAssertLessThanOrEqual(intrinsic.width, 520.001)
 
-        let placed = legend.placedItems(in: 520, height: intrinsic.height)
-        XCTAssertEqual(placed.count, 10)
-        let rowCount = (placed.map(\.row).max() ?? 0) + 1
-        XCTAssertGreaterThanOrEqual(rowCount, 2)
-        for entry in placed {
-            XCTAssertGreaterThanOrEqual(entry.frame.minX, -0.001)
-            XCTAssertLessThanOrEqual(entry.frame.maxX, 520.001)
-            XCTAssertGreaterThanOrEqual(entry.frame.minY, -0.001)
-            XCTAssertLessThanOrEqual(entry.frame.maxY, intrinsic.height + 0.001)
-        }
-        for i in placed.indices {
-            for j in (i + 1)..<placed.count {
-                XCTAssertFalse(placed[i].frame.intersects(placed[j].frame), "Legend items \(i) and \(j) overlap")
+            let placed = legend.placedItems(in: 520, height: intrinsic.height)
+            XCTAssertEqual(placed.count, subsetCount)
+            let rowCount = (placed.map(\.row).max() ?? 0) + 1
+            XCTAssertGreaterThanOrEqual(rowCount, subsetCount == 15 ? 3 : 2)
+            for entry in placed {
+                XCTAssertGreaterThanOrEqual(entry.frame.minX, -0.001)
+                XCTAssertLessThanOrEqual(entry.frame.maxX, 520.001)
+                XCTAssertGreaterThanOrEqual(entry.frame.minY, -0.001)
+                XCTAssertLessThanOrEqual(entry.frame.maxY, intrinsic.height + 0.001)
+            }
+            for i in placed.indices {
+                for j in (i + 1)..<placed.count {
+                    XCTAssertFalse(placed[i].frame.intersects(placed[j].frame), "Legend items \(i) and \(j) overlap at count=\(subsetCount)")
+                }
             }
         }
 
-        // Verify HistoryCardContainerView gives legend enough vertical room when laid out with 10 items.
-        let container = HistoryCardContainerView(frame: NSRect(x: 0, y: 0, width: 720, height: 214))
+        // Verify HistoryCardContainerView gives legend enough vertical room when laid out with all 15 platforms.
+        let container = HistoryCardContainerView(frame: NSRect(x: 0, y: 0, width: 720, height: 240))
         container.titleLabel.stringValue = "Daily token breakdown"
         container.legendView.items = items
         container.layoutSubtreeIfNeeded()
         XCTAssertGreaterThan(container.legendView.frame.height, HistoryLegendView.rowHeight)
 
-        // Verify drawing wrapped legend into a bitmap succeeds cleanly.
-        legend.frame = NSRect(x: 0, y: 0, width: 520, height: intrinsic.height)
+        // Verify drawing wrapped 15-platform legend into a bitmap succeeds cleanly.
+        let finalIntrinsic = legend.intrinsicContentSize
+        legend.frame = NSRect(x: 0, y: 0, width: 520, height: finalIntrinsic.height)
         let bitmap = NSBitmapImageRep(
             bitmapDataPlanes: nil,
             pixelsWide: Int(ceil(legend.bounds.width)),

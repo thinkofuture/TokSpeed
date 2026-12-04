@@ -61,7 +61,9 @@ struct ClineFamilyConfig: Equatable {
         ".cursor/extensions",
         ".windsurf/extensions",
         ".vscode-oss/extensions",
+        ".positron/extensions",
         ".trae/extensions",
+        ".trae-cn/extensions",
         ".antigravity/extensions",
         ".antigravity-ide/extensions"
     ]
@@ -375,7 +377,7 @@ enum ClineFamilyParser {
                 cachedInput = clampedAdd(cacheReads ?? 0, cacheWrites ?? 0)
             }
 
-            guard input > 0 || output > 0 || (cachedInput ?? 0) > 0 else {
+            guard input > 0 || output > 0 else {
                 continue
             }
 
