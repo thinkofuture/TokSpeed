@@ -27,6 +27,9 @@ struct SettingsState: Equatable {
     var versionText: String = ""
     var showIdleTodayTokens: Bool = false
     var showConcurrentActiveCount: Bool = false
+    var longTurnNotificationEnabled: Bool = false
+    var longTurnNotificationThresholdSeconds: Int = TurnNotificationTracker.defaultThresholdSeconds
+    var longTurnNotificationAvailable: Bool = false
 
     init(sources: [SourceMode],
          visibleSources: [SourceMode]? = nil,
@@ -42,7 +45,10 @@ struct SettingsState: Equatable {
          hermesPluginStatus: HermesPluginInstaller.PluginStatus = .notInstalled,
          versionText: String = "",
          showIdleTodayTokens: Bool = false,
-         showConcurrentActiveCount: Bool = false) {
+         showConcurrentActiveCount: Bool = false,
+         longTurnNotificationEnabled: Bool = false,
+         longTurnNotificationThresholdSeconds: Int = TurnNotificationTracker.defaultThresholdSeconds,
+         longTurnNotificationAvailable: Bool = false) {
         self.sources = sources
         self.visibleSources = visibleSources ?? sources.filter { !hiddenSources.contains($0) }
         self.hiddenSources = hiddenSources
@@ -58,6 +64,9 @@ struct SettingsState: Equatable {
         self.versionText = versionText
         self.showIdleTodayTokens = showIdleTodayTokens
         self.showConcurrentActiveCount = showConcurrentActiveCount
+        self.longTurnNotificationEnabled = longTurnNotificationEnabled
+        self.longTurnNotificationThresholdSeconds = longTurnNotificationThresholdSeconds
+        self.longTurnNotificationAvailable = longTurnNotificationAvailable
     }
 }
 
@@ -68,6 +77,8 @@ final class SettingsWindowController: NSWindowController {
     let launchAtLoginCheckbox = NSButton(checkboxWithTitle: L10n.text("Launch at login"), target: nil, action: nil)
     let idleTodayTokensCheckbox = NSButton(checkboxWithTitle: L10n.text("Show today’s tokens when idle"), target: nil, action: nil)
     let concurrentActiveCheckbox = NSButton(checkboxWithTitle: L10n.text("Show indicator for multiple active tools"), target: nil, action: nil)
+    let longTurnNotificationCheckbox = NSButton(checkboxWithTitle: L10n.text("Notify when long turns finish"), target: nil, action: nil)
+    let longTurnThresholdPopup = NSPopUpButton()
     let resetOrderButton = NSButton(title: L10n.text("Reset order"), target: nil, action: nil)
     let cursorStatusLabel = NSTextField(labelWithString: "")
     let cursorActionButton = NSButton(title: L10n.text("Enable"), target: nil, action: nil)
@@ -97,6 +108,8 @@ final class SettingsWindowController: NSWindowController {
     var onLaunchAtLogin: ((Bool) -> Void)?
     var onShowIdleTodayTokens: ((Bool) -> Void)?
     var onShowConcurrentActiveCount: ((Bool) -> Void)?
+    var onLongTurnNotificationToggle: ((Bool) -> Void)?
+    var onLongTurnNotificationThresholdChange: ((Int) -> Void)?
     var onToggleTool: ((SourceMode, Bool) -> Void)?
     var onResetOrder: (() -> Void)?
     var onCursorHookAction: (() -> Void)?
@@ -143,8 +156,26 @@ final class SettingsWindowController: NSWindowController {
         idleTodayTokensCheckbox.action = #selector(toggleIdleTodayTokens(_:))
         concurrentActiveCheckbox.target = self
         concurrentActiveCheckbox.action = #selector(toggleConcurrentActive(_:))
+        longTurnNotificationCheckbox.target = self
+        longTurnNotificationCheckbox.action = #selector(toggleLongTurnNotification(_:))
+        longTurnThresholdPopup.controlSize = .small
+        longTurnThresholdPopup.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        longTurnThresholdPopup.target = self
+        longTurnThresholdPopup.action = #selector(changeLongTurnThreshold(_:))
+        longTurnThresholdPopup.setAccessibilityLabel(L10n.text("Long-turn notification threshold"))
+        longTurnThresholdPopup.setContentHuggingPriority(.required, for: .horizontal)
 
-        let checkboxesColumn = NSStackView(views: [launchAtLoginCheckbox, idleTodayTokensCheckbox, concurrentActiveCheckbox])
+        let notificationRow = NSStackView(views: [longTurnNotificationCheckbox, longTurnThresholdPopup])
+        notificationRow.orientation = .horizontal
+        notificationRow.alignment = .centerY
+        notificationRow.spacing = 8
+
+        let checkboxesColumn = NSStackView(views: [
+            launchAtLoginCheckbox,
+            idleTodayTokensCheckbox,
+            concurrentActiveCheckbox,
+            notificationRow
+        ])
         checkboxesColumn.orientation = .vertical
         checkboxesColumn.alignment = .leading
         checkboxesColumn.spacing = 8
@@ -271,7 +302,12 @@ final class SettingsWindowController: NSWindowController {
 
     func update(_ next: SettingsState) {
         let oldSources = state?.sources
-        guard state != next else { return }
+        if state == next {
+            // Re-sync interactive toggle controls in case an async rejection rolled back a user click.
+            longTurnNotificationCheckbox.state = next.longTurnNotificationEnabled ? .on : .off
+            longTurnThresholdPopup.isEnabled = next.longTurnNotificationAvailable && next.longTurnNotificationEnabled
+            return
+        }
         state = next
 
         sourcePopup.removeAllItems()
@@ -302,6 +338,25 @@ final class SettingsWindowController: NSWindowController {
         idleTodayTokensCheckbox.toolTip = iconOnlyHint
         concurrentActiveCheckbox.state = next.showConcurrentActiveCount ? .on : .off
         concurrentActiveCheckbox.toolTip = iconOnlyHint
+
+        let unavailableNotificationHint = L10n.text("Install TokSpeed.app to enable notifications.")
+        longTurnNotificationCheckbox.state = next.longTurnNotificationEnabled ? .on : .off
+        longTurnNotificationCheckbox.isEnabled = next.longTurnNotificationAvailable
+        longTurnNotificationCheckbox.toolTip = next.longTurnNotificationAvailable ? nil : unavailableNotificationHint
+
+        longTurnThresholdPopup.removeAllItems()
+        let normalizedThreshold = TurnNotificationTracker.normalizedThresholdSeconds(next.longTurnNotificationThresholdSeconds)
+        for seconds in TurnNotificationTracker.supportedThresholdSeconds {
+            longTurnThresholdPopup.addItem(withTitle: TurnNotificationTracker.formatDuration(TimeInterval(seconds)))
+            longTurnThresholdPopup.lastItem?.representedObject = seconds
+        }
+        if let selectedIndex = TurnNotificationTracker.supportedThresholdSeconds.firstIndex(of: normalizedThreshold) {
+            longTurnThresholdPopup.selectItem(at: selectedIndex)
+        }
+        longTurnThresholdPopup.isEnabled = next.longTurnNotificationAvailable && next.longTurnNotificationEnabled
+        longTurnThresholdPopup.toolTip = next.longTurnNotificationAvailable
+            ? L10n.text("Notify after a turn runs at least this long.")
+            : unavailableNotificationHint
 
         if oldSources != next.sources {
             rebuildToolCheckboxes(sources: next.sources)
@@ -445,6 +500,15 @@ final class SettingsWindowController: NSWindowController {
 
     @objc private func toggleConcurrentActive(_ sender: NSButton) {
         onShowConcurrentActiveCount?(sender.state == .on)
+    }
+
+    @objc private func toggleLongTurnNotification(_ sender: NSButton) {
+        onLongTurnNotificationToggle?(sender.state == .on)
+    }
+
+    @objc private func changeLongTurnThreshold(_ sender: NSPopUpButton) {
+        guard let seconds = sender.selectedItem?.representedObject as? Int else { return }
+        onLongTurnNotificationThresholdChange?(seconds)
     }
 
     @objc private func toggleTool(_ sender: NSButton) {
