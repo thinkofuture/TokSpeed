@@ -701,7 +701,7 @@ final class HistoryCardContainerView: HistorySurfaceView {
         if bounds.width > 0 {
             let titleWidth = ceil(titleLabel.fittingSize.width)
             let available = max(140, bounds.width - 28 - titleWidth - 20)
-            if abs(legendView.preferredMaxLayoutWidth - available) > 1 {
+            if abs(legendView.preferredMaxLayoutWidth - available) > 0.5 {
                 legendView.preferredMaxLayoutWidth = available
             }
         }

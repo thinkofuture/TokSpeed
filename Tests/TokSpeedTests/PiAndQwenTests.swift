@@ -494,6 +494,149 @@ final class PiAndQwenTests: XCTestCase {
         XCTAssertEqual(samples[0].basis, .stream)
     }
 
+    func testQwenLegacyDeterministicTimestampNoDriftToolTokensAndEmptyModel() throws {
+        let root = try makeTempDir("tokspeed-qwen-legacy-nodrift")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let legacyFile = root.appendingPathComponent("tmp/proj-a/chats/session-nodrift.json")
+        let noTimeFile = root.appendingPathComponent("tmp/proj-a/chats/session-notime.json")
+        let startTime = ISO8601DateParser.parse("2026-12-01T08:00:00.000Z")!
+
+        // File 1: message missing timestamp falls back to immutable startTime (never lastUpdated / mtime),
+        // optional tool tokens fold into input, and missing model normalizes to "".
+        let initialJSON = """
+        {
+          "sessionId": "legacy-nodrift",
+          "startTime": "2026-12-01T08:00:00.000Z",
+          "lastUpdated": "2026-12-01T08:05:00.000Z",
+          "messages": [
+            {
+              "id": "g-no-ts",
+              "type": "gemini",
+              "model": "qwen3-coder",
+              "tokens": {"input": 300, "tool": 40, "output": 100, "thoughts": 20, "total": 460}
+            },
+            {
+              "id": "g-tool-only",
+              "type": "assistant",
+              "timestamp": "2026-12-01T08:02:00.000Z",
+              "tokens": {"tool": 60, "output": 80}
+            }
+          ]
+        }
+        """
+        try writeUTF8(initialJSON, to: legacyFile)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSince1970: 1_796_112_300)],
+            ofItemAtPath: legacyFile.path
+        )
+
+        // File 2: missing BOTH msg.timestamp and root.startTime (only mutable lastUpdated + file mtime) -> must be skipped safely!
+        let noTimeJSON = """
+        {
+          "sessionId": "legacy-notime",
+          "lastUpdated": "2026-12-01T09:00:00.000Z",
+          "messages": [
+            {
+              "id": "g-skip",
+              "type": "gemini",
+              "model": "qwen3-coder",
+              "tokens": {"input": 500, "output": 100}
+            }
+          ]
+        }
+        """
+        try writeUTF8(noTimeJSON, to: noTimeFile)
+
+        let store = HistoryStore(path: root.appendingPathComponent("history.sqlite").path)
+        let collector = QwenUsageCollector(home: root.path)
+        let now1 = Date(timeIntervalSince1970: 1_796_113_000)
+
+        let r1 = collector.collectWithReport(store: store, now: now1)
+        XCTAssertEqual(r1.usagePhase, .ok)
+        XCTAssertEqual(r1.usageRecordsWritten, 2, "Only messages with deterministic timestamp or startTime should be ingested")
+
+        let buckets1 = store.usageBuckets(query: UsageQuery(sources: [.qwen]))
+        let byScope1 = Dictionary(uniqueKeysWithValues: buckets1.map { ($0.scope, $0) })
+        let noTS = try XCTUnwrap(byScope1["qwen:legacy-nodrift:g-no-ts"])
+        XCTAssertEqual(noTS.start.timeIntervalSince1970, startTime.timeIntervalSince1970, accuracy: 1e-6)
+        XCTAssertEqual(noTS.input, 340) // 300 input + 40 tool
+        XCTAssertTrue(noTS.inputReported)
+        XCTAssertEqual(noTS.output, 120) // 100 output + 20 thoughts
+
+        let toolOnly = try XCTUnwrap(byScope1["qwen:legacy-nodrift:g-tool-only"])
+        XCTAssertEqual(toolOnly.input, 60)
+        XCTAssertTrue(toolOnly.inputReported)
+        XCTAssertEqual(toolOnly.output, 80)
+        XCTAssertEqual(toolOnly.effectiveTotal, 140)
+        XCTAssertEqual(toolOnly.model, "", "Missing model must normalize to empty string")
+        XCTAssertNil(byScope1["qwen:legacy-notime:g-skip"], "Messages lacking both timestamp and startTime must be skipped")
+
+        // Mutate BOTH lastUpdated and file mtime, and append a new message -> rescan must NOT duplicate g-no-ts!
+        let updatedJSON = """
+        {
+          "sessionId": "legacy-nodrift",
+          "startTime": "2026-12-01T08:00:00.000Z",
+          "lastUpdated": "2026-12-01T10:30:00.000Z",
+          "messages": [
+            {
+              "id": "g-no-ts",
+              "type": "gemini",
+              "model": "qwen3-coder",
+              "tokens": {"input": 300, "tool": 40, "output": 100, "thoughts": 20, "total": 460}
+            },
+            {
+              "id": "g-tool-only",
+              "type": "assistant",
+              "timestamp": "2026-12-01T08:02:00.000Z",
+              "tokens": {"tool": 60, "output": 80}
+            },
+            {
+              "id": "g-appended",
+              "type": "gemini",
+              "timestamp": "2026-12-01T10:29:00.000Z",
+              "model": "qwen3-coder",
+              "tokens": {"input": 200, "output": 50}
+            }
+          ]
+        }
+        """
+        try writeUTF8(updatedJSON, to: legacyFile)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSince1970: 1_796_121_000)],
+            ofItemAtPath: legacyFile.path
+        )
+
+        let r2 = collector.collectWithReport(store: store, now: now1.addingTimeInterval(7200))
+        XCTAssertEqual(r2.usagePhase, .ok)
+        XCTAssertEqual(r2.usageRecordsWritten, 1, "Only the newly appended message should be written")
+
+        let buckets2 = store.usageBuckets(query: UsageQuery(sources: [.qwen]))
+        XCTAssertEqual(buckets2.count, 3, "Changing lastUpdated and file mtime must not duplicate legacy messages")
+        let noTSAfter = try XCTUnwrap(buckets2.first { $0.scope == "qwen:legacy-nodrift:g-no-ts" })
+        XCTAssertEqual(noTSAfter.start.timeIntervalSince1970, startTime.timeIntervalSince1970, accuracy: 1e-6)
+    }
+
+    func testPiAuxiliaryDetailsModelFallbackAndEmptyModelNormalization() throws {
+        let piParser = PiSessionParser(path: "/tmp/s1.jsonl")
+        let compactionLine = Data(#"{"type":"compaction","id":"c-details","timestamp":"2026-12-04T10:00:01.000Z","details":{"responseModel":"claude-haiku-4-5","model":"claude-haiku-4","usage":{"input":200,"output":40}}}"#.utf8)
+        let branchLine = Data(#"{"type":"branch_summary","id":"b-details","timestamp":"2026-12-04T10:00:02.000Z","details":{"model":"claude-sonnet-4","usage":{"input":180,"output":30}}}"#.utf8)
+        let missingModelAssistant = Data(#"{"type":"message","id":"a-nomodel","timestamp":"2026-12-04T10:00:03.000Z","message":{"role":"assistant","stopReason":"stop","durationMs":1000,"usage":{"input":100,"output":50}}}"#.utf8)
+        let missingModelAux = Data(#"{"type":"usage","id":"u-nomodel","timestamp":"2026-12-04T10:00:04.000Z","usage":{"input":90,"output":20}}"#.utf8)
+
+        XCTAssertEqual(piParser.parseUsage(compactionLine)?.model, "claude-haiku-4-5")
+        XCTAssertEqual(piParser.parseUsage(branchLine)?.model, "claude-sonnet-4")
+        XCTAssertEqual(piParser.parseUsage(missingModelAssistant)?.model, "")
+        XCTAssertEqual(piParser.parseSpeedHistory(missingModelAssistant)?.model, "")
+        XCTAssertEqual(piParser.parseUsage(missingModelAux)?.model, "")
+
+        let qwenParser = QwenSessionParser(path: "/tmp/q1.jsonl")
+        let qwenUsageNoModel = Data(#"{"type":"assistant","uuid":"qa1","sessionId":"qs","timestamp":"2026-12-04T10:00:05.000Z","usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":50}}"#.utf8)
+        let qwenSpeedNoModel = Data(#"{"type":"system","subtype":"ui_telemetry","uuid":"qt1","sessionId":"qs","timestamp":"2026-12-04T10:00:06.000Z","systemPayload":{"uiEvent":{"event.name":"qwen-code.api_response","response_id":"r1","duration_ms":1000,"generation_ms":800,"input_token_count":100,"output_token_count":50}}}"#.utf8)
+        XCTAssertEqual(qwenParser.parseUsage(qwenUsageNoModel)?.model, "")
+        XCTAssertEqual(qwenParser.parseSpeedHistory(qwenSpeedNoModel)?.model, "")
+    }
+
     // MARK: - 3. SVG Logos, Registry Metadata & Installation Detection
 
     func testPiAndQwenSVGLogosAndRegistryMetadata() throws {

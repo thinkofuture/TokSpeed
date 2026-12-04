@@ -869,10 +869,14 @@ final class DiagnosticsWindowController: NSWindowController, NSWindowDelegate {
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
+        let supportsSpeedBackfill = SourceRegistry.descriptor(for: entry.source)?.makeSpeedBackfiller != nil
         let usageBadge = makePhaseBadge(prefix: L10n.text("Usage"), phase: entry.usagePhase)
-        let speedBadge = makePhaseBadge(prefix: L10n.text("Speed backfill"), phase: entry.speedBackfillPhase)
+        var headerViews: [NSView] = [icon, nameLabel, spacer, usageBadge]
+        if supportsSpeedBackfill {
+            headerViews.append(makePhaseBadge(prefix: L10n.text("Speed backfill"), phase: entry.speedBackfillPhase))
+        }
 
-        let headerRow = NSStackView(views: [icon, nameLabel, spacer, usageBadge, speedBadge])
+        let headerRow = NSStackView(views: headerViews)
         headerRow.orientation = .horizontal
         headerRow.alignment = .centerY
         headerRow.spacing = 10
@@ -901,21 +905,23 @@ final class DiagnosticsWindowController: NSWindowController, NSWindowDelegate {
             ))
         }
 
-        let backfillCheckpoint = checkpointSummary(for: entry.source, speedBackfill: true)
-        let backfillMeta = formatCollectorLine(
-            label: L10n.text("Speed backfill"),
-            lastScan: entry.speedBackfillLastScanAt,
-            written: entry.speedSamplesWrittenLastRun,
-            checkpoint: backfillCheckpoint
-        )
-        rowStack.addArrangedSubview(makeIndentedMetadataLabel(backfillMeta, color: .secondaryLabelColor))
+        if supportsSpeedBackfill {
+            let backfillCheckpoint = checkpointSummary(for: entry.source, speedBackfill: true)
+            let backfillMeta = formatCollectorLine(
+                label: L10n.text("Speed backfill"),
+                lastScan: entry.speedBackfillLastScanAt,
+                written: entry.speedSamplesWrittenLastRun,
+                checkpoint: backfillCheckpoint
+            )
+            rowStack.addArrangedSubview(makeIndentedMetadataLabel(backfillMeta, color: .secondaryLabelColor))
 
-        if let error = entry.speedBackfillLastError, !error.isEmpty {
-            rowStack.addArrangedSubview(makeIndentedMetadataLabel(
-                L10n.text("%@ · %@", L10n.text("Speed backfill"), error),
-                color: .systemRed,
-                wraps: true
-            ))
+            if let error = entry.speedBackfillLastError, !error.isEmpty {
+                rowStack.addArrangedSubview(makeIndentedMetadataLabel(
+                    L10n.text("%@ · %@", L10n.text("Speed backfill"), error),
+                    color: .systemRed,
+                    wraps: true
+                ))
+            }
         }
 
         if let detail = entry.detail, !detail.isEmpty {
@@ -1086,15 +1092,17 @@ final class DiagnosticsWindowController: NSWindowController, NSWindowDelegate {
             if let error = entry.usageLastError, !error.isEmpty {
                 lines.append("  \(L10n.text("Error")): \(error)")
             }
-            let backfillSummary = formatCollectorLine(
-                label: "\(L10n.text("Speed backfill")) [\(Self.phaseLabel(entry.speedBackfillPhase))]",
-                lastScan: entry.speedBackfillLastScanAt,
-                written: entry.speedSamplesWrittenLastRun,
-                checkpoint: checkpointSummary(for: source, speedBackfill: true)
-            )
-            lines.append("  \(backfillSummary)")
-            if let error = entry.speedBackfillLastError, !error.isEmpty {
-                lines.append("  \(L10n.text("Error")): \(error)")
+            if SourceRegistry.descriptor(for: source)?.makeSpeedBackfiller != nil {
+                let backfillSummary = formatCollectorLine(
+                    label: "\(L10n.text("Speed backfill")) [\(Self.phaseLabel(entry.speedBackfillPhase))]",
+                    lastScan: entry.speedBackfillLastScanAt,
+                    written: entry.speedSamplesWrittenLastRun,
+                    checkpoint: checkpointSummary(for: source, speedBackfill: true)
+                )
+                lines.append("  \(backfillSummary)")
+                if let error = entry.speedBackfillLastError, !error.isEmpty {
+                    lines.append("  \(L10n.text("Error")): \(error)")
+                }
             }
             if let detail = entry.detail, !detail.isEmpty {
                 lines.append("  \(detail)")
@@ -1137,7 +1145,12 @@ final class DiagnosticsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private static func overallCollectorColor(_ status: CollectorStatusSnapshot) -> NSColor {
-        let phases = status.sources.values.flatMap { [$0.usagePhase, $0.speedBackfillPhase] }
+        let phases = status.sources.values.flatMap { entry -> [CollectorPhase] in
+            if SourceRegistry.descriptor(for: entry.source)?.makeSpeedBackfiller != nil {
+                return [entry.usagePhase, entry.speedBackfillPhase]
+            }
+            return [entry.usagePhase]
+        }
         if phases.contains(.error) { return .systemRed }
         if phases.contains(.warning) { return .systemOrange }
         if phases.contains(.ok) { return .systemGreen }

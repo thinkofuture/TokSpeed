@@ -643,7 +643,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func applyPanelLayoutChange(in menu: NSMenu? = nil) {
-        let targetMenu = menu ?? (isMenuOpen ? statusItem?.menu : nil)
+        let targetMenu = menu ?? (isMenuOpen ? (activeMenu ?? statusItem?.menu) : nil)
         if let targetMenu, let pItem = panelMenuItem, targetMenu.items.contains(pItem) {
             let panel = SpeedPanelView(sources: toolOrder, layout: panelLayout)
             panel.onHeightChange = { [weak targetMenu, weak pItem] in

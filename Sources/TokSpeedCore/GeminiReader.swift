@@ -5,7 +5,7 @@ import Foundation
 enum GeminiParser {
     static let maxJSONFileBytes = 64 * 1024 * 1024
     static let maxJSONLLineBytes = 4 * 1024 * 1024
-    private static let readChunkBytes = 1 << 20
+    static let defaultReadChunkBytes = 1 << 20
     private static let minEpochSeconds: Double = 946_684_800 // 2000-01-01T00:00:00Z
     private static let maxEpochSeconds: Double = 4_102_444_800 // 2100-01-01T00:00:00Z
 
@@ -89,23 +89,33 @@ enum GeminiParser {
         return files
     }
 
-    static func parseFile(_ file: DiscoveredFile, maxLineBytes: Int = maxJSONLLineBytes) -> ParsedSession? {
+    static func parseFile(
+        _ file: DiscoveredFile,
+        maxLineBytes: Int = maxJSONLLineBytes,
+        maxJSONFileBytes: Int = maxJSONFileBytes,
+        readChunkBytes: Int = defaultReadChunkBytes
+    ) -> ParsedSession? {
         switch file.format {
         case .jsonl:
-            return parseJSONLFile(at: file.path, maxLineBytes: maxLineBytes)
+            return parseJSONLFile(at: file.path, maxLineBytes: maxLineBytes, readChunkBytes: readChunkBytes)
         case .legacyJSON:
-            return parseLegacyJSONFile(at: file.path)
+            return parseLegacyJSONFile(at: file.path, maxBytes: maxJSONFileBytes)
         }
     }
 
     /// Streams a Gemini CLI `.jsonl` session file read-only without loading the
     /// whole file into memory. Lines exceeding `maxLineBytes` (4 MiB default)
     /// are stream-skipped to prevent OOM.
-    static func parseJSONLFile(at path: String, maxLineBytes: Int = maxJSONLLineBytes) -> ParsedSession? {
+    static func parseJSONLFile(
+        at path: String,
+        maxLineBytes: Int = maxJSONLLineBytes,
+        readChunkBytes: Int = defaultReadChunkBytes
+    ) -> ParsedSession? {
         guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else {
             return nil
         }
         defer { try? handle.close() }
+        let chunkSize = max(1, readChunkBytes)
 
         let fallbackID = fallbackSessionID(forPath: path)
         var sessionID = fallbackID
@@ -155,7 +165,7 @@ enum GeminiParser {
 
         do {
             while true {
-                guard let chunk = try handle.read(upToCount: readChunkBytes), !chunk.isEmpty else {
+                guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else {
                     break
                 }
                 var cursor = chunk.startIndex
@@ -172,8 +182,10 @@ enum GeminiParser {
                 }
                 var lineStart = remainder.startIndex
                 while let newline = remainder[lineStart...].firstIndex(of: 0x0A) {
-                    let lineData = Data(remainder[lineStart..<newline])
-                    processLine(lineData)
+                    if newline - lineStart <= maxLineBytes {
+                        let lineData = Data(remainder[lineStart..<newline])
+                        processLine(lineData)
+                    }
                     lineStart = newline + 1
                 }
                 if lineStart > remainder.startIndex {
@@ -294,10 +306,11 @@ enum GeminiParser {
         let model = nonEmptyString(row["model"]) ?? ""
 
         let rawInputOpt = optionalInt64(tokens, "input")
+        let toolTokensOpt = optionalInt64(tokens, "tool")
         let rawInput = max(0, rawInputOpt ?? 0)
-        let toolTokens = max(0, optionalInt64(tokens, "tool") ?? 0)
+        let toolTokens = max(0, toolTokensOpt ?? 0)
         let input = clampedAdd(rawInput, toolTokens)
-        let inputReported = (rawInputOpt != nil)
+        let inputReported = (rawInputOpt != nil || toolTokensOpt != nil)
 
         let cachedInput = optionalInt64(tokens, "cached").map { max(0, $0) }
 
@@ -354,11 +367,12 @@ enum GeminiParser {
             return
         }
 
-        // Keep the earliest token-bearing timestamp and stable non-empty model
+        // Keep the earliest token-bearing timestamp and model strictly immutable
         // so HistoryStore's (source, scope, model, bucket_kind, bucket_start)
-        // conflict key stays deterministic across multi-pass incremental scans.
+        // conflict key never mutates across incremental append rescans and causes
+        // duplicate rows for the same message ID.
         let stableStart = existing.start
-        let stableModel = existing.model.isEmpty ? candidate.model : existing.model
+        let stableModel = existing.model
 
         if candidate.quality >= existing.quality {
             let mergedReasoning = candidate.reasoning > 0
@@ -568,9 +582,15 @@ final class GeminiUsageCollector: UsageSourceCollector {
     private let rootProvider: () -> String
     private let batchLimit: Int
     private let maxLineBytes: Int
+    private let maxJSONFileBytes: Int
+    private let readChunkBytes: Int
     private(set) var filesReadCount = 0
 
-    init(root: String? = nil, batchLimit: Int = 80, maxLineBytes: Int = GeminiParser.maxJSONLLineBytes) {
+    init(root: String? = nil,
+         batchLimit: Int = 80,
+         maxLineBytes: Int = GeminiParser.maxJSONLLineBytes,
+         maxJSONFileBytes: Int = GeminiParser.maxJSONFileBytes,
+         readChunkBytes: Int = GeminiParser.defaultReadChunkBytes) {
         if let root {
             self.rootProvider = { root }
         } else {
@@ -578,14 +598,20 @@ final class GeminiUsageCollector: UsageSourceCollector {
         }
         self.batchLimit = max(1, batchLimit)
         self.maxLineBytes = max(1024, maxLineBytes)
+        self.maxJSONFileBytes = max(1024, maxJSONFileBytes)
+        self.readChunkBytes = max(1, readChunkBytes)
     }
 
     init(rootProvider: @escaping () -> String,
          batchLimit: Int = 80,
-         maxLineBytes: Int = GeminiParser.maxJSONLLineBytes) {
+         maxLineBytes: Int = GeminiParser.maxJSONLLineBytes,
+         maxJSONFileBytes: Int = GeminiParser.maxJSONFileBytes,
+         readChunkBytes: Int = GeminiParser.defaultReadChunkBytes) {
         self.rootProvider = rootProvider
         self.batchLimit = max(1, batchLimit)
         self.maxLineBytes = max(1024, maxLineBytes)
+        self.maxJSONFileBytes = max(1024, maxJSONFileBytes)
+        self.readChunkBytes = max(1, readChunkBytes)
     }
 
     func collect(store: HistoryStore, now: Date) {
@@ -618,10 +644,45 @@ final class GeminiUsageCollector: UsageSourceCollector {
         let batch = Array(pending.prefix(batchLimit))
         var totalWritten = 0
         var errorCount = 0
+        var skippedOversizedCount = 0
         var firstError: String?
 
+        func commitOversizedSkipCheckpoint(for file: GeminiParser.DiscoveredFile, stamp: LocalFileStamp) {
+            let cp = IngestCheckpoint(
+                source: Self.checkpointSource,
+                location: file.path,
+                progress: stamp.fingerprint,
+                parserVersion: Self.parserVersion,
+                complete: true,
+                updatedAt: now
+            )
+            if store.saveUsageCommit([], checkpoint: cp) {
+                skippedOversizedCount += 1
+            } else {
+                errorCount += 1
+                if firstError == nil {
+                    firstError = "Failed to commit skip checkpoint for oversized Gemini CLI session \((file.path as NSString).lastPathComponent)"
+                }
+            }
+        }
+
         for file in batch {
-            guard let parsed = GeminiParser.parseFile(file, maxLineBytes: maxLineBytes) else {
+            if file.format == .legacyJSON && file.stamp.size > off_t(maxJSONFileBytes) {
+                commitOversizedSkipCheckpoint(for: file, stamp: file.stamp)
+                continue
+            }
+            guard let parsed = GeminiParser.parseFile(
+                file,
+                maxLineBytes: maxLineBytes,
+                maxJSONFileBytes: maxJSONFileBytes,
+                readChunkBytes: readChunkBytes
+            ) else {
+                if file.format == .legacyJSON,
+                   let currentStamp = LocalFileStamp(file.path),
+                   currentStamp.size > off_t(maxJSONFileBytes) {
+                    commitOversizedSkipCheckpoint(for: file, stamp: currentStamp)
+                    continue
+                }
                 errorCount += 1
                 if firstError == nil {
                     firstError = "Unable to read Gemini CLI session \((file.path as NSString).lastPathComponent)"
@@ -676,14 +737,18 @@ final class GeminiUsageCollector: UsageSourceCollector {
         } else {
             phase = .warning
         }
-        let detail = pending.count > batch.count
-            ? "Scanned \(batch.count) of \(pending.count) pending Gemini CLI files"
-            : nil
+        var details: [String] = []
+        if skippedOversizedCount > 0 {
+            details.append("Skipped \(skippedOversizedCount) oversized Gemini CLI session\(skippedOversizedCount == 1 ? "" : "s") (> \(Fmt.bytes(Int64(maxJSONFileBytes))))")
+        }
+        if pending.count > batch.count {
+            details.append("Scanned \(batch.count) of \(pending.count) pending Gemini CLI files")
+        }
         return SourceCollectReport(
             usagePhase: phase,
             usageRecordsWritten: totalWritten,
             usageError: firstError,
-            detail: detail
+            detail: details.isEmpty ? nil : details.joined(separator: " · ")
         )
     }
 }

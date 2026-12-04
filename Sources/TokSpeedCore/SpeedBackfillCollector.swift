@@ -8,7 +8,7 @@ private let antigravitySpeedParserVersion = "1"
 private let hermesSpeedParserVersion = "1"
 private let cursorSpeedParserVersion = "1"
 
-private let speedJSONLMaxBytesPerPass: Int64 = 32 * 1024 * 1024
+let speedJSONLMaxBytesPerPass: Int64 = 32 * 1024 * 1024
 
 // MARK: - Shared speed commit & incremental JSONL scanner
 
@@ -33,7 +33,7 @@ private func commitSpeedSamples(_ samples: [SpeedHistorySample],
     return (result.inserted, result.committed)
 }
 
-private struct SpeedJSONLScanResult: Equatable {
+struct SpeedJSONLScanResult: Equatable {
     var samplesWritten: Int = 0
     var didReadFile: Bool = false
     var error: String? = nil
@@ -43,7 +43,7 @@ private struct SpeedJSONLScanResult: Equatable {
 /// tail truncation or live sample caps. Streams 4 MiB chunks and skips single
 /// lines exceeding 4 MiB within a bounded skip budget to prevent OOM.
 @discardableResult
-private func scanSpeedJSONL(
+func scanSpeedJSONL(
     path: String,
     checkpointSource: String,
     store: HistoryStore,
@@ -241,7 +241,7 @@ private func scanSpeedJSONL(
     }
 }
 
-private func phaseForBatch(errorCount: Int, attempts: Int) -> CollectorPhase {
+func phaseForBatch(errorCount: Int, attempts: Int) -> CollectorPhase {
     if errorCount == 0 { return .ok }
     if attempts > 0 && errorCount == attempts { return .error }
     return .warning

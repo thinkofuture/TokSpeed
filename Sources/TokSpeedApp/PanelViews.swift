@@ -98,18 +98,22 @@ final class SummaryMenuView: NSView {
         classicName = layout == .classic ? NSTextField(labelWithString: source.label) : nil
         classicTrend = layout == .classic ? ClassicTrendView(frame: NSRect(x: 158, y: 14, width: 94, height: 24)) : nil
         super.init(frame: frame)
+        let idleColor = PanelStyle.color(active: false)
         icon.frame = NSRect(x: bounds.midX - 9, y: 29, width: 18, height: 18)
         icon.imageScaling = .scaleProportionallyUpOrDown
+        icon.contentTintColor = idleColor
         addSubview(icon)
         valueLabel.frame = NSRect(x: 2, y: 3, width: bounds.width - 4, height: 22)
         valueLabel.font = .monospacedDigitSystemFont(ofSize: 17, weight: .semibold)
         valueLabel.alignment = .center
         valueLabel.lineBreakMode = .byTruncatingTail
+        valueLabel.textColor = idleColor
         valueLabel.setAccessibilityElement(false)
         addSubview(valueLabel)
         if let classicName, let classicTrend {
             classicName.font = .systemFont(ofSize: 13, weight: .medium)
             classicName.lineBreakMode = .byTruncatingTail
+            classicName.textColor = idleColor
             classicName.setAccessibilityElement(false)
             addSubview(classicName)
             addSubview(classicTrend)
