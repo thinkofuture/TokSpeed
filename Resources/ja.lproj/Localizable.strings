@@ -232,3 +232,28 @@
 "%dm %ds" = "%d分 %d秒";
 "%dh" = "%d時間";
 "%dh %dm" = "%d時間 %d分";
+
+/* M3 History Pricing, Export & Projects */
+"Est. API cost" = "API 換算コスト";
+"API equivalent" = "API 換算見積";
+"Unpriced" = "未設定";
+"%@ unpriced" = "未計上 %@";
+"Est. cost" = "推定コスト";
+"Est. API cost: %@" = "API 換算コスト：%@";
+"Priced: %@ / %@" = "計上済み：%@ / %@";
+"Unpriced: %@ (%@)" = "未計上：%@（%@）";
+"Currency: %@ (1 USD = %@ %@)" = "通貨：%@（1 USD = %@ %@）";
+"API-equivalent estimate using offline reference rates. Cached input uses cache-read pricing; unknown or local models are shown as Unpriced." = "オフライン参照単価による API 換算コストの見積りです。キャッシュ入力はキャッシュ読取単価を用い、未知・ローカルモデルは未設定と表示します。";
+"No matching API reference price for this model or local source." = "このモデルまたはローカルソースに一致する API 参照単価がありません。";
+"Pricing config notice: %@" = "単価設定のお知らせ：%@";
+"All projects" = "すべてのプロジェクト";
+"Project" = "プロジェクト";
+"By project" = "プロジェクト別";
+"Unclassified" = "未分類";
+"No project path recorded in local logs." = "ローカルログにプロジェクトパスが記録されていません。";
+"Export" = "書き出す";
+"Export CSV…" = "CSV を書き出す…";
+"Export JSON…" = "JSON を書き出す…";
+"Copy Markdown Summary" = "Markdown サマリーをコピー";
+"Redact project paths (repo name only)" = "プロジェクトパスをマスク（リポジトリ名のみ）";
+"Export failed" = "書き出しに失敗しました";

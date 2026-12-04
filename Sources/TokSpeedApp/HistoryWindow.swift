@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 
 private final class HistoryWindow: NSWindow {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -53,6 +54,15 @@ enum HistoryRange: Int, CaseIterable {
         case .all: return nil
         }
     }
+
+    var exportDateRange: ExportDateRange {
+        switch self {
+        case .today: return .today
+        case .week: return .week
+        case .month: return .month
+        case .all: return .all
+        }
+    }
 }
 
 enum UsageChartMode: Int, CaseIterable {
@@ -72,12 +82,14 @@ enum UsageChartMode: Int, CaseIterable {
 enum UsageSubView: Int, CaseIterable {
     case calls
     case bySource
+    case byProject
     case byDay
 
     var label: String {
         switch self {
         case .calls: return L10n.text("Call details")
         case .bySource: return L10n.text("By tool")
+        case .byProject: return L10n.text("By project")
         case .byDay: return L10n.text("By day")
         }
     }
@@ -135,18 +147,44 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
         let minWidth: CGFloat
         let alignment: NSTextAlignment
         let defaultAscending: Bool
+        let sortable: Bool
+
+        init(id: String,
+             title: String,
+             width: CGFloat,
+             minWidth: CGFloat,
+             alignment: NSTextAlignment,
+             defaultAscending: Bool,
+             sortable: Bool = true) {
+            self.id = id
+            self.title = title
+            self.width = width
+            self.minWidth = minWidth
+            self.alignment = alignment
+            self.defaultAscending = defaultAscending
+            self.sortable = sortable
+        }
     }
 
     private struct UsageLoadPayload {
         let availableSources: Set<SourceMode>
+        let projects: [String]
+        let hasUnclassifiedProjects: Bool
+        let effectiveProjectFilter: UsageProjectFilter
         let models: [String]
         let effectiveModel: String?
         let query: UsageQuery
+        let pricing: PricingCatalog
         let summary: UsageSummary
+        let costSummary: CostEstimateSummary
         let breakdown: [UsageDailySeriesPoint]
         let daily: [UsageDailyPoint]
         let callsPage: HistoryPageResult<UsageBucket>?
         let bySource: [UsageSourceSummary]?
+        let byProject: [UsageProjectSummary]?
+        let costBySource: [String: CostEstimateSummary]
+        let costByProject: [String: CostEstimateSummary]
+        let costByDay: [String: CostEstimateSummary]
         let range: HistoryRange
         let chartMode: UsageChartMode
         let subView: UsageSubView
@@ -166,13 +204,18 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
         let subView: SpeedSubView
     }
 
+    static let exportRedactProjectPathsDefaultsKey = "exportRedactProjectPaths"
+
     private static let pageSize = 200
     private static let cellIdentifier = NSUserInterfaceItemIdentifier("HistoryTableCell")
 
     let store: HistoryStore
     let pageControl: NSSegmentedControl
     let rangeControl: NSSegmentedControl
+    let exportButton = NSPopUpButton(frame: .zero, pullsDown: true)
+    let exportStatusLabel = NSTextField(labelWithString: "")
     let toolPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    let projectPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     let modelPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     let basisPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     let usageChartModeControl: NSSegmentedControl
@@ -180,7 +223,7 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
     let usageSubViewControl: NSSegmentedControl
     let speedSubViewControl: NSSegmentedControl
 
-    let kpiStrip = HistoryKPIStripView(count: 4)
+    let kpiStrip = HistoryKPIStripView(count: 5)
     let basisSummaryView = HistoryBasisSummaryView()
     let chartContainer = HistoryCardContainerView()
     let usageBarChart = UsageStackedBarChartView()
@@ -194,25 +237,45 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
     let loadingIndicator = NSProgressIndicator()
     let loadingLabel = NSTextField(labelWithString: L10n.text("Loading…"))
 
+    /// Injectable hooks so tests can verify CSV/JSON/Markdown exports without modal panels or touching the system clipboard.
+    var saveExportFile: ((_ suggestedName: String, _ contentTypeExtension: String, _ data: Data) -> Void)?
+    var copyExportText: ((String) -> Void)?
+
     private let tableContainer = HistorySurfaceView()
     private let usageScrollView = NSScrollView(frame: .zero)
     private let speedScrollView = NSScrollView(frame: .zero)
     private let emptyTableLabel = NSTextField(labelWithString: "")
 
     private let installedSourcesProvider: (() -> Set<SourceMode>)?
+    private let pricingCatalogProvider: () -> PricingCatalog
+    private let defaults: UserDefaults
+    private weak var redactProjectPathsMenuItem: NSMenuItem?
+    private var exportStatusHideWorkItem: DispatchWorkItem?
+
     private(set) var displayedTools: [SourceMode]
+    private(set) var displayedProjects: [String] = []
+    private(set) var hasUnclassifiedProjects = false
     private(set) var usageSummary: UsageSummary = .empty
+    private(set) var usageCostSummary: CostEstimateSummary = .empty
+    private(set) var activePricingCatalog: PricingCatalog = PricingCatalog()
     private(set) var speedSummary: SpeedHistorySummary = .empty
     private(set) var usageHasMore = false
     private(set) var speedHasMore = false
     private(set) var isLoading = false
     private(set) var isLoadingMore = false
+    private(set) var isExporting = false
     private(set) var reloadCount = 0
 
     // Active table backing datasets.
     private var usageCallRows: [UsageBucket] = []
     private var usageSourceRows: [UsageSourceSummary] = []
+    private var usageProjectRows: [UsageProjectSummary] = []
     private var usageDayRows: [UsageDailyPoint] = []
+    private var usageSourceCosts: [String: CostEstimateSummary] = [:]
+    private var usageProjectCosts: [String: CostEstimateSummary] = [:]
+    private var usageDayCosts: [String: CostEstimateSummary] = [:]
+    private var callProjectDisplayLabels: [String: String] = [:]
+    private var projectRowDisplayLabels: [String: String] = [:]
 
     private var speedComparisonRows: [SpeedComparisonRow] = []
     private var speedSampleRows: [SpeedHistorySample] = []
@@ -227,6 +290,7 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
     // Per-subview sort state.
     private var usageCallSort = UsageSort(column: .time, direction: .descending)
     private var usageSourceSort: (column: String, ascending: Bool) = ("total", false)
+    private var usageProjectSort: (column: String, ascending: Bool) = ("total", false)
     private var usageDaySort: (column: String, ascending: Bool) = ("date", false)
 
     private var speedComparisonSort = SpeedComparisonSort(column: .median, direction: .descending)
@@ -255,8 +319,34 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
         return displayedTools[index]
     }
 
+    var selectedProjectFilter: UsageProjectFilter {
+        let index = projectPopup.indexOfSelectedItem
+        guard index > 0 else { return .all }
+        let projectIndex = index - 1
+        if displayedProjects.indices.contains(projectIndex) {
+            return .project(displayedProjects[projectIndex])
+        }
+        if hasUnclassifiedProjects && projectIndex == displayedProjects.count {
+            return .unclassified
+        }
+        return .all
+    }
+
     var selectedModel: String? {
         modelPopup.indexOfSelectedItem > 0 ? modelPopup.titleOfSelectedItem : nil
+    }
+
+    var exportRedactProjectPaths: Bool {
+        get {
+            if defaults.object(forKey: Self.exportRedactProjectPathsDefaultsKey) == nil {
+                return true
+            }
+            return defaults.bool(forKey: Self.exportRedactProjectPathsDefaultsKey)
+        }
+        set {
+            defaults.set(newValue, forKey: Self.exportRedactProjectPathsDefaultsKey)
+            redactProjectPathsMenuItem?.state = newValue ? .on : .off
+        }
     }
 
     var selectedUsageChartMode: UsageChartMode {
@@ -308,10 +398,55 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
         return formatter
     }()
 
+    private static let costFormatterLock = NSLock()
+    private static let exactCostFormatter: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = true
+        formatter.minimumFractionDigits = 2
+        formatter.roundingMode = .halfUp
+        return formatter
+    }()
+
+    private static let exchangeRateFormatter: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = false
+        formatter.minimumFractionDigits = 2
+        formatter.maximumFractionDigits = 4
+        formatter.roundingMode = .halfUp
+        return formatter
+    }()
+
+    private static func formatExactCost(usd: Double, pricing: PricingCatalog) -> String {
+        guard usd.isFinite, usd >= 0 else { return "—" }
+        let converted = usd * pricing.exchangeRate
+        guard converted.isFinite, converted >= 0 else { return "—" }
+        costFormatterLock.lock()
+        defer { costFormatterLock.unlock() }
+        exactCostFormatter.locale = Locale(identifier: L10n.language)
+        exactCostFormatter.maximumFractionDigits = (converted > 0 && converted < 1.0) ? 4 : 2
+        let text = exactCostFormatter.string(from: NSNumber(value: converted))
+            ?? String(format: "%.2f", converted)
+        return pricing.currency.symbol + text
+    }
+
+    private static func formatExchangeRate(_ rate: Double) -> String {
+        guard rate.isFinite, rate > 0 else { return "—" }
+        costFormatterLock.lock()
+        defer { costFormatterLock.unlock() }
+        exchangeRateFormatter.locale = Locale(identifier: L10n.language)
+        return exchangeRateFormatter.string(from: NSNumber(value: rate)) ?? String(format: "%.2f", rate)
+    }
+
     init(store: HistoryStore = HistoryStore(),
-         installedSourcesProvider: (() -> Set<SourceMode>)? = nil) {
+         installedSourcesProvider: (() -> Set<SourceMode>)? = nil,
+         pricingCatalogProvider: @escaping () -> PricingCatalog = { PricingCatalog.load() },
+         defaults: UserDefaults = .standard) {
         self.store = store
         self.installedSourcesProvider = installedSourcesProvider
+        self.pricingCatalogProvider = pricingCatalogProvider
+        self.defaults = defaults
         if let provider = installedSourcesProvider {
             let installed = provider()
             self.displayedTools = SourceMode.allTools.filter { installed.contains($0) }
@@ -332,11 +467,11 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
         self.speedSubViewControl = NSSegmentedControl(labels: SpeedSubView.allCases.map(\.label),
                                                       trackingMode: .selectOne, target: nil, action: nil)
 
-        let window = HistoryWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 680),
+        let window = HistoryWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 700),
             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = L10n.text("History")
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 760, height: 560)
+        window.minSize = NSSize(width: 820, height: 580)
         super.init(window: window)
         window.delegate = self
         buildUI()
@@ -346,6 +481,7 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
     required init?(coder: NSCoder) { nil }
 
     deinit {
+        exportStatusHideWorkItem?.cancel()
         for observer in scrollObservers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -395,18 +531,27 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
         speedSubViewControl.action = #selector(speedSubViewChanged(_:))
 
         populateToolPopup(tools: displayedTools, selected: nil)
+        populateProjectPopup(projects: [], hasUnclassified: false, selected: .all)
         modelPopup.addItem(withTitle: L10n.text("All models"))
         basisPopup.addItems(withTitles: BasisFilter.allCases.map(\.label))
 
-        for popup in [toolPopup, modelPopup, basisPopup] {
+        for popup in [toolPopup, projectPopup, modelPopup, basisPopup] {
             popup.controlSize = .small
             popup.font = .systemFont(ofSize: 11.5)
             popup.target = self
             popup.action = #selector(filterChanged(_:))
         }
         toolPopup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        projectPopup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         modelPopup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         basisPopup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        configureExportButton()
+
+        exportStatusLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        exportStatusLabel.textColor = .secondaryLabelColor
+        exportStatusLabel.isHidden = true
+        exportStatusLabel.setContentHuggingPriority(.required, for: .horizontal)
 
         loadingIndicator.style = .spinning
         loadingIndicator.controlSize = .small
@@ -490,13 +635,13 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
         loadingStack.alignment = .centerY
         loadingStack.spacing = 4
 
-        let topNavRow = NSStackView(views: [pageControl, loadingStack, NSView(), rangeControl])
+        let topNavRow = NSStackView(views: [pageControl, loadingStack, NSView(), exportStatusLabel, rangeControl, exportButton])
         topNavRow.orientation = .horizontal
         topNavRow.alignment = .centerY
         topNavRow.spacing = 10
 
         // Row 2: Compact filters & chart controls
-        let filterRow = NSStackView(views: [toolPopup, modelPopup, basisPopup, NSView(), usageChartModeControl, speedMetricControl])
+        let filterRow = NSStackView(views: [toolPopup, projectPopup, modelPopup, basisPopup, NSView(), usageChartModeControl, speedMetricControl])
         filterRow.orientation = .horizontal
         filterRow.alignment = .centerY
         filterRow.spacing = 8
@@ -526,10 +671,12 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
             root.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
             root.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -14),
 
-            toolPopup.widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
-            toolPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 168),
-            modelPopup.widthAnchor.constraint(greaterThanOrEqualToConstant: 136),
-            modelPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 230),
+            toolPopup.widthAnchor.constraint(greaterThanOrEqualToConstant: 108),
+            toolPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 156),
+            projectPopup.widthAnchor.constraint(greaterThanOrEqualToConstant: 116),
+            projectPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 184),
+            modelPopup.widthAnchor.constraint(greaterThanOrEqualToConstant: 126),
+            modelPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 212),
             basisPopup.widthAnchor.constraint(greaterThanOrEqualToConstant: 116),
             basisPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 156),
 
@@ -540,10 +687,61 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
         syncVisibilityForCurrentSelection()
     }
 
+    private func configureExportButton() {
+        exportButton.pullsDown = true
+        exportButton.bezelStyle = .rounded
+        exportButton.controlSize = .regular
+        exportButton.font = .systemFont(ofSize: 12)
+        exportButton.imagePosition = .imageLeading
+        exportButton.autoenablesItems = false
+        exportButton.toolTip = L10n.text("Export")
+        exportButton.setAccessibilityLabel(L10n.text("Export"))
+        exportButton.setContentHuggingPriority(.required, for: .horizontal)
+        exportButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let menu = NSMenu(title: L10n.text("Export"))
+        menu.autoenablesItems = false
+
+        let titleItem = NSMenuItem(title: L10n.text("Export"), action: nil, keyEquivalent: "")
+        if let symbol = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: L10n.text("Export")) {
+            let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+            let configured = symbol.withSymbolConfiguration(config) ?? symbol
+            configured.isTemplate = true
+            titleItem.image = configured
+        }
+        menu.addItem(titleItem)
+
+        let csvItem = NSMenuItem(title: L10n.text("Export CSV…"), action: #selector(exportCSVClicked(_:)), keyEquivalent: "")
+        csvItem.target = self
+        menu.addItem(csvItem)
+
+        let jsonItem = NSMenuItem(title: L10n.text("Export JSON…"), action: #selector(exportJSONClicked(_:)), keyEquivalent: "")
+        jsonItem.target = self
+        menu.addItem(jsonItem)
+
+        let markdownItem = NSMenuItem(title: L10n.text("Copy Markdown Summary"), action: #selector(copyMarkdownClicked(_:)), keyEquivalent: "")
+        markdownItem.target = self
+        menu.addItem(markdownItem)
+
+        menu.addItem(.separator())
+
+        let redactItem = NSMenuItem(
+            title: L10n.text("Redact project paths (repo name only)"),
+            action: #selector(toggleRedactProjectPaths(_:)),
+            keyEquivalent: ""
+        )
+        redactItem.target = self
+        redactItem.state = exportRedactProjectPaths ? .on : .off
+        menu.addItem(redactItem)
+        self.redactProjectPathsMenuItem = redactItem
+
+        exportButton.menu = menu
+    }
+
     private func configureTableView(_ tableView: NSTableView) {
         tableView.style = .plain
         tableView.rowHeight = 25
-        tableView.intercellSpacing = NSSize(width: 8, height: 2)
+        tableView.intercellSpacing = NSSize(width: 6, height: 2)
         tableView.headerView = NSTableHeaderView()
         tableView.usesAlternatingRowBackgroundColors = true
         tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
@@ -614,8 +812,13 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
                 }
             }
         }
-        if resetModel, modelPopup.numberOfItems > 0 {
-            modelPopup.selectItem(at: 0)
+        if resetModel {
+            if modelPopup.numberOfItems > 0 {
+                modelPopup.selectItem(at: 0)
+            }
+            if projectPopup.numberOfItems > 0 {
+                projectPopup.selectItem(at: 0)
+            }
         }
         reload()
     }
@@ -655,6 +858,42 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
         speedSubViewChanged(speedSubViewControl)
     }
 
+    func selectProjectFilter(_ filter: UsageProjectFilter) {
+        switch filter {
+        case .all:
+            if projectPopup.numberOfItems > 0 {
+                projectPopup.selectItem(at: 0)
+            }
+        case .project(let raw):
+            let normalized = ProjectPathNormalizer.normalize(raw) ?? raw
+            if let index = displayedProjects.firstIndex(of: normalized) {
+                projectPopup.selectItem(at: index + 1)
+            } else {
+                let expanded = displayedProjects + [normalized]
+                applyProjects(expanded, hasUnclassified: hasUnclassifiedProjects, selected: .project(normalized))
+            }
+        case .unclassified:
+            if hasUnclassifiedProjects {
+                projectPopup.selectItem(at: displayedProjects.count + 1)
+            } else {
+                applyProjects(displayedProjects, hasUnclassified: true, selected: .unclassified)
+            }
+        }
+        reload()
+    }
+
+    func triggerExportCSV(completion: (() -> Void)? = nil) {
+        performExport(.csv, completion: completion)
+    }
+
+    func triggerExportJSON(completion: (() -> Void)? = nil) {
+        performExport(.json, completion: completion)
+    }
+
+    func triggerCopyMarkdownSummary(completion: (() -> Void)? = nil) {
+        performExport(.markdown, completion: completion)
+    }
+
     // MARK: - Actions
 
     @objc private func pageChanged(_ sender: Any?) {
@@ -689,6 +928,212 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
         loadMore()
     }
 
+    @objc private func exportCSVClicked(_ sender: Any?) {
+        triggerExportCSV()
+    }
+
+    @objc private func exportJSONClicked(_ sender: Any?) {
+        triggerExportJSON()
+    }
+
+    @objc private func copyMarkdownClicked(_ sender: Any?) {
+        triggerCopyMarkdownSummary()
+    }
+
+    @objc private func toggleRedactProjectPaths(_ sender: Any?) {
+        exportRedactProjectPaths = !exportRedactProjectPaths
+    }
+
+    // MARK: - Export
+
+    private enum ExportActionKind {
+        case csv
+        case json
+        case markdown
+    }
+
+    private enum ExportOutcome {
+        case file(suggestedName: String, ext: String, data: Data)
+        case markdown(String)
+        case failure(Error)
+    }
+
+    private func performExport(_ kind: ExportActionKind, completion: (() -> Void)? = nil) {
+        let page = selectedPage
+        let range = selectedRange
+        let exportRange = range.exportDateRange
+        let sources: Set<SourceMode>? = selectedSource.map { [$0] }
+        let model = selectedModel
+        let projectFilter = selectedProjectFilter
+        let basis = selectedBasisFilter.bases
+        let from = range.from()
+        let redact = exportRedactProjectPaths
+        let pricingProvider = self.pricingCatalogProvider
+        let pageSlug = page == .usage ? "usage" : "speed"
+
+        isExporting = true
+        store.readAsync({ store -> ExportOutcome in
+            let options = HistoryExportOptions(redactProjectPaths: redact)
+            let usageQuery = UsageQuery(
+                sources: sources,
+                from: from,
+                to: nil,
+                model: model,
+                projectFilter: projectFilter
+            )
+            let speedQuery = SpeedHistoryQuery(
+                sources: sources,
+                from: from,
+                to: nil,
+                model: model,
+                basis: basis
+            )
+
+            switch kind {
+            case .csv:
+                let csv: String
+                if page == .usage {
+                    let pricing = pricingProvider()
+                    csv = HistoryExporter.exportUsageCSV(store: store, query: usageQuery, pricing: pricing, options: options)
+                } else {
+                    csv = HistoryExporter.exportSpeedCSV(store: store, query: speedQuery, options: options)
+                }
+                return .file(
+                    suggestedName: "tokspeed-\(pageSlug)-\(exportRange.cliName).csv",
+                    ext: "csv",
+                    data: Data(csv.utf8)
+                )
+
+            case .json:
+                do {
+                    let data: Data
+                    if page == .usage {
+                        let pricing = pricingProvider()
+                        data = try HistoryExporter.exportUsageJSON(
+                            store: store,
+                            query: usageQuery,
+                            range: exportRange,
+                            pricing: pricing,
+                            options: options,
+                            includeRecords: true
+                        )
+                    } else {
+                        data = try HistoryExporter.exportSpeedJSON(
+                            store: store,
+                            query: speedQuery,
+                            range: exportRange,
+                            options: options,
+                            includeSamples: true
+                        )
+                    }
+                    return .file(
+                        suggestedName: "tokspeed-\(pageSlug)-\(exportRange.cliName).json",
+                        ext: "json",
+                        data: data
+                    )
+                } catch {
+                    return .failure(error)
+                }
+
+            case .markdown:
+                let text: String
+                if page == .usage {
+                    let pricing = pricingProvider()
+                    text = HistoryExporter.exportUsageMarkdown(
+                        store: store,
+                        query: usageQuery,
+                        range: exportRange,
+                        pricing: pricing,
+                        options: options
+                    )
+                } else {
+                    text = HistoryExporter.exportSpeedMarkdown(
+                        store: store,
+                        query: speedQuery,
+                        range: exportRange,
+                        options: options
+                    )
+                }
+                return .markdown(text)
+            }
+        }, completion: { [weak self] outcome in
+            guard let self else {
+                completion?()
+                return
+            }
+            self.isExporting = false
+            switch outcome {
+            case .file(let suggestedName, let ext, let data):
+                if let handler = self.saveExportFile {
+                    handler(suggestedName, ext, data)
+                } else {
+                    self.presentSavePanel(suggestedName: suggestedName, contentTypeExtension: ext, data: data)
+                }
+            case .markdown(let text):
+                if let handler = self.copyExportText {
+                    handler(text)
+                } else {
+                    let pasteboard = NSPasteboard.general
+                    pasteboard.clearContents()
+                    pasteboard.setString(text, forType: .string)
+                }
+                self.flashExportStatus(L10n.text("Copied"))
+            case .failure(let error):
+                self.presentExportError(error)
+            }
+            completion?()
+        })
+    }
+
+    private func presentSavePanel(suggestedName: String, contentTypeExtension: String, data: Data) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = suggestedName
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        if let contentType = UTType(filenameExtension: contentTypeExtension) {
+            panel.allowedContentTypes = [contentType]
+        }
+
+        let handleResponse: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                try data.write(to: url, options: .atomic)
+            } catch {
+                self?.presentExportError(error)
+            }
+        }
+
+        if let window = self.window {
+            panel.beginSheetModal(for: window, completionHandler: handleResponse)
+        } else {
+            panel.begin(completionHandler: handleResponse)
+        }
+    }
+
+    private func presentExportError(_ error: Error) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L10n.text("Export failed")
+        alert.informativeText = error.localizedDescription
+        alert.addButton(withTitle: L10n.text("OK"))
+        if let window = self.window {
+            alert.beginSheetModal(for: window, completionHandler: nil)
+        } else {
+            alert.runModal()
+        }
+    }
+
+    private func flashExportStatus(_ text: String) {
+        exportStatusHideWorkItem?.cancel()
+        exportStatusLabel.stringValue = text
+        exportStatusLabel.isHidden = false
+        let work = DispatchWorkItem { [weak self] in
+            self?.exportStatusLabel.isHidden = true
+        }
+        exportStatusHideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
+    }
+
     // MARK: - Async Reload & Pagination
 
     func reload() {
@@ -699,6 +1144,7 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
         let range = selectedRange
         let currentSource = selectedSource
         let sources: Set<SourceMode>? = currentSource.map { [$0] }
+        let requestedProjectFilter = self.selectedProjectFilter
         let selectedModel = self.selectedModel
         let from = range.from()
         let basisFilter = selectedBasisFilter
@@ -708,6 +1154,7 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
         let currentUsageCallSort = usageCallSort
         let currentSpeedCompSort = speedComparisonSort
         let currentSpeedSampleSort = speedSampleSort
+        let pricingProvider = self.pricingCatalogProvider
 
         let generation = nextReloadGeneration()
         setLoadingState(true)
@@ -721,10 +1168,60 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
         if page == .usage {
             store.readAsync(isCancelled: isCancelled, { store -> UsageLoadPayload in
                 let available = store.availableSources().all
-                let models = store.distinctUsageModels(sources: sources, from: from)
+                let pricing = pricingProvider()
+
+                let allProjectsInRange = store.distinctUsageProjects(sources: sources, from: from, to: nil, model: nil)
+                let provisionalProjectFilter: UsageProjectFilter
+                switch requestedProjectFilter {
+                case .all:
+                    provisionalProjectFilter = .all
+                case .project(let path):
+                    provisionalProjectFilter = allProjectsInRange.projects.contains(path) ? .project(path) : .all
+                case .unclassified:
+                    provisionalProjectFilter = allProjectsInRange.hasUnclassified ? .unclassified : .all
+                }
+
+                let models = store.distinctUsageModels(
+                    sources: sources,
+                    from: from,
+                    to: nil,
+                    projectFilter: provisionalProjectFilter
+                )
                 let effectiveModel = selectedModel.flatMap { models.contains($0) ? $0 : nil }
-                let query = UsageQuery(sources: sources, from: from, to: nil, model: effectiveModel)
+
+                let projectsResult: (projects: [String], hasUnclassified: Bool)
+                if let effectiveModel {
+                    projectsResult = store.distinctUsageProjects(
+                        sources: sources,
+                        from: from,
+                        to: nil,
+                        model: effectiveModel
+                    )
+                } else {
+                    projectsResult = allProjectsInRange
+                }
+
+                let effectiveProjectFilter: UsageProjectFilter
+                switch provisionalProjectFilter {
+                case .all:
+                    effectiveProjectFilter = .all
+                case .project(let path):
+                    effectiveProjectFilter = projectsResult.projects.contains(path) ? .project(path) : .all
+                case .unclassified:
+                    effectiveProjectFilter = projectsResult.hasUnclassified ? .unclassified : .all
+                }
+
+                let query = UsageQuery(
+                    sources: sources,
+                    from: from,
+                    to: nil,
+                    model: effectiveModel,
+                    projectFilter: effectiveProjectFilter
+                )
                 let summary = store.usageSummary(query: query)
+                let costSummary = pricing.summarize(
+                    costGroups: store.usageCostGroups(query: query, groupBy: .none)
+                )
 
                 let breakdown: [UsageDailySeriesPoint]
                 let daily: [UsageDailyPoint]
@@ -742,29 +1239,67 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
 
                 let callsPage: HistoryPageResult<UsageBucket>?
                 let bySource: [UsageSourceSummary]?
+                let byProject: [UsageProjectSummary]?
+                let costBySource: [String: CostEstimateSummary]
+                let costByProject: [String: CostEstimateSummary]
+                let costByDay: [String: CostEstimateSummary]
                 switch usageSubView {
                 case .calls:
                     callsPage = store.usagePage(query: query, sort: currentUsageCallSort,
                                                 page: HistoryPageRequest(limit: Self.pageSize, offset: 0))
                     bySource = nil
+                    byProject = nil
+                    costBySource = [:]
+                    costByProject = [:]
+                    costByDay = [:]
                 case .bySource:
                     callsPage = nil
                     bySource = store.usageBySource(query: query)
+                    byProject = nil
+                    costBySource = pricing.summarizeByGroup(
+                        costGroups: store.usageCostGroups(query: query, groupBy: .source)
+                    )
+                    costByProject = [:]
+                    costByDay = [:]
+                case .byProject:
+                    callsPage = nil
+                    bySource = nil
+                    byProject = store.usageByProject(query: query)
+                    costBySource = [:]
+                    costByProject = pricing.summarizeByGroup(
+                        costGroups: store.usageCostGroups(query: query, groupBy: .project)
+                    )
+                    costByDay = [:]
                 case .byDay:
                     callsPage = nil
                     bySource = nil
+                    byProject = nil
+                    costBySource = [:]
+                    costByProject = [:]
+                    costByDay = pricing.summarizeByGroup(
+                        costGroups: store.usageCostGroups(query: query, groupBy: .day)
+                    )
                 }
 
                 return UsageLoadPayload(
                     availableSources: available,
+                    projects: projectsResult.projects,
+                    hasUnclassifiedProjects: projectsResult.hasUnclassified,
+                    effectiveProjectFilter: effectiveProjectFilter,
                     models: models,
                     effectiveModel: effectiveModel,
                     query: query,
+                    pricing: pricing,
                     summary: summary,
+                    costSummary: costSummary,
                     breakdown: breakdown,
                     daily: daily,
                     callsPage: callsPage,
                     bySource: bySource,
+                    byProject: byProject,
+                    costBySource: costBySource,
+                    costByProject: costByProject,
+                    costByDay: costByDay,
                     range: range,
                     chartMode: chartMode,
                     subView: usageSubView
@@ -773,6 +1308,11 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
                 guard let self, self.currentReloadGeneration() == generation else { return }
                 self.setLoadingState(false)
                 self.refreshDisplayedTools(availableInStore: payload.availableSources, keeping: currentSource)
+                self.applyProjects(
+                    payload.projects,
+                    hasUnclassified: payload.hasUnclassifiedProjects,
+                    selected: payload.effectiveProjectFilter
+                )
                 self.applyModels(payload.models, selected: payload.effectiveModel)
                 self.applyUsagePayload(payload)
             })
@@ -843,6 +1383,9 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
                 guard let self, self.currentReloadGeneration() == generation else { return }
                 self.isLoadingMore = false
                 self.usageCallRows.append(contentsOf: result.items)
+                self.callProjectDisplayLabels = ProjectPathNormalizer.displayLabels(
+                    for: self.usageCallRows.compactMap(\.project)
+                )
                 self.usageHasMore = result.hasMore
                 self.usageTableView.reloadData()
                 self.updatePaginationFooter()
@@ -878,6 +1421,7 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
 
     private func syncVisibilityForCurrentSelection() {
         let isSpeed = selectedPage == .speed
+        projectPopup.isHidden = isSpeed
         basisPopup.isHidden = !isSpeed
         speedMetricControl.isHidden = !isSpeed
         usageChartModeControl.isHidden = isSpeed
@@ -936,6 +1480,70 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
         }
     }
 
+    private func applyProjects(_ projects: [String],
+                               hasUnclassified: Bool,
+                               selected: UsageProjectFilter) {
+        let labels = ProjectPathNormalizer.displayLabels(for: projects)
+        let sortedProjects = projects.sorted { lhs, rhs in
+            let l = labels[lhs] ?? lhs
+            let r = labels[rhs] ?? rhs
+            let cmp = l.localizedCaseInsensitiveCompare(r)
+            if cmp != .orderedSame { return cmp == .orderedAscending }
+            return lhs < rhs
+        }
+        displayedProjects = sortedProjects
+        hasUnclassifiedProjects = hasUnclassified
+        populateProjectPopup(
+            projects: sortedProjects,
+            labels: labels,
+            hasUnclassified: hasUnclassified,
+            selected: selected
+        )
+    }
+
+    private func populateProjectPopup(projects: [String],
+                                      labels: [String: String] = [:],
+                                      hasUnclassified: Bool,
+                                      selected: UsageProjectFilter) {
+        let menu = projectPopup.menu ?? NSMenu()
+        menu.removeAllItems()
+
+        let allItem = NSMenuItem(title: L10n.text("All projects"), action: nil, keyEquivalent: "")
+        menu.addItem(allItem)
+
+        for path in projects {
+            let title = labels[path] ?? ProjectPathNormalizer.redactedName(path) ?? path
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.toolTip = path
+            menu.addItem(item)
+        }
+
+        if hasUnclassified {
+            let unclassifiedItem = NSMenuItem(title: L10n.text("Unclassified"), action: nil, keyEquivalent: "")
+            unclassifiedItem.toolTip = L10n.text("No project path recorded in local logs.")
+            menu.addItem(unclassifiedItem)
+        }
+
+        projectPopup.menu = menu
+
+        switch selected {
+        case .all:
+            projectPopup.selectItem(at: 0)
+        case .project(let path):
+            if let index = projects.firstIndex(of: path) {
+                projectPopup.selectItem(at: index + 1)
+            } else {
+                projectPopup.selectItem(at: 0)
+            }
+        case .unclassified:
+            if hasUnclassified {
+                projectPopup.selectItem(at: projects.count + 1)
+            } else {
+                projectPopup.selectItem(at: 0)
+            }
+        }
+    }
+
     private func applyModels(_ models: [String], selected: String?) {
         modelPopup.removeAllItems()
         modelPopup.addItem(withTitle: L10n.text("All models"))
@@ -952,12 +1560,19 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
     private func applyUsagePayload(_ payload: UsageLoadPayload) {
         activeUsageQuery = payload.query
         activeRange = payload.range
+        activePricingCatalog = payload.pricing
         usageSummary = payload.summary
+        usageCostSummary = payload.costSummary
+        usageSourceCosts = payload.costBySource
+        usageProjectCosts = payload.costByProject
+        usageDayCosts = payload.costByDay
 
-        updateUsageKPICards(payload.summary)
+        updateUsageKPICards(payload.summary, cost: payload.costSummary, pricing: payload.pricing)
         basisSummaryView.isHidden = true
 
-        let hasFilters = payload.query.sources != nil || payload.query.model != nil
+        let hasFilters = payload.query.sources != nil
+            || payload.query.model != nil
+            || payload.query.projectFilter != .all
         let emptyChartMsg = hasFilters
             ? L10n.text("No matching records")
             : L10n.text("Local usage appears here after the collectors run")
@@ -980,9 +1595,19 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
         switch payload.subView {
         case .calls:
             usageCallRows = payload.callsPage?.items ?? []
+            callProjectDisplayLabels = ProjectPathNormalizer.displayLabels(
+                for: usageCallRows.compactMap(\.project)
+            )
             usageHasMore = payload.callsPage?.hasMore ?? false
         case .bySource:
             usageSourceRows = sortedUsageSources(payload.bySource ?? [])
+            usageHasMore = false
+        case .byProject:
+            let rows = payload.byProject ?? []
+            projectRowDisplayLabels = ProjectPathNormalizer.displayLabels(
+                for: rows.compactMap(\.project)
+            )
+            usageProjectRows = sortedUsageProjects(rows)
             usageHasMore = false
         case .byDay:
             usageDayRows = sortedUsageDays(payload.daily)
@@ -1030,7 +1655,9 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
         updatePaginationFooter()
     }
 
-    private func updateUsageKPICards(_ summary: UsageSummary) {
+    private func updateUsageKPICards(_ summary: UsageSummary,
+                                     cost: CostEstimateSummary,
+                                     pricing: PricingCatalog) {
         let totalValue = summary.count > 0 ? Fmt.compact(summary.total) : "—"
         let totalSub = summary.count > 0
             ? L10n.text("%@ calls", Fmt.compact(Int64(summary.count)))
@@ -1100,11 +1727,69 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
             reasoningTipLines.append(L10n.text("Not reported"))
         }
 
+        let costValue: String
+        let costMutedValue: Bool
+        if summary.count == 0 {
+            costValue = "—"
+            costMutedValue = false
+        } else if cost.pricedCount == 0 {
+            costValue = L10n.text("Unpriced")
+            costMutedValue = true
+        } else {
+            costValue = cost.formatted(using: pricing) ?? "—"
+            costMutedValue = false
+        }
+
+        let costSub: String
+        if summary.count == 0 {
+            costSub = L10n.text("API equivalent")
+        } else if cost.unpricedCount > 0 {
+            costSub = L10n.text("%@ unpriced", Fmt.percent(cost.unpricedShare))
+        } else {
+            costSub = L10n.text("API equivalent")
+        }
+
+        var costTipLines: [String] = []
+        if summary.count == 0 {
+            costTipLines.append(L10n.text("No data"))
+        } else {
+            if let usd = cost.estimatedUSD {
+                costTipLines.append(L10n.text("Est. API cost: %@", Self.formatExactCost(usd: usd, pricing: pricing)))
+            } else {
+                costTipLines.append(L10n.text("Est. API cost: %@", L10n.text("Unpriced")))
+            }
+            costTipLines.append(L10n.text(
+                "Priced: %@ / %@",
+                Fmt.int(Int64(cost.pricedCount)),
+                Fmt.int(Int64(cost.totalCount))
+            ))
+            if cost.unpricedCount > 0 {
+                costTipLines.append(L10n.text(
+                    "Unpriced: %@ (%@)",
+                    Fmt.int(Int64(cost.unpricedCount)),
+                    Fmt.percent(cost.unpricedShare)
+                ))
+            }
+        }
+        if pricing.currency == .cny {
+            costTipLines.append(L10n.text(
+                "Currency: %@ (1 USD = %@ %@)",
+                pricing.currency.rawValue,
+                Self.formatExchangeRate(pricing.exchangeRate),
+                pricing.currency.rawValue
+            ))
+        }
+        costTipLines.append(L10n.text("API-equivalent estimate using offline reference rates. Cached input uses cache-read pricing; unknown or local models are shown as Unpriced."))
+        if let loadError = pricing.configLoadError, !loadError.isEmpty {
+            costTipLines.append(L10n.text("Pricing config notice: %@", loadError))
+        }
+
         kpiStrip.update([
             HistoryKPICardModel(title: L10n.text("Total tokens"), value: totalValue, subtitle: totalSub, tooltip: totalTip),
             HistoryKPICardModel(title: L10n.text("Input / Output"), value: inOutValue, subtitle: inOutSub, tooltip: inOutTip),
             HistoryKPICardModel(title: L10n.text("Cache hit rate"), value: cacheValue, subtitle: cacheSub, tooltip: cacheTipLines.joined(separator: "\n")),
-            HistoryKPICardModel(title: L10n.text("Reasoning share"), value: reasoningValue, subtitle: reasoningSub, tooltip: reasoningTipLines.joined(separator: "\n"))
+            HistoryKPICardModel(title: L10n.text("Reasoning share"), value: reasoningValue, subtitle: reasoningSub, tooltip: reasoningTipLines.joined(separator: "\n")),
+            HistoryKPICardModel(title: L10n.text("Est. API cost"), value: costValue, subtitle: costSub, tooltip: costTipLines.joined(separator: "\n"), mutedValue: costMutedValue)
         ])
     }
 
@@ -1252,35 +1937,51 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
         switch subView {
         case .calls:
             return [
-                .init(id: "time", title: L10n.text("Time"), width: 128, minWidth: 105, alignment: .left, defaultAscending: false),
-                .init(id: "source", title: L10n.text("Tool"), width: 106, minWidth: 84, alignment: .left, defaultAscending: true),
-                .init(id: "model", title: L10n.text("Model"), width: 170, minWidth: 110, alignment: .left, defaultAscending: true),
-                .init(id: "input", title: L10n.text("Input"), width: 84, minWidth: 66, alignment: .right, defaultAscending: false),
-                .init(id: "cached", title: L10n.text("Cached"), width: 84, minWidth: 66, alignment: .right, defaultAscending: false),
-                .init(id: "output", title: L10n.text("Output"), width: 82, minWidth: 66, alignment: .right, defaultAscending: false),
-                .init(id: "reasoning", title: L10n.text("Reasoning"), width: 84, minWidth: 66, alignment: .right, defaultAscending: false),
-                .init(id: "total", title: L10n.text("Total"), width: 92, minWidth: 72, alignment: .right, defaultAscending: false)
+                .init(id: "time", title: L10n.text("Time"), width: 114, minWidth: 96, alignment: .left, defaultAscending: false),
+                .init(id: "source", title: L10n.text("Tool"), width: 96, minWidth: 74, alignment: .left, defaultAscending: true),
+                .init(id: "project", title: L10n.text("Project"), width: 106, minWidth: 76, alignment: .left, defaultAscending: true),
+                .init(id: "model", title: L10n.text("Model"), width: 134, minWidth: 92, alignment: .left, defaultAscending: true),
+                .init(id: "input", title: L10n.text("Input"), width: 70, minWidth: 56, alignment: .right, defaultAscending: false),
+                .init(id: "cached", title: L10n.text("Cached"), width: 70, minWidth: 56, alignment: .right, defaultAscending: false),
+                .init(id: "output", title: L10n.text("Output"), width: 66, minWidth: 54, alignment: .right, defaultAscending: false),
+                .init(id: "reasoning", title: L10n.text("Reasoning"), width: 70, minWidth: 54, alignment: .right, defaultAscending: false),
+                .init(id: "total", title: L10n.text("Total"), width: 78, minWidth: 62, alignment: .right, defaultAscending: false),
+                .init(id: "cost", title: L10n.text("Est. cost"), width: 82, minWidth: 66, alignment: .right, defaultAscending: false, sortable: false)
             ]
         case .bySource:
             return [
-                .init(id: "source", title: L10n.text("Tool"), width: 132, minWidth: 96, alignment: .left, defaultAscending: true),
-                .init(id: "calls", title: L10n.text("Calls"), width: 78, minWidth: 60, alignment: .right, defaultAscending: false),
-                .init(id: "input", title: L10n.text("Input"), width: 96, minWidth: 70, alignment: .right, defaultAscending: false),
-                .init(id: "cached", title: L10n.text("Cached"), width: 96, minWidth: 70, alignment: .right, defaultAscending: false),
-                .init(id: "cacheHit", title: L10n.text("Cache hit"), width: 88, minWidth: 70, alignment: .right, defaultAscending: false),
-                .init(id: "output", title: L10n.text("Output"), width: 92, minWidth: 70, alignment: .right, defaultAscending: false),
-                .init(id: "reasoning", title: L10n.text("Reasoning"), width: 92, minWidth: 70, alignment: .right, defaultAscending: false),
-                .init(id: "total", title: L10n.text("Total"), width: 104, minWidth: 78, alignment: .right, defaultAscending: false)
+                .init(id: "source", title: L10n.text("Tool"), width: 128, minWidth: 94, alignment: .left, defaultAscending: true),
+                .init(id: "calls", title: L10n.text("Calls"), width: 68, minWidth: 54, alignment: .right, defaultAscending: false),
+                .init(id: "input", title: L10n.text("Input"), width: 92, minWidth: 68, alignment: .right, defaultAscending: false),
+                .init(id: "cached", title: L10n.text("Cached"), width: 92, minWidth: 68, alignment: .right, defaultAscending: false),
+                .init(id: "cacheHit", title: L10n.text("Cache hit"), width: 84, minWidth: 66, alignment: .right, defaultAscending: false),
+                .init(id: "output", title: L10n.text("Output"), width: 88, minWidth: 66, alignment: .right, defaultAscending: false),
+                .init(id: "reasoning", title: L10n.text("Reasoning"), width: 88, minWidth: 66, alignment: .right, defaultAscending: false),
+                .init(id: "total", title: L10n.text("Total"), width: 100, minWidth: 74, alignment: .right, defaultAscending: false),
+                .init(id: "cost", title: L10n.text("Est. cost"), width: 94, minWidth: 70, alignment: .right, defaultAscending: false)
+            ]
+        case .byProject:
+            return [
+                .init(id: "project", title: L10n.text("Project"), width: 152, minWidth: 104, alignment: .left, defaultAscending: true),
+                .init(id: "calls", title: L10n.text("Calls"), width: 66, minWidth: 54, alignment: .right, defaultAscending: false),
+                .init(id: "input", title: L10n.text("Input"), width: 90, minWidth: 66, alignment: .right, defaultAscending: false),
+                .init(id: "cached", title: L10n.text("Cached"), width: 90, minWidth: 66, alignment: .right, defaultAscending: false),
+                .init(id: "cacheHit", title: L10n.text("Cache hit"), width: 82, minWidth: 64, alignment: .right, defaultAscending: false),
+                .init(id: "output", title: L10n.text("Output"), width: 86, minWidth: 64, alignment: .right, defaultAscending: false),
+                .init(id: "reasoning", title: L10n.text("Reasoning"), width: 86, minWidth: 64, alignment: .right, defaultAscending: false),
+                .init(id: "total", title: L10n.text("Total"), width: 98, minWidth: 72, alignment: .right, defaultAscending: false),
+                .init(id: "cost", title: L10n.text("Est. cost"), width: 94, minWidth: 70, alignment: .right, defaultAscending: false)
             ]
         case .byDay:
             return [
-                .init(id: "date", title: L10n.text("Date"), width: 136, minWidth: 100, alignment: .left, defaultAscending: false),
-                .init(id: "calls", title: L10n.text("Calls"), width: 84, minWidth: 64, alignment: .right, defaultAscending: false),
-                .init(id: "input", title: L10n.text("Input"), width: 108, minWidth: 76, alignment: .right, defaultAscending: false),
-                .init(id: "cached", title: L10n.text("Cached"), width: 108, minWidth: 76, alignment: .right, defaultAscending: false),
-                .init(id: "output", title: L10n.text("Output"), width: 104, minWidth: 76, alignment: .right, defaultAscending: false),
-                .init(id: "reasoning", title: L10n.text("Reasoning"), width: 104, minWidth: 76, alignment: .right, defaultAscending: false),
-                .init(id: "total", title: L10n.text("Total"), width: 116, minWidth: 82, alignment: .right, defaultAscending: false)
+                .init(id: "date", title: L10n.text("Date"), width: 130, minWidth: 96, alignment: .left, defaultAscending: false),
+                .init(id: "calls", title: L10n.text("Calls"), width: 74, minWidth: 58, alignment: .right, defaultAscending: false),
+                .init(id: "input", title: L10n.text("Input"), width: 102, minWidth: 72, alignment: .right, defaultAscending: false),
+                .init(id: "cached", title: L10n.text("Cached"), width: 102, minWidth: 72, alignment: .right, defaultAscending: false),
+                .init(id: "output", title: L10n.text("Output"), width: 98, minWidth: 70, alignment: .right, defaultAscending: false),
+                .init(id: "reasoning", title: L10n.text("Reasoning"), width: 98, minWidth: 70, alignment: .right, defaultAscending: false),
+                .init(id: "total", title: L10n.text("Total"), width: 110, minWidth: 78, alignment: .right, defaultAscending: false),
+                .init(id: "cost", title: L10n.text("Est. cost"), width: 98, minWidth: 72, alignment: .right, defaultAscending: false)
             ]
         }
     }
@@ -1331,6 +2032,8 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
             active = (usageCallSort.column.rawValue, usageCallSort.direction == .ascending)
         case .bySource:
             active = (usageSourceSort.column, usageSourceSort.ascending)
+        case .byProject:
+            active = (usageProjectSort.column, usageProjectSort.ascending)
         case .byDay:
             active = (usageDaySort.column, usageDaySort.ascending)
         }
@@ -1364,7 +2067,9 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
             column.width = spec.width
             column.minWidth = spec.minWidth
             column.headerCell.alignment = spec.alignment
-            column.sortDescriptorPrototype = NSSortDescriptor(key: spec.id, ascending: spec.defaultAscending)
+            column.sortDescriptorPrototype = spec.sortable
+                ? NSSortDescriptor(key: spec.id, ascending: spec.defaultAscending)
+                : nil
             tableView.addTableColumn(column)
         }
         tableView.sizeToFit()
@@ -1424,12 +2129,57 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
                 let lr: Int64? = lhs.reasoning > 0 ? lhs.reasoning : nil
                 let rr: Int64? = rhs.reasoning > 0 ? rhs.reasoning : nil
                 primary = compareOptional(lr, rr, ascending: asc)
+            case "cost":
+                let lc = usageSourceCosts[lhs.source.rawValue]?.estimatedUSD
+                let rc = usageSourceCosts[rhs.source.rawValue]?.estimatedUSD
+                primary = compareOptional(lc, rc, ascending: asc)
             default:
                 primary = compareOptional(lhs.total, rhs.total, ascending: asc)
             }
             if primary != .orderedSame { return primary == .orderedAscending }
             if lhs.total != rhs.total { return lhs.total > rhs.total }
             return lhs.source.rawValue < rhs.source.rawValue
+        }
+    }
+
+    private func sortedUsageProjects(_ rows: [UsageProjectSummary]) -> [UsageProjectSummary] {
+        let (col, asc) = usageProjectSort
+        return rows.sorted { lhs, rhs in
+            let primary: ComparisonResult
+            switch col {
+            case "project":
+                let lLabel = lhs.project.map { (projectRowDisplayLabels[$0] ?? $0).lowercased() }
+                let rLabel = rhs.project.map { (projectRowDisplayLabels[$0] ?? $0).lowercased() }
+                primary = compareOptional(lLabel, rLabel, ascending: asc)
+            case "calls":
+                primary = compareOptional(lhs.count, rhs.count, ascending: asc)
+            case "input":
+                primary = compareOptional(lhs.input, rhs.input, ascending: asc)
+            case "cached":
+                primary = compareOptional(lhs.cachedInput, rhs.cachedInput, ascending: asc)
+            case "cacheHit":
+                primary = compareOptional(lhs.cacheHitRate, rhs.cacheHitRate, ascending: asc)
+            case "output":
+                primary = compareOptional(lhs.output, rhs.output, ascending: asc)
+            case "reasoning":
+                let lr: Int64? = lhs.reasoning > 0 ? lhs.reasoning : nil
+                let rr: Int64? = rhs.reasoning > 0 ? rhs.reasoning : nil
+                primary = compareOptional(lr, rr, ascending: asc)
+            case "cost":
+                let lc = usageProjectCosts[lhs.project ?? ""]?.estimatedUSD
+                let rc = usageProjectCosts[rhs.project ?? ""]?.estimatedUSD
+                primary = compareOptional(lc, rc, ascending: asc)
+            default:
+                primary = compareOptional(lhs.total, rhs.total, ascending: asc)
+            }
+            if primary != .orderedSame { return primary == .orderedAscending }
+            if lhs.total != rhs.total { return lhs.total > rhs.total }
+            switch (lhs.project, rhs.project) {
+            case (nil, nil): return false
+            case (nil, .some): return false
+            case (.some, nil): return true
+            case let (a?, b?): return a < b
+            }
         }
     }
 
@@ -1452,6 +2202,10 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
                 let lr: Int64? = lhs.reasoning > 0 ? lhs.reasoning : nil
                 let rr: Int64? = rhs.reasoning > 0 ? rhs.reasoning : nil
                 primary = compareOptional(lr, rr, ascending: asc)
+            case "cost":
+                let lc = usageDayCosts[lhs.dayKey]?.estimatedUSD
+                let rc = usageDayCosts[rhs.dayKey]?.estimatedUSD
+                primary = compareOptional(lc, rc, ascending: asc)
             default:
                 primary = compareOptional(lhs.total, rhs.total, ascending: asc)
             }
@@ -1498,6 +2252,7 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
             switch selectedUsageSubView {
             case .calls: return usageCallRows.count
             case .bySource: return usageSourceRows.count
+            case .byProject: return usageProjectRows.count
             case .byDay: return usageDayRows.count
             }
         }
@@ -1525,6 +2280,10 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
             case .bySource:
                 usageSourceSort = (key, ascending)
                 usageSourceRows = sortedUsageSources(usageSourceRows)
+                usageTableView.reloadData()
+            case .byProject:
+                usageProjectSort = (key, ascending)
+                usageProjectRows = sortedUsageProjects(usageProjectRows)
                 usageTableView.reloadData()
             case .byDay:
                 usageDaySort = (key, ascending)
@@ -1557,6 +2316,50 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
         cellSpec(tableView: tableView, columnIdentifier: columnIdentifier, row: row)?.text ?? ""
     }
 
+    func cellTooltip(tableView: NSTableView, columnIdentifier: String, row: Int) -> String? {
+        cellSpec(tableView: tableView, columnIdentifier: columnIdentifier, row: row)?.tooltip
+    }
+
+    private func groupCostCellSpec(for cost: CostEstimateSummary) -> CellSpec {
+        guard cost.totalCount > 0 else {
+            return .init(text: "—", alignment: .right, monospaced: true,
+                         emphasized: false, muted: true, dotColor: nil, tooltip: nil)
+        }
+        guard let usd = cost.estimatedUSD, let formatted = cost.formatted(using: activePricingCatalog) else {
+            return .init(
+                text: L10n.text("Unpriced"),
+                alignment: .right,
+                monospaced: false,
+                emphasized: false,
+                muted: true,
+                dotColor: nil,
+                tooltip: L10n.text("No matching API reference price for this model or local source.")
+            )
+        }
+        let text = cost.unpricedCount > 0 ? "\(formatted)*" : formatted
+        var tipLines = [
+            L10n.text("Est. API cost: %@", Self.formatExactCost(usd: usd, pricing: activePricingCatalog)),
+            L10n.text("Priced: %@ / %@", Fmt.int(Int64(cost.pricedCount)), Fmt.int(Int64(cost.totalCount)))
+        ]
+        if cost.unpricedCount > 0 {
+            tipLines.append(L10n.text(
+                "Unpriced: %@ (%@)",
+                Fmt.int(Int64(cost.unpricedCount)),
+                Fmt.percent(cost.unpricedShare)
+            ))
+        }
+        tipLines.append(L10n.text("API-equivalent estimate using offline reference rates. Cached input uses cache-read pricing; unknown or local models are shown as Unpriced."))
+        return .init(
+            text: text,
+            alignment: .right,
+            monospaced: true,
+            emphasized: false,
+            muted: false,
+            dotColor: nil,
+            tooltip: tipLines.joined(separator: "\n")
+        )
+    }
+
     private struct CellSpec {
         let text: String
         let alignment: NSTextAlignment
@@ -1580,6 +2383,17 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
                 case "source":
                     return .init(text: bucket.source.label, alignment: .left, monospaced: false, emphasized: false,
                                  muted: false, dotColor: HistoryChartPalette.sourceColor(bucket.source), tooltip: nil)
+                case "project":
+                    if let project = bucket.project {
+                        let label = callProjectDisplayLabels[project]
+                            ?? ProjectPathNormalizer.redactedName(project)
+                            ?? project
+                        return .init(text: label, alignment: .left, monospaced: false, emphasized: false,
+                                     muted: false, dotColor: nil, tooltip: project)
+                    }
+                    return .init(text: L10n.text("Unclassified"), alignment: .left, monospaced: false,
+                                 emphasized: false, muted: true, dotColor: nil,
+                                 tooltip: L10n.text("No project path recorded in local logs."))
                 case "model":
                     let modelText = bucket.model.isEmpty ? "—" : bucket.model
                     return .init(text: modelText, alignment: .left, monospaced: false, emphasized: false,
@@ -1605,6 +2419,18 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
                 case "total":
                     return .init(text: Fmt.int(bucket.effectiveTotal), alignment: .right, monospaced: true,
                                  emphasized: true, muted: false, dotColor: nil, tooltip: nil)
+                case "cost":
+                    if let usd = activePricingCatalog.estimateUSD(for: bucket) {
+                        let tip = [
+                            L10n.text("Est. API cost: %@", Self.formatExactCost(usd: usd, pricing: activePricingCatalog)),
+                            L10n.text("API-equivalent estimate using offline reference rates. Cached input uses cache-read pricing; unknown or local models are shown as Unpriced.")
+                        ].joined(separator: "\n")
+                        return .init(text: activePricingCatalog.formatUSD(usd), alignment: .right, monospaced: true,
+                                     emphasized: false, muted: false, dotColor: nil, tooltip: tip)
+                    }
+                    return .init(text: L10n.text("Unpriced"), alignment: .right, monospaced: false,
+                                 emphasized: false, muted: true, dotColor: nil,
+                                 tooltip: L10n.text("No matching API reference price for this model or local source."))
                 default:
                     return nil
                 }
@@ -1645,6 +2471,58 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
                 case "total":
                     return .init(text: Fmt.int(item.total), alignment: .right, monospaced: true,
                                  emphasized: true, muted: false, dotColor: nil, tooltip: nil)
+                case "cost":
+                    return groupCostCellSpec(for: usageSourceCosts[item.source.rawValue] ?? .empty)
+                default:
+                    return nil
+                }
+
+            case .byProject:
+                guard usageProjectRows.indices.contains(row) else { return nil }
+                let item = usageProjectRows[row]
+                switch columnIdentifier {
+                case "project":
+                    if let project = item.project {
+                        let label = projectRowDisplayLabels[project]
+                            ?? ProjectPathNormalizer.redactedName(project)
+                            ?? project
+                        return .init(text: label, alignment: .left, monospaced: false, emphasized: true,
+                                     muted: false, dotColor: nil, tooltip: project)
+                    }
+                    return .init(text: L10n.text("Unclassified"), alignment: .left, monospaced: false,
+                                 emphasized: false, muted: true, dotColor: nil,
+                                 tooltip: L10n.text("No project path recorded in local logs."))
+                case "calls":
+                    return .init(text: Fmt.int(Int64(item.count)), alignment: .right, monospaced: true,
+                                 emphasized: false, muted: false, dotColor: nil, tooltip: nil)
+                case "input":
+                    let text = item.input.map(Fmt.int) ?? "—"
+                    return .init(text: text, alignment: .right, monospaced: true, emphasized: false,
+                                 muted: item.input == nil, dotColor: nil,
+                                 tooltip: item.input == nil ? L10n.text("Missing") : nil)
+                case "cached":
+                    let text = item.cachedInput.map(Fmt.int) ?? "—"
+                    return .init(text: text, alignment: .right, monospaced: true, emphasized: false,
+                                 muted: item.cachedInput == nil, dotColor: nil,
+                                 tooltip: item.cachedInput == nil ? L10n.text("Missing") : nil)
+                case "cacheHit":
+                    let text = item.cacheHitRate.map { Fmt.percent($0) } ?? "—"
+                    return .init(text: text, alignment: .right, monospaced: true, emphasized: false,
+                                 muted: item.cacheHitRate == nil, dotColor: nil,
+                                 tooltip: item.cacheHitRate == nil ? L10n.text("Missing") : nil)
+                case "output":
+                    return .init(text: Fmt.int(item.output), alignment: .right, monospaced: true,
+                                 emphasized: false, muted: false, dotColor: nil, tooltip: nil)
+                case "reasoning":
+                    let hasReasoning = item.reasoning > 0
+                    return .init(text: hasReasoning ? Fmt.int(item.reasoning) : "—", alignment: .right,
+                                 monospaced: true, emphasized: false, muted: !hasReasoning, dotColor: nil,
+                                 tooltip: hasReasoning ? nil : L10n.text("Not reported"))
+                case "total":
+                    return .init(text: Fmt.int(item.total), alignment: .right, monospaced: true,
+                                 emphasized: true, muted: false, dotColor: nil, tooltip: nil)
+                case "cost":
+                    return groupCostCellSpec(for: usageProjectCosts[item.project ?? ""] ?? .empty)
                 default:
                     return nil
                 }
@@ -1680,6 +2558,8 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
                 case "total":
                     return .init(text: Fmt.int(item.total), alignment: .right, monospaced: true,
                                  emphasized: true, muted: false, dotColor: nil, tooltip: nil)
+                case "cost":
+                    return groupCostCellSpec(for: usageDayCosts[item.dayKey] ?? .empty)
                 default:
                     return nil
                 }
