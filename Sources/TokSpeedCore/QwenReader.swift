@@ -103,6 +103,8 @@ final class QwenSessionParser {
     private static let minStreamGenerationMs: Double = 120
     private static let maxDurationMs: Double = 86_400_000
     private static let maxValidTPS: Double = 50_000
+    private static let minEpochSeconds: Double = 946_684_800 // 2000-01-01T00:00:00Z
+    private static let maxEpochSeconds: Double = 4_102_444_800 // 2100-01-01T00:00:00Z
 
     private struct EncodedState: Codable {
         let sessionID: String
@@ -296,7 +298,7 @@ final class QwenSessionParser {
             ?? lastAuthType
         let model = Self.nonEmptyString(row["model"])
             ?? Self.nonEmptyString(message?["model"])
-            ?? "unknown"
+            ?? ""
 
         let inputRaw = Self.optionalNonNegativeInt64(usage, "promptTokenCount")
         let input = inputRaw ?? 0
@@ -373,7 +375,7 @@ final class QwenSessionParser {
 
         let model = Self.nonEmptyString(uiEvent["model"])
             ?? Self.nonEmptyString(row["model"])
-            ?? "unknown"
+            ?? ""
 
         let inputRaw = Self.optionalNonNegativeInt64(uiEvent, "input_token_count")
         let input = inputRaw ?? 0
@@ -468,15 +470,15 @@ final class QwenSessionParser {
     }
 
     /// Parses legacy Gemini-fork monolithic `tmp/*/chats/session-*.json` files for usage backfill.
-    static func parseLegacySessionUsage(data: Data, path: String, fallbackDate: Date) -> [UsageBucket] {
+    /// Strictly uses deterministic timestamps (`msg["timestamp"] ?? root["startTime"]`) and never
+    /// falls back to mutable `lastUpdated` or file `mtime` so rescanning never creates duplicates.
+    static func parseLegacySessionUsage(data: Data, path: String) -> [UsageBucket] {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let messages = root["messages"] as? [[String: Any]] else {
             return []
         }
         let sid = nonEmptyString(root["sessionId"]) ?? QwenHome.fallbackSessionID(fromPath: path)
-        let sessionDate = (root["lastUpdated"] as? String).flatMap(ISO8601DateParser.parse)
-            ?? (root["startTime"] as? String).flatMap(ISO8601DateParser.parse)
-            ?? fallbackDate
+        let startTime = parseLegacyDate(root["startTime"])
 
         var buckets: [UsageBucket] = []
         for (index, msg) in messages.enumerated() {
@@ -485,10 +487,14 @@ final class QwenSessionParser {
                   let tokens = msg["tokens"] as? [String: Any] else {
                 continue
             }
-            let inputRaw = optionalNonNegativeInt64(tokens, "input")
+            guard let msgDate = parseLegacyDate(msg["timestamp"]) ?? startTime else {
+                continue
+            }
+            let rawInputOpt = optionalNonNegativeInt64(tokens, "input")
                 ?? optionalNonNegativeInt64(tokens, "promptTokenCount")
-            let input = inputRaw ?? 0
-            let inputReported = (inputRaw != nil)
+            let toolTokensOpt = optionalNonNegativeInt64(tokens, "tool")
+            let input = clampedAdd(rawInputOpt ?? 0, toolTokensOpt ?? 0)
+            let inputReported = (rawInputOpt != nil || toolTokensOpt != nil)
             let rawOutput = optionalNonNegativeInt64(tokens, "output")
                 ?? optionalNonNegativeInt64(tokens, "candidatesTokenCount")
                 ?? 0
@@ -512,9 +518,8 @@ final class QwenSessionParser {
             )
             guard !(input == 0 && effectiveOutput == 0 && (cachedInput ?? 0) == 0) else { continue }
 
-            let msgDate = (msg["timestamp"] as? String).flatMap(ISO8601DateParser.parse) ?? sessionDate
             let msgID = nonEmptyString(msg["id"]) ?? "msg-\(index)"
-            let model = nonEmptyString(msg["model"]) ?? "unknown"
+            let model = nonEmptyString(msg["model"]) ?? ""
             buckets.append(UsageBucket(
                 source: .qwen,
                 scope: "qwen:\(sid):\(msgID)",
@@ -531,6 +536,31 @@ final class QwenSessionParser {
             ))
         }
         return buckets
+    }
+
+    private static func parseLegacyDate(_ value: Any?) -> Date? {
+        if let text = nonEmptyString(value) {
+            if let date = ISO8601DateParser.parse(text) {
+                let sec = date.timeIntervalSince1970
+                return (minEpochSeconds..<maxEpochSeconds).contains(sec) ? date : nil
+            }
+            if let num = Double(text), num.isFinite, num > 0 {
+                let sec = num >= 100_000_000_000 ? num / 1000.0 : num
+                return (minEpochSeconds..<maxEpochSeconds).contains(sec)
+                    ? Date(timeIntervalSince1970: sec)
+                    : nil
+            }
+            return nil
+        }
+        if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+            let raw = number.doubleValue
+            guard raw.isFinite, raw > 0 else { return nil }
+            let sec = raw >= 100_000_000_000 ? raw / 1000.0 : raw
+            return (minEpochSeconds..<maxEpochSeconds).contains(sec)
+                ? Date(timeIntervalSince1970: sec)
+                : nil
+        }
+        return nil
     }
 
     static func nonEmptyString(_ value: Any?) -> String? {
@@ -1089,7 +1119,6 @@ final class QwenUsageCollector: UsageSourceCollector {
             let result = scanLegacyFile(
                 path: file.path,
                 beforeStamp: file.stamp,
-                fallbackDate: file.date,
                 store: store,
                 now: now
             )
@@ -1124,7 +1153,6 @@ final class QwenUsageCollector: UsageSourceCollector {
     private func scanLegacyFile(
         path: String,
         beforeStamp: LocalFileStamp,
-        fallbackDate: Date,
         store: HistoryStore,
         now: Date
     ) -> (written: Int, error: String?) {
@@ -1152,7 +1180,7 @@ final class QwenUsageCollector: UsageSourceCollector {
             return (0, error.localizedDescription)
         }
 
-        let buckets = QwenSessionParser.parseLegacySessionUsage(data: data, path: path, fallbackDate: fallbackDate)
+        let buckets = QwenSessionParser.parseLegacySessionUsage(data: data, path: path)
         let afterStamp = LocalFileStamp(path)
         let stable = (afterStamp == beforeStamp)
         let cp = IngestCheckpoint(
@@ -1185,7 +1213,6 @@ final class QwenSpeedBackfiller: SpeedBackfillSource {
     let source: SourceMode = .qwen
     static let checkpointSource = "qwen:speed"
     private static let parserVersion = "1"
-    private static let defaultMaxBytesPerPass: Int64 = 32 * 1024 * 1024
 
     private let homePath: String
     private let batchLimit: Int
@@ -1196,7 +1223,7 @@ final class QwenSpeedBackfiller: SpeedBackfillSource {
     init(
         home: String = QwenHome.path(),
         batchLimit: Int = 50,
-        maxBytesPerPass: Int64 = QwenSpeedBackfiller.defaultMaxBytesPerPass,
+        maxBytesPerPass: Int64 = speedJSONLMaxBytesPerPass,
         maxSkipBudget: Int64 = jsonlMaxSkipBudget
     ) {
         self.homePath = home
@@ -1242,12 +1269,18 @@ final class QwenSpeedBackfiller: SpeedBackfillSource {
         var firstError: String?
         for file in batch {
             let parser = QwenSessionParser(path: file.path)
-            let result = scanSpeedFile(
+            let result = scanSpeedJSONL(
                 path: file.path,
-                existingCheckpoint: file.checkpoint,
-                parser: parser,
+                checkpointSource: Self.checkpointSource,
                 store: store,
-                now: now
+                parserVersion: Self.parserVersion,
+                now: now,
+                existingCheckpoint: .some(file.checkpoint),
+                maxBytesPerPass: maxBytesPerPass,
+                maxSkipBudget: maxSkipBudget,
+                restoreState: { parser.restoreState($0) },
+                saveState: { parser.encodeState() },
+                parse: { parser.parseSpeedHistory($0) }
             )
             if result.didReadFile { filesReadCount += 1 }
             totalWritten += result.samplesWritten
@@ -1257,216 +1290,14 @@ final class QwenSpeedBackfiller: SpeedBackfillSource {
             }
         }
 
-        let phase: CollectorPhase
-        if errorCount == 0 {
-            phase = .ok
-        } else if errorCount == batch.count {
-            phase = .error
-        } else {
-            phase = .warning
-        }
         let detail = pending.count > batch.count
             ? "Backfilled \(batch.count) of \(pending.count) pending Qwen Code sessions"
             : nil
         return SourceCollectReport(
-            speedBackfillPhase: phase,
+            speedBackfillPhase: phaseForBatch(errorCount: errorCount, attempts: batch.count),
             speedSamplesWritten: totalWritten,
             speedBackfillError: firstError,
             detail: detail
         )
-    }
-
-    private func scanSpeedFile(
-        path: String,
-        existingCheckpoint: IngestCheckpoint?,
-        parser: QwenSessionParser,
-        store: HistoryStore,
-        now: Date
-    ) -> (samplesWritten: Int, didReadFile: Bool, error: String?) {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-              let size = (attrs[.size] as? NSNumber)?.int64Value,
-              let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 else {
-            return (0, false, nil)
-        }
-        let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
-
-        var offset: Int64 = 0
-        var reusedCheckpoint = false
-        var savedMtimeMatches = false
-        var skippingOversizedLine = false
-        if existingCheckpoint?.parserVersion == Self.parserVersion, let progress = existingCheckpoint?.progress {
-            let (baseProgress, savedState) = splitJSONLProgress(progress)
-            let parts = baseProgress.split(separator: ":", omittingEmptySubsequences: false)
-            if (parts.count == 4 || (parts.count == 5 && parts[4] == "skip")),
-               let savedInode = UInt64(parts[0]), let savedOffset = Int64(parts[1]),
-               let savedMtime = Int64(parts[2]), savedInode == inode, savedOffset >= 0,
-               savedOffset <= size, savedMtime <= Int64(mtime) + 1,
-               jsonlTailDigest(path, savedOffset) == String(parts[3]) {
-                offset = savedOffset
-                reusedCheckpoint = true
-                savedMtimeMatches = (savedMtime == Int64(mtime))
-                skippingOversizedLine = (parts.count == 5 && parts[4] == "skip")
-                if let savedState {
-                    parser.restoreState(savedState)
-                }
-            }
-        }
-
-        func makeCheckpoint(
-            _ newOffset: Int64,
-            complete: Bool,
-            skippingLine: Bool = false,
-            readInode: UInt64? = nil,
-            includeState: Bool = true
-        ) -> IngestCheckpoint {
-            let matched = readInode.map { $0 == inode } ?? true
-            let safeOffset = matched ? newOffset : 0
-            let stillSkipping = matched && skippingLine && safeOffset < size
-            let skipSuffix = stillSkipping ? ":skip" : ""
-            let stateSuffix: String
-            if matched && includeState, let encoded = parser.encodeState(), !encoded.isEmpty {
-                stateSuffix = ";s=\(encoded)"
-            } else {
-                stateSuffix = ""
-            }
-            return IngestCheckpoint(
-                source: Self.checkpointSource,
-                location: path,
-                progress: "\(inode):\(safeOffset):\(Int64(mtime)):\(jsonlTailDigest(path, safeOffset))\(skipSuffix)\(stateSuffix)",
-                parserVersion: Self.parserVersion,
-                complete: matched && complete && !stillSkipping && safeOffset >= size,
-                updatedAt: now
-            )
-        }
-
-        guard size > offset else {
-            if !(reusedCheckpoint && savedMtimeMatches && existingCheckpoint?.complete == true) {
-                let cp = makeCheckpoint(offset, complete: true)
-                let committed = store.saveSpeedCommitCount([], checkpoint: cp)
-                return (0, false, committed.committed ? nil : "Failed to save Qwen speed backfill checkpoint")
-            }
-            return (0, false, nil)
-        }
-
-        guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else {
-            return (0, false, "Unable to open \(path)")
-        }
-        defer { try? handle.close() }
-
-        do {
-            var seen = Set<String>()
-            var samples: [SpeedHistorySample] = []
-            var currentOffset = offset
-            var readBytes: Int64 = 0
-            var skippedBytes: Int64 = 0
-            let readBudget = max(Int64(jsonlMaxChunkBytes), maxBytesPerPass)
-            let skipBudget = max(Int64(jsonlSkipChunkBytes), maxSkipBudget)
-
-            while currentOffset < size {
-                if skippingOversizedLine {
-                    let remainingSkip = max(0, skipBudget - skippedBytes)
-                    guard remainingSkip > 0 else { break }
-                    let result = try skipOversizedJSONLLine(
-                        handle: handle,
-                        from: currentOffset,
-                        fileSize: size,
-                        maxBytes: remainingSkip
-                    )
-                    let advanced = result.offset - currentOffset
-                    guard advanced > 0 else { break }
-                    skippedBytes += advanced
-                    currentOffset = result.offset
-                    if result.foundNewline || currentOffset >= size {
-                        skippingOversizedLine = false
-                        if skippedBytes >= skipBudget { break }
-                        continue
-                    }
-                    break
-                }
-
-                guard readBytes < readBudget else { break }
-                try handle.seek(toOffset: UInt64(currentOffset))
-                let remainingFile = size - currentOffset
-                let limit = Int(min(remainingFile, Int64(jsonlMaxChunkBytes)))
-                let data = try handle.read(upToCount: limit) ?? Data()
-                guard !data.isEmpty else { break }
-
-                var cursor = data.startIndex
-                var consumed = 0
-                while let newline = data[cursor...].firstIndex(of: 0x0A) {
-                    let line = Data(data[cursor..<newline])
-                    if let sample = parser.parseSpeedHistory(line),
-                       sample.isValid,
-                       seen.insert(sample.sampleID).inserted {
-                        samples.append(sample)
-                    }
-                    cursor = newline + 1
-                    consumed = data.distance(from: data.startIndex, to: cursor)
-                }
-                let reachedEnd = Int64(data.count) == size - currentOffset && data.count == limit
-                if cursor < data.endIndex && reachedEnd {
-                    if let sample = parser.parseSpeedHistory(Data(data[cursor...])),
-                       sample.isValid,
-                       seen.insert(sample.sampleID).inserted {
-                        samples.append(sample)
-                    }
-                    consumed = data.distance(from: data.startIndex, to: data.endIndex)
-                }
-                if consumed > 0 {
-                    currentOffset += Int64(consumed)
-                    readBytes += Int64(consumed)
-                    if currentOffset >= size || readBytes >= readBudget {
-                        break
-                    }
-                    continue
-                }
-
-                if data.count == jsonlMaxChunkBytes && currentOffset + Int64(data.count) < size {
-                    let chunkBytes = Int64(data.count)
-                    let remainingSkip = max(0, skipBudget - skippedBytes - chunkBytes)
-                    let result = try skipOversizedJSONLLine(
-                        handle: handle,
-                        from: currentOffset + chunkBytes,
-                        fileSize: size,
-                        maxBytes: remainingSkip
-                    )
-                    skippedBytes += result.offset - currentOffset
-                    currentOffset = result.offset
-                    if result.foundNewline || currentOffset >= size {
-                        skippingOversizedLine = false
-                        if skippedBytes >= skipBudget { break }
-                        continue
-                    }
-                    skippingOversizedLine = true
-                    break
-                }
-                break
-            }
-
-            guard currentOffset > offset || !samples.isEmpty else {
-                return (0, true, nil)
-            }
-            guard let after = try? FileManager.default.attributesOfItem(atPath: path),
-                  let afterSize = (after[.size] as? NSNumber)?.int64Value else {
-                return (0, true, nil)
-            }
-            let afterInode = (after[.systemFileNumber] as? NSNumber)?.uint64Value ?? inode
-            let rotated = afterInode != inode || afterSize < size
-            let cp = makeCheckpoint(
-                rotated ? 0 : currentOffset,
-                complete: !rotated,
-                skippingLine: !rotated && skippingOversizedLine,
-                readInode: afterInode,
-                includeState: !rotated
-            )
-            let committed = store.saveSpeedCommitCount(rotated ? [] : samples, checkpoint: cp)
-            return (
-                committed.committed ? committed.inserted : 0,
-                true,
-                committed.committed ? nil : "Failed to commit Qwen speed backfill batch"
-            )
-        } catch {
-            return (0, true, error.localizedDescription)
-        }
     }
 }

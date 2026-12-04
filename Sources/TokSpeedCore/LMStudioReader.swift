@@ -407,7 +407,7 @@ enum LMStudioParser {
             ?? nonEmptyString(genInfo["indexedModelIdentifier"])
             ?? senderName
             ?? lastUsedModel
-            ?? "unknown"
+            ?? ""
 
         return Record(
             stableKey: stableKey,
@@ -748,20 +748,23 @@ final class LMStudioUsageCollector: UsageSourceCollector {
 
     private let directoriesProvider: () -> [String]
     private let batchLimit: Int
+    private let maxFileBytes: Int
     private(set) var filesReadCount = 0
 
-    init(directories: [String]? = nil, batchLimit: Int = 80) {
+    init(directories: [String]? = nil, batchLimit: Int = 80, maxFileBytes: Int = LMStudioParser.maxFileBytes) {
         if let directories {
             self.directoriesProvider = { directories }
         } else {
             self.directoriesProvider = { LMStudioParser.defaultDirectories() }
         }
         self.batchLimit = max(1, batchLimit)
+        self.maxFileBytes = max(1024, maxFileBytes)
     }
 
-    init(directoriesProvider: @escaping () -> [String], batchLimit: Int = 80) {
+    init(directoriesProvider: @escaping () -> [String], batchLimit: Int = 80, maxFileBytes: Int = LMStudioParser.maxFileBytes) {
         self.directoriesProvider = directoriesProvider
         self.batchLimit = max(1, batchLimit)
+        self.maxFileBytes = max(1024, maxFileBytes)
     }
 
     func collect(store: HistoryStore, now: Date) {
@@ -794,10 +797,37 @@ final class LMStudioUsageCollector: UsageSourceCollector {
         let batch = Array(pending.prefix(batchLimit))
         var totalWritten = 0
         var errorCount = 0
+        var skippedOversizedCount = 0
         var firstError: String?
 
+        func commitOversizedSkipCheckpoint(for file: LMStudioParser.DiscoveredFile, stamp: LocalFileStamp) {
+            let cp = IngestCheckpoint(
+                source: Self.checkpointSource,
+                location: file.path,
+                progress: stamp.fingerprint,
+                parserVersion: Self.parserVersion,
+                complete: true,
+                updatedAt: now
+            )
+            if store.saveUsageCommit([], checkpoint: cp) {
+                skippedOversizedCount += 1
+            } else {
+                errorCount += 1
+                if firstError == nil { firstError = "Failed to commit skip checkpoint for oversized LM Studio conversation \(file.convID)" }
+            }
+        }
+
         for file in batch {
-            guard let data = LMStudioParser.readFileData(at: file.path) else {
+            if file.stamp.size > off_t(maxFileBytes) {
+                commitOversizedSkipCheckpoint(for: file, stamp: file.stamp)
+                continue
+            }
+            guard let data = LMStudioParser.readFileData(at: file.path, maxBytes: maxFileBytes) else {
+                if let currentStamp = LocalFileStamp(file.path),
+                   currentStamp.size > off_t(maxFileBytes) {
+                    commitOversizedSkipCheckpoint(for: file, stamp: currentStamp)
+                    continue
+                }
                 errorCount += 1
                 if firstError == nil { firstError = "Unable to read LM Studio conversation \(file.convID)" }
                 continue
@@ -850,14 +880,18 @@ final class LMStudioUsageCollector: UsageSourceCollector {
         } else {
             phase = .warning
         }
-        let detail = pending.count > batch.count
-            ? "Scanned \(batch.count) of \(pending.count) pending LM Studio files"
-            : nil
+        var details: [String] = []
+        if skippedOversizedCount > 0 {
+            details.append("Skipped \(skippedOversizedCount) oversized LM Studio file\(skippedOversizedCount == 1 ? "" : "s") (> \(Fmt.bytes(Int64(maxFileBytes))))")
+        }
+        if pending.count > batch.count {
+            details.append("Scanned \(batch.count) of \(pending.count) pending LM Studio files")
+        }
         return SourceCollectReport(
             usagePhase: phase,
             usageRecordsWritten: totalWritten,
             usageError: firstError,
-            detail: detail
+            detail: details.isEmpty ? nil : details.joined(separator: " · ")
         )
     }
 }
@@ -871,20 +905,23 @@ final class LMStudioSpeedBackfiller: SpeedBackfillSource {
 
     private let directoriesProvider: () -> [String]
     private let batchLimit: Int
+    private let maxFileBytes: Int
     private(set) var filesReadCount = 0
 
-    init(directories: [String]? = nil, batchLimit: Int = 80) {
+    init(directories: [String]? = nil, batchLimit: Int = 80, maxFileBytes: Int = LMStudioParser.maxFileBytes) {
         if let directories {
             self.directoriesProvider = { directories }
         } else {
             self.directoriesProvider = { LMStudioParser.defaultDirectories() }
         }
         self.batchLimit = max(1, batchLimit)
+        self.maxFileBytes = max(1024, maxFileBytes)
     }
 
-    init(directoriesProvider: @escaping () -> [String], batchLimit: Int = 80) {
+    init(directoriesProvider: @escaping () -> [String], batchLimit: Int = 80, maxFileBytes: Int = LMStudioParser.maxFileBytes) {
         self.directoriesProvider = directoriesProvider
         self.batchLimit = max(1, batchLimit)
+        self.maxFileBytes = max(1024, maxFileBytes)
     }
 
     func backfill(store: HistoryStore, now: Date) -> SourceCollectReport {
@@ -913,10 +950,38 @@ final class LMStudioSpeedBackfiller: SpeedBackfillSource {
         let batch = Array(pending.prefix(batchLimit))
         var totalWritten = 0
         var errorCount = 0
+        var skippedOversizedCount = 0
         var firstError: String?
 
+        func commitOversizedSkipCheckpoint(for file: LMStudioParser.DiscoveredFile, stamp: LocalFileStamp) {
+            let cp = IngestCheckpoint(
+                source: Self.checkpointSource,
+                location: file.path,
+                progress: stamp.fingerprint,
+                parserVersion: Self.parserVersion,
+                complete: true,
+                updatedAt: now
+            )
+            let result = store.saveSpeedCommitCount([], checkpoint: cp)
+            if result.committed {
+                skippedOversizedCount += 1
+            } else {
+                errorCount += 1
+                if firstError == nil { firstError = "Failed to commit skip checkpoint for oversized LM Studio conversation \(file.convID)" }
+            }
+        }
+
         for file in batch {
-            guard let data = LMStudioParser.readFileData(at: file.path) else {
+            if file.stamp.size > off_t(maxFileBytes) {
+                commitOversizedSkipCheckpoint(for: file, stamp: file.stamp)
+                continue
+            }
+            guard let data = LMStudioParser.readFileData(at: file.path, maxBytes: maxFileBytes) else {
+                if let currentStamp = LocalFileStamp(file.path),
+                   currentStamp.size > off_t(maxFileBytes) {
+                    commitOversizedSkipCheckpoint(for: file, stamp: currentStamp)
+                    continue
+                }
                 errorCount += 1
                 if firstError == nil { firstError = "Unable to read LM Studio conversation \(file.convID)" }
                 continue
@@ -961,14 +1026,18 @@ final class LMStudioSpeedBackfiller: SpeedBackfillSource {
         } else {
             phase = .warning
         }
-        let detail = pending.count > batch.count
-            ? "Backfilled \(batch.count) of \(pending.count) pending LM Studio files"
-            : nil
+        var details: [String] = []
+        if skippedOversizedCount > 0 {
+            details.append("Skipped \(skippedOversizedCount) oversized LM Studio file\(skippedOversizedCount == 1 ? "" : "s") (> \(Fmt.bytes(Int64(maxFileBytes))))")
+        }
+        if pending.count > batch.count {
+            details.append("Backfilled \(batch.count) of \(pending.count) pending LM Studio files")
+        }
         return SourceCollectReport(
             speedBackfillPhase: phase,
             speedSamplesWritten: totalWritten,
             speedBackfillError: firstError,
-            detail: detail
+            detail: details.isEmpty ? nil : details.joined(separator: " · ")
         )
     }
 }

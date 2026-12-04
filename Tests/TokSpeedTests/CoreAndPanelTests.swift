@@ -548,6 +548,18 @@ func testPanel(previewDirectory: String?) throws {
                 "Missing bundled provider artwork: \(source.rawValue)")
         }
         precondition(ProviderLogo.image(source)?.isTemplate == true, "Missing template logo: \(source.rawValue)")
+        let initialLogo = card.subviews.compactMap { $0 as? NSImageView }.first!
+        let initialLabels = card.subviews.compactMap { $0 as? NSTextField }
+        precondition(initialLogo.contentTintColor == PanelStyle.color(active: false),
+            "SummaryMenuView.init must default icon tint to idle color: \(source.rawValue)")
+        precondition(initialLabels.allSatisfy { $0.textColor == PanelStyle.color(active: false) },
+            "SummaryMenuView.init must default label colors to idle color: \(source.rawValue)")
+        let classicCard = SummaryMenuView(source: source, frame: NSRect(x: 0, y: 0, width: PanelStyle.plotWidth, height: SpeedPanelView.legendHeight), layout: .classic)
+        let classicLogo = classicCard.subviews.compactMap { $0 as? NSImageView }.first!
+        let classicLabels = classicCard.subviews.compactMap { $0 as? NSTextField }
+        precondition(classicLogo.contentTintColor == PanelStyle.color(active: false) &&
+            classicLabels.allSatisfy { $0.textColor == PanelStyle.color(active: false) },
+            "Classic SummaryMenuView.init must default icon and labels to idle color: \(source.rawValue)")
         card.update(summary())
         XCTAssertEqual(card.toolTip, "Codex · test\ntest")
         let logo = card.subviews.compactMap { $0 as? NSImageView }.first!
@@ -810,8 +822,13 @@ func testPanel(previewDirectory: String?) throws {
             (.opencode, false, nil, [(63, 9), (58, 14), (51, 11), (42, 15), (37, 13), (31, 18), (25, 16)]),
             (.antigravity, true, 56, [(53, 50), (46, 65), (42, 56), (36, 58), (32, 54), (26, 64), (21, 58), (16, 71), (10, 55), (4, 60)]),
             (.hermes, false, nil, [(1507, 34), (1498, 41), (1489, 34), (1484, 42), (1477, 36)]),
-            (.cursor, false, nil, [(3180, 8.4)])
+            (.cursor, false, nil, [(3180, 8.4)]),
+            (.gemini, false, nil, []),
+            (.lmstudio, false, nil, [(54, 61), (47, 68), (39, 70), (29, 75), (19, 71), (10, 74)]),
+            (.pi, false, nil, [(51, 49), (44, 54), (34, 58), (24, 60), (13, 62)]),
+            (.qwen, true, 88, [(57, 72), (48, 79), (40, 82), (30, 85), (20, 91), (11, 86), (4, 88)])
         ]
+        precondition(Set(examples.map(\.0)) == Set(ToolOrder.popular), "Preview examples must cover all 10 platforms")
         let sampleSummaries = Dictionary(uniqueKeysWithValues: examples.map { entry -> (SourceMode, SpeedSummary) in
             let (source, active, live, readings) = entry
             let history = readings.map { point($0.0 * 60, $0.1) }
@@ -998,16 +1015,24 @@ func testPanel(previewDirectory: String?) throws {
         (0, .claude, "claude-opus-4-6", 184_000, 128_000, 14_200, 3_600),
         (0, .codex, "gpt-5.3-codex", 142_000, 96_000, 11_800, 4_200),
         (0, .opencode, "claude-sonnet-4-5", 64_000, 32_000, 6_400, 0),
+        (0, .lmstudio, "qwen3-32b-mlx", 84_000, nil, 9_600, 0),
         (1, .claude, "claude-opus-4-6", 220_000, 165_000, 18_500, 5_100),
         (1, .antigravity, "gemini-3-pro", 95_000, 48_000, 9_200, 2_800),
+        (1, .gemini, "gemini-2.5-pro", 112_000, 56_000, 10_400, 3_100),
         (2, .codex, "gpt-5.3-codex", 168_000, 112_000, 13_400, 3_900),
         (2, .hermes, "qwen3-coder", 52_000, nil, 5_100, 0),
+        (2, .pi, "claude-sonnet-4-5", 72_000, 48_000, 6_900, 1_100),
         (3, .claude, "claude-sonnet-4-5", 130_000, 82_000, 9_800, 1_400),
+        (3, .qwen, "qwen3-coder-plus", 126_000, 64_000, 11_200, 2_400),
         (4, .opencode, "gpt-5.3-codex", 88_000, 44_000, 7_600, 0),
+        (4, .gemini, "gemini-2.5-flash", 76_000, 38_000, 6_800, 1_200),
         (5, .claude, "claude-opus-4-6", 196_000, 140_000, 15_900, 4_400),
         (5, .cursor, "claude-sonnet-4-5", 46_000, nil, 4_100, 0),
-        (6, .codex, "gpt-5.3-codex", 118_000, 72_000, 8_900, 2_100)
+        (5, .lmstudio, "qwen3-32b-mlx", 68_000, nil, 7_400, 0),
+        (6, .codex, "gpt-5.3-codex", 118_000, 72_000, 8_900, 2_100),
+        (6, .qwen, "qwen3-coder-plus", 94_000, 42_000, 8_400, 1_800)
     ]
+    precondition(Set(usageFixtures.map(\.1)) == Set(ToolOrder.popular), "Usage preview fixtures must cover all 10 platforms")
     for (idx, item) in usageFixtures.enumerated() {
         let ts = calendar.date(byAdding: .day, value: -item.0, to: todayNoon)!.addingTimeInterval(Double(idx) * 180)
         previewUsage.append(UsageBucket(
@@ -1024,15 +1049,21 @@ func testPanel(previewDirectory: String?) throws {
         (0, .codex, "gpt-5.3-codex", .stream, 118.5, 0.56),
         (0, .opencode, "claude-sonnet-4-5", .e2e, 54.2, 1.15),
         (0, .cursor, "claude-sonnet-4-5", .turn, 21.4, nil),
+        (0, .lmstudio, "qwen3-32b-mlx", .stream, 74.2, 0.42),
+        (0, .qwen, "qwen3-coder-plus", .stream, 88.6, 0.54),
         (1, .claude, "claude-opus-4-6", .stream, 88.0, 0.78),
         (1, .codex, "gpt-5.3-codex", .stream, 124.0, 0.49),
         (1, .antigravity, "gemini-3-pro", .e2e, 63.8, 1.05),
+        (1, .pi, "claude-sonnet-4-5", .e2e, 62.4, nil),
         (2, .claude, "claude-opus-4-6", .stream, 95.3, 0.81),
         (2, .opencode, "claude-sonnet-4-5", .e2e, 48.6, 1.28),
         (2, .cursor, "claude-sonnet-4-5", .turn, 18.7, nil),
+        (2, .lmstudio, "qwen3-32b-mlx", .stream, 71.8, 0.46),
         (3, .codex, "gpt-5.3-codex", .stream, 112.0, 0.62),
         (3, .antigravity, "gemini-3-pro", .e2e, 58.2, 1.12),
+        (3, .qwen, "qwen3-coder-plus", .stream, 84.3, 0.58),
         (4, .claude, "claude-opus-4-6", .stream, 84.5, 0.95),
+        (4, .pi, "claude-sonnet-4-5", .e2e, 59.1, nil),
         (5, .codex, "gpt-5.3-codex", .stream, 129.4, 0.51),
         (5, .opencode, "claude-sonnet-4-5", .e2e, 51.9, 1.18),
         (5, .cursor, "claude-sonnet-4-5", .turn, 24.1, nil),

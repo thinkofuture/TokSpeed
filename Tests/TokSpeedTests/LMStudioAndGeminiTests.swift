@@ -130,7 +130,7 @@ final class LMStudioAndGeminiTests: XCTestCase {
         ]
         try writeJSON(conv1, to: conv1URL)
 
-        // Legacy flat genInfo stored in ~/.cache/lm-studio/conversations/*.json (model fallback to senderName / lastUsedModel / unknown)
+        // Legacy flat genInfo stored in ~/.cache/lm-studio/conversations/*.json (model fallback to senderName / lastUsedModel / "")
         let conv2URL = legacyCacheDir.appendingPathComponent("legacy-flat.json")
         let conv2: [String: Any] = [
             "name": "Legacy Cache Chat",
@@ -164,6 +164,27 @@ final class LMStudioAndGeminiTests: XCTestCase {
         ]
         try writeJSON(conv2, to: conv2URL)
 
+        // Conversation with missing model metadata must normalize to "" (never "unknown").
+        let convNoModelURL = primaryDir.appendingPathComponent("no-model.conversation.json")
+        let convNoModel: [String: Any] = [
+            "name": "No Model Chat",
+            "createdAt": 1_752_500_060_000,
+            "messages": [[
+                "versions": [[
+                    "role": "assistant",
+                    "type": "singleStep",
+                    "genInfo": [
+                        "stats": [
+                            "promptTokensCount": 120,
+                            "predictedTokensCount": 40,
+                            "tokensPerSecond": 40.0
+                        ]
+                    ]
+                ]]
+            ]]
+        ]
+        try writeJSON(convNoModel, to: convNoModelURL)
+
         // Non-conversation JSON in same directory must be ignored cleanly without error.
         try writeJSON(["theme": "dark"], to: primaryDir.appendingPathComponent("settings.json"))
 
@@ -176,12 +197,12 @@ final class LMStudioAndGeminiTests: XCTestCase {
         let speedReport = backfiller.backfill(store: store, now: now)
 
         XCTAssertEqual(usageReport.usagePhase, .ok)
-        XCTAssertEqual(usageReport.usageRecordsWritten, 4)
+        XCTAssertEqual(usageReport.usageRecordsWritten, 5)
         XCTAssertEqual(speedReport.speedBackfillPhase, .ok)
-        XCTAssertEqual(speedReport.speedSamplesWritten, 4)
+        XCTAssertEqual(speedReport.speedSamplesWritten, 5)
 
         let buckets = store.usageBuckets(query: UsageQuery(sources: [.lmstudio]))
-        XCTAssertEqual(buckets.count, 4)
+        XCTAssertEqual(buckets.count, 5)
         XCTAssertTrue(buckets.allSatisfy { $0.cachedInput == nil }, "LM Studio must honestly keep cachedInput == nil")
 
         let byScope = Dictionary(uniqueKeysWithValues: buckets.map { ($0.scope, $0) })
@@ -202,6 +223,11 @@ final class LMStudioAndGeminiTests: XCTestCase {
 
         let lastUsedFallbackRec = byScope["lmstudio:legacy-flat:m0:v1:s0"]
         XCTAssertEqual(lastUsedFallbackRec?.model, "mistral-nemo")
+
+        let noModelRec = byScope["lmstudio:no-model:m0:v0:s0"]
+        XCTAssertEqual(noModelRec?.model, "", "Missing model name must normalize to empty string")
+        let speedByID = Dictionary(uniqueKeysWithValues: store.speedSamples(query: SpeedHistoryQuery(sources: [.lmstudio])).map { ($0.sampleID, $0) })
+        XCTAssertEqual(speedByID["lmstudio:no-model:m0:v0:s0"]?.model, "")
     }
 
     // MARK: - 2. LM Studio Deterministic Timestamps (No Drift / No Duplicate on Append)
@@ -833,6 +859,11 @@ final class LMStudioAndGeminiTests: XCTestCase {
             [
                 "id": "t4", "type": "gemini", "timestamp": "2026-05-02T12:00:04Z", "model": "gemini-2.5-flash",
                 "tokens": ["input": 400, "output": 100]
+            ],
+            // Case 5: tool tokens without raw input field must still set inputReported = true so effectiveTotal retains tool tokens
+            [
+                "id": "t5", "type": "gemini", "timestamp": "2026-05-02T12:00:05Z", "model": "gemini-2.5-flash",
+                "tokens": ["tool": 80, "output": 120]
             ]
         ]
         try writeJSONLines(rows, to: chatsDir.appendingPathComponent("session-norm.jsonl"))
@@ -856,14 +887,20 @@ final class LMStudioAndGeminiTests: XCTestCase {
 
         XCTAssertNil(byScope["gemini:norm-sess:t4"]?.cachedInput)
 
+        let t5 = try XCTUnwrap(byScope["gemini:norm-sess:t5"])
+        XCTAssertEqual(t5.input, 80)
+        XCTAssertTrue(t5.inputReported, "tool-only tokens must report input so effectiveTotal does not drop tool tokens")
+        XCTAssertEqual(t5.output, 120)
+        XCTAssertEqual(t5.effectiveTotal, 200)
+
         // Verify SQL cacheHitRate uses includedInInput: (420 + 200 + 500) / (1050 + 800 + 1000) = 1120 / 2850.
         let summary = store.usageSummary(query: UsageQuery(sources: [.gemini]))
         XCTAssertEqual(summary.cacheHitRate ?? -1, 1120.0 / 2850.0, accuracy: 0.0001)
-        // Verify SQL reasoningRate uses includedInOutput: (150 + 50 + 150) / (350 + 150 + 350 + 100) = 350 / 950.
-        XCTAssertEqual(summary.reasoningRate ?? -1, 350.0 / 950.0, accuracy: 0.0001)
+        // Verify SQL reasoningRate uses includedInOutput: (150 + 50 + 150) / (350 + 150 + 350 + 100 + 120) = 350 / 1070.
+        XCTAssertEqual(summary.reasoningRate ?? -1, 350.0 / 1070.0, accuracy: 0.0001)
     }
 
-    // MARK: - 8. Gemini Oversized Single-Line Stream Skip Without OOM
+    // MARK: - 8. Gemini Oversized Single-Line Stream Skip Without OOM (Single-Chunk & Multi-Chunk)
 
     func testGeminiOversizedLineStreamSkip() throws {
         let root = try makeTempDir("TokSpeedGeminiOversized")
@@ -874,21 +911,232 @@ final class LMStudioAndGeminiTests: XCTestCase {
         let jsonlURL = chatsDir.appendingPathComponent("session-huge.jsonl")
 
         let header = #"{"sessionId":"huge-sess","startTime":"2026-05-03T08:00:00Z"}"#
-        let hugeLine = #"{"id":"blob","type":"user","content":""# + String(repeating: "X", count: 32_768) + #""}"#
+        // Valid "type":"gemini" rows with real tokens that exceed maxLineBytes must NEVER be ingested!
+        let singleChunkOversizedGemini = #"{"id":"huge-gemini-1","type":"gemini","timestamp":"2026-05-03T08:00:02Z","model":"gemini-2.5-pro","content":""#
+            + String(repeating: "A", count: 8_192)
+            + #"","tokens":{"input":9999,"output":8888,"total":18887}}"#
+        let crossChunkOversizedGemini = #"{"id":"huge-gemini-2","type":"gemini","timestamp":"2026-05-03T08:00:03Z","model":"gemini-2.5-pro","content":""#
+            + String(repeating: "B", count: 24_576)
+            + #"","tokens":{"input":7777,"output":6666,"total":14443}}"#
+        // Oversized line ending mid-chunk right past maxLineBytes (2048 < ~2600 < 3072)
+        let boundaryOversizedGemini = #"{"id":"huge-gemini-3","type":"gemini","timestamp":"2026-05-03T08:00:04Z","model":"gemini-2.5-pro","content":""#
+            + String(repeating: "C", count: 2_500)
+            + #"","tokens":{"input":3333,"output":2222,"total":5555}}"#
         let validMsg = #"{"id":"ok-1","type":"gemini","timestamp":"2026-05-03T08:00:05Z","model":"gemini-2.5-pro","tokens":{"input":500,"output":120,"cached":100,"total":620}}"#
-        try ([header, hugeLine, validMsg].joined(separator: "\n") + "\n").write(to: jsonlURL, atomically: true, encoding: .utf8)
+        try ([header, singleChunkOversizedGemini, crossChunkOversizedGemini, boundaryOversizedGemini, validMsg]
+            .joined(separator: "\n") + "\n")
+            .write(to: jsonlURL, atomically: true, encoding: .utf8)
+
+        // Case 1: Single-chunk read (readChunkBytes == 1 MiB >> file size, maxLineBytes == 2048)
+        // Oversized gemini lines inside a single read chunk must be blocked directly before processLine.
+        let storeSingle = HistoryStore(path: root.appendingPathComponent("single-chunk.sqlite").path)
+        let collectorSingle = GeminiUsageCollector(
+            root: root.appendingPathComponent(".gemini").path,
+            maxLineBytes: 2048,
+            readChunkBytes: 1 << 20
+        )
+        let reportSingle = collectorSingle.collectWithReport(store: storeSingle, now: Date())
+        XCTAssertEqual(reportSingle.usagePhase, .ok)
+        XCTAssertEqual(reportSingle.usageRecordsWritten, 1)
+        let bucketsSingle = storeSingle.usageBuckets(query: UsageQuery(sources: [.gemini]))
+        XCTAssertEqual(bucketsSingle.count, 1, "Oversized gemini lines within a single read chunk must be skipped")
+        XCTAssertEqual(bucketsSingle.first?.scope, "gemini:huge-sess:ok-1")
+        XCTAssertEqual(bucketsSingle.first?.input, 500)
+        XCTAssertEqual(bucketsSingle.first?.output, 120)
+
+        // Case 2: Multi-chunk read (readChunkBytes == 1024 < maxLineBytes == 2048)
+        // Exercises the real cross-chunk `skippingOversized` stream-skip state machine without OOM.
+        let storeMulti = HistoryStore(path: root.appendingPathComponent("multi-chunk.sqlite").path)
+        let collectorMulti = GeminiUsageCollector(
+            root: root.appendingPathComponent(".gemini").path,
+            maxLineBytes: 2048,
+            readChunkBytes: 1024
+        )
+        let reportMulti = collectorMulti.collectWithReport(store: storeMulti, now: Date())
+        XCTAssertEqual(reportMulti.usagePhase, .ok)
+        XCTAssertEqual(reportMulti.usageRecordsWritten, 1)
+        let bucketsMulti = storeMulti.usageBuckets(query: UsageQuery(sources: [.gemini]))
+        XCTAssertEqual(bucketsMulti.count, 1, "Cross-chunk oversized gemini lines must be stream-skipped without losing valid tail rows")
+        XCTAssertEqual(bucketsMulti.first?.scope, "gemini:huge-sess:ok-1")
+        XCTAssertEqual(bucketsMulti.first?.input, 500)
+        XCTAssertEqual(bucketsMulti.first?.output, 120)
+    }
+
+    // MARK: - 8b. Gemini Same-ID Cross-Scan Model Mutation Must Not Duplicate Rows
+
+    func testGeminiSameIDModelChangeAcrossScansDoesNotDuplicate() throws {
+        let root = try makeTempDir("TokSpeedGeminiStableModelPK")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let chatsDir = root.appendingPathComponent(".gemini/tmp/proj/chats")
+        let jsonlURL = chatsDir.appendingPathComponent("session-model-change.jsonl")
+        let now = Date(timeIntervalSince1970: 1_777_700_000)
+
+        // Pass 1: initial token-bearing gemini row with missing model ("")
+        let pass1Rows: [[String: Any]] = [
+            ["sessionId": "pk-sess", "startTime": "2026-05-05T10:00:00Z"],
+            [
+                "id": "m-change",
+                "type": "gemini",
+                "timestamp": "2026-05-05T10:00:05Z",
+                "tokens": ["input": 1000, "output": 120, "total": 1120]
+            ]
+        ]
+        try writeJSONLines(pass1Rows, to: jsonlURL)
 
         let store = HistoryStore(path: root.appendingPathComponent("history.sqlite").path)
-        let collector = GeminiUsageCollector(root: root.appendingPathComponent(".gemini").path, maxLineBytes: 4096)
-        let report = collector.collectWithReport(store: store, now: Date())
+        let collector = GeminiUsageCollector(root: root.appendingPathComponent(".gemini").path)
 
-        XCTAssertEqual(report.usagePhase, .ok)
-        XCTAssertEqual(report.usageRecordsWritten, 1)
-        let buckets = store.usageBuckets(query: UsageQuery(sources: [.gemini]))
-        XCTAssertEqual(buckets.count, 1)
-        XCTAssertEqual(buckets.first?.scope, "gemini:huge-sess:ok-1")
-        XCTAssertEqual(buckets.first?.input, 500)
-        XCTAssertEqual(buckets.first?.output, 120)
+        let r1 = collector.collectWithReport(store: store, now: now)
+        XCTAssertEqual(r1.usagePhase, .ok)
+        XCTAssertEqual(r1.usageRecordsWritten, 1)
+        let b1 = store.usageBuckets(query: UsageQuery(sources: [.gemini]))
+        XCTAssertEqual(b1.count, 1)
+        XCTAssertEqual(b1[0].model, "")
+        XCTAssertEqual(b1[0].output, 120)
+
+        // Pass 2: append richer update for the SAME id that now populates model = "gemini-2.5-pro".
+        // The SQLite PK (source, scope, model, bucket_kind, bucket_start) must remain stable so no 2nd row is inserted!
+        let pass2Rows = pass1Rows + [
+            [
+                "id": "m-change",
+                "type": "gemini",
+                "timestamp": "2026-05-05T10:00:09Z",
+                "model": "gemini-2.5-pro",
+                "tokens": ["input": 1000, "output": 260, "thoughts": 40, "total": 1300]
+            ]
+        ]
+        try writeJSONLines(pass2Rows, to: jsonlURL)
+
+        let r2 = collector.collectWithReport(store: store, now: now.addingTimeInterval(30))
+        XCTAssertEqual(r2.usagePhase, .ok)
+        let b2 = store.usageBuckets(query: UsageQuery(sources: [.gemini]))
+        XCTAssertEqual(b2.count, 1, "Same message ID must update in place instead of inserting a duplicate row when model changes across scans")
+        XCTAssertEqual(b2[0].scope, "gemini:pk-sess:m-change")
+        XCTAssertEqual(b2[0].model, "")
+        XCTAssertEqual(b2[0].output, 300) // 260 + 40 thoughts
+        XCTAssertEqual(b2[0].effectiveTotal, 1300)
+    }
+
+    // MARK: - 8c. Oversized Single-File JSON Writes Complete Skip Checkpoint (LM Studio & Gemini Legacy)
+
+    func testLMStudioAndGeminiOversizedJSONFilesCommitCompleteSkipCheckpoint() throws {
+        let root = try makeTempDir("TokSpeedOversizedJSONSkip")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date(timeIntervalSince1970: 1_777_800_000)
+
+        // 1. LM Studio: one oversized conversation JSON (> 2048 B) + one normal conversation JSON
+        let lmDir = root.appendingPathComponent("lmstudio")
+        let lmHugeURL = lmDir.appendingPathComponent("huge.conversation.json")
+        let lmSmallURL = lmDir.appendingPathComponent("small.conversation.json")
+        let lmHuge: [String: Any] = [
+            "name": String(repeating: "H", count: 4096),
+            "createdAt": 1_752_950_000_000,
+            "messages": [[
+                "versions": [[
+                    "role": "assistant",
+                    "type": "singleStep",
+                    "genInfo": [
+                        "identifier": "huge-model",
+                        "stats": ["promptTokensCount": 100, "predictedTokensCount": 50, "tokensPerSecond": 50.0]
+                    ]
+                ]]
+            ]]
+        ]
+        let lmSmall: [String: Any] = [
+            "name": "Small Chat",
+            "createdAt": 1_752_950_010_000,
+            "messages": [[
+                "versions": [[
+                    "role": "assistant",
+                    "type": "singleStep",
+                    "genInfo": [
+                        "identifier": "small-model",
+                        "stats": ["promptTokensCount": 150, "predictedTokensCount": 60, "tokensPerSecond": 60.0]
+                    ]
+                ]]
+            ]]
+        ]
+        try writeJSON(lmHuge, to: lmHugeURL)
+        try writeJSON(lmSmall, to: lmSmallURL)
+
+        let store = HistoryStore(path: root.appendingPathComponent("history.sqlite").path)
+        let lmUsage = LMStudioUsageCollector(directories: [lmDir.path], maxFileBytes: 2048)
+        let lmSpeed = LMStudioSpeedBackfiller(directories: [lmDir.path], maxFileBytes: 2048)
+
+        let lmU1 = lmUsage.collectWithReport(store: store, now: now)
+        let lmS1 = lmSpeed.backfill(store: store, now: now)
+        XCTAssertEqual(lmU1.usagePhase, .ok)
+        XCTAssertEqual(lmU1.usageRecordsWritten, 1)
+        XCTAssertEqual(lmUsage.filesReadCount, 1, "Oversized LM Studio file must be skipped before reading contents")
+        XCTAssertTrue(lmU1.detail?.contains("Skipped 1 oversized") == true)
+        XCTAssertEqual(lmS1.speedBackfillPhase, .ok)
+        XCTAssertEqual(lmS1.speedSamplesWritten, 1)
+        XCTAssertEqual(lmSpeed.filesReadCount, 1, "Oversized LM Studio file must be skipped before reading contents")
+        XCTAssertTrue(lmS1.detail?.contains("Skipped 1 oversized") == true)
+
+        let lmUsageCP = try XCTUnwrap(store.checkpoint(source: LMStudioUsageCollector.checkpointSource, location: lmHugeURL.path))
+        XCTAssertTrue(lmUsageCP.complete, "Oversized LM Studio file must record complete=true skip checkpoint")
+        let lmSpeedCP = try XCTUnwrap(store.checkpoint(source: LMStudioSpeedBackfiller.checkpointSource, location: lmHugeURL.path))
+        XCTAssertTrue(lmSpeedCP.complete, "Oversized LM Studio file must record complete=true speed skip checkpoint")
+
+        // Second pass must NOT retry or error on the skipped oversized file.
+        let lmU2 = lmUsage.collectWithReport(store: store, now: now.addingTimeInterval(60))
+        let lmS2 = lmSpeed.backfill(store: store, now: now.addingTimeInterval(60))
+        XCTAssertEqual(lmU2.usagePhase, .ok)
+        XCTAssertEqual(lmU2.usageRecordsWritten, 0)
+        XCTAssertEqual(lmUsage.filesReadCount, 1)
+        XCTAssertEqual(lmS2.speedBackfillPhase, .ok)
+        XCTAssertEqual(lmS2.speedSamplesWritten, 0)
+        XCTAssertEqual(lmSpeed.filesReadCount, 1)
+
+        // 2. Gemini CLI legacy monolithic JSON: one oversized (> 2048 B) + one normal
+        let geminiChats = root.appendingPathComponent(".gemini/tmp/proj/chats")
+        let gemHugeURL = geminiChats.appendingPathComponent("session-huge.json")
+        let gemSmallURL = geminiChats.appendingPathComponent("session-small.json")
+        let gemHuge: [String: Any] = [
+            "sessionId": "gem-huge",
+            "startTime": "2026-05-06T09:00:00Z",
+            "messages": [[
+                "id": "h1",
+                "type": "gemini",
+                "timestamp": "2026-05-06T09:00:01Z",
+                "model": "gemini-2.5-pro",
+                "content": String(repeating: "G", count: 4096),
+                "tokens": ["input": 500, "output": 100, "total": 600]
+            ]]
+        ]
+        let gemSmall: [String: Any] = [
+            "sessionId": "gem-small",
+            "startTime": "2026-05-06T09:05:00Z",
+            "messages": [[
+                "id": "s1",
+                "type": "gemini",
+                "timestamp": "2026-05-06T09:05:01Z",
+                "model": "gemini-2.5-flash",
+                "tokens": ["input": 200, "output": 50, "total": 250]
+            ]]
+        ]
+        try writeJSON(gemHuge, to: gemHugeURL)
+        try writeJSON(gemSmall, to: gemSmallURL)
+
+        let gemCollector = GeminiUsageCollector(
+            root: root.appendingPathComponent(".gemini").path,
+            maxJSONFileBytes: 2048
+        )
+        let gemR1 = gemCollector.collectWithReport(store: store, now: now)
+        XCTAssertEqual(gemR1.usagePhase, .ok)
+        XCTAssertEqual(gemR1.usageRecordsWritten, 1)
+        XCTAssertEqual(gemCollector.filesReadCount, 1, "Oversized Gemini legacy JSON must be skipped before reading")
+        XCTAssertTrue(gemR1.detail?.contains("Skipped 1 oversized") == true)
+        let gemCP = try XCTUnwrap(store.checkpoint(source: GeminiUsageCollector.checkpointSource, location: gemHugeURL.path))
+        XCTAssertTrue(gemCP.complete, "Oversized Gemini legacy JSON must record complete=true skip checkpoint")
+
+        // Second pass must NOT retry or error.
+        let gemR2 = gemCollector.collectWithReport(store: store, now: now.addingTimeInterval(60))
+        XCTAssertEqual(gemR2.usagePhase, .ok)
+        XCTAssertEqual(gemR2.usageRecordsWritten, 0)
+        XCTAssertEqual(gemCollector.filesReadCount, 1)
     }
 
     // MARK: - 9. Gemini Honest No-Speed Boundary

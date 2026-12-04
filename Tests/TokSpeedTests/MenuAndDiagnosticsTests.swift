@@ -846,4 +846,87 @@ final class MenuAndDiagnosticsTests: XCTestCase {
         XCTAssertTrue(diagnostics.fullReportText.contains("9/9"),
                       "Exact '<source>:speed' checkpoint must win over fuzzy match: \(diagnostics.fullReportText)")
     }
+
+    func testDiagnosticsOmitsSpeedBackfillForUsageOnlySources() throws {
+        let (store, _) = try makeTempStore()
+        let collector = UsageCollector(store: store, collectors: [])
+        let controller = DiagnosticsWindowController(
+            store: store,
+            collector: collector,
+            liveDataProvider: { DiagnosticsLivePayload(sources: [], integrations: [], reportLines: []) }
+        )
+        defer { controller.window?.close() }
+
+        let now = Date()
+        let status = CollectorStatusSnapshot(
+            isRunning: false,
+            lastRunAt: now,
+            lastCompletedAt: now,
+            lastDuration: 0.25,
+            sources: [
+                .gemini: SourceCollectorStatus(
+                    source: .gemini,
+                    usagePhase: .ok,
+                    usageLastScanAt: now,
+                    usageRecordsWrittenLastRun: 4,
+                    usageLastError: nil,
+                    speedBackfillPhase: .idle,
+                    speedBackfillLastScanAt: nil,
+                    speedSamplesWrittenLastRun: 0,
+                    speedBackfillLastError: nil,
+                    detail: nil
+                ),
+                .lmstudio: SourceCollectorStatus(
+                    source: .lmstudio,
+                    usagePhase: .ok,
+                    usageLastScanAt: now,
+                    usageRecordsWrittenLastRun: 2,
+                    usageLastError: nil,
+                    speedBackfillPhase: .ok,
+                    speedBackfillLastScanAt: now,
+                    speedSamplesWrittenLastRun: 2,
+                    speedBackfillLastError: nil,
+                    detail: nil
+                )
+            ]
+        )
+        controller.apply(viewData: DiagnosticsViewData(
+            liveSources: [],
+            integrations: [],
+            databaseStats: nil,
+            collectorStatus: status,
+            checkpoints: []
+        ))
+
+        let report = controller.fullReportText
+        let geminiSectionStart = try XCTUnwrap(report.range(of: "Gemini CLI:"))
+        let lmSectionStart = try XCTUnwrap(report.range(of: "LM Studio:"))
+        let geminiBlock = String(report[geminiSectionStart.lowerBound..<lmSectionStart.lowerBound])
+        let lmBlock = String(report[lmSectionStart.lowerBound...])
+
+        XCTAssertTrue(geminiBlock.contains(L10n.text("Usage")), "Gemini CLI must still report Usage status")
+        XCTAssertFalse(geminiBlock.contains(L10n.text("Speed backfill")),
+                       "Usage-only Gemini CLI must not show misleading Speed backfill line: \(geminiBlock)")
+        XCTAssertFalse(geminiBlock.contains(L10n.text("Not scanned yet")),
+                       "Usage-only Gemini CLI must not show 'Not scanned yet': \(geminiBlock)")
+        XCTAssertTrue(lmBlock.contains(L10n.text("Speed backfill")),
+                      "LM Studio supports speed backfill and must keep displaying it")
+
+        // Verify the rendered view hierarchy has no "Speed backfill · Not scanned yet" label for Gemini.
+        func collectLabels(in view: NSView) -> [String] {
+            var texts: [String] = []
+            if let field = view as? NSTextField {
+                texts.append(field.stringValue)
+            }
+            for child in view.subviews {
+                texts.append(contentsOf: collectLabels(in: child))
+            }
+            return texts
+        }
+        let allLabels = collectLabels(in: try XCTUnwrap(controller.window?.contentView))
+        XCTAssertFalse(
+            allLabels.contains { $0.contains(L10n.text("Speed backfill")) && $0.contains(L10n.text("Not scanned yet")) },
+            "Gemini CLI collector row must not render 'Speed backfill · Not scanned yet': \(allLabels)"
+        )
+    }
 }
