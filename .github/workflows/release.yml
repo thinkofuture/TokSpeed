@@ -1,0 +1,261 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.2.0 or v0.2.0; defaults to Resources/Info.plist)'
+        required: false
+        type: string
+        default: ''
+      dry_run:
+        description: 'Build, test, and verify artifacts without creating a GitHub Release'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version and build number
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "push" && "$REF_TYPE" == "tag" ]]; then
+            RAW_TAG="$REF_NAME"
+            VERSION="${RAW_TAG#[vV]}"
+            DRY_RUN="false"
+          else
+            if [[ -n "$INPUT_VERSION" ]]; then
+              VERSION="${INPUT_VERSION#[vV]}"
+            else
+              VERSION="$(plutil -extract CFBundleShortVersionString raw -o - Resources/Info.plist)"
+              VERSION="${VERSION#[vV]}"
+            fi
+            RAW_TAG="v${VERSION}"
+            if [[ "$INPUT_DRY_RUN" == "false" ]]; then
+              DRY_RUN="false"
+            else
+              DRY_RUN="true"
+            fi
+          fi
+
+          SEMVER_REGEX='^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+          if [[ ! "$VERSION" =~ $SEMVER_REGEX ]]; then
+            echo "Error: resolved release version '$VERSION' is not valid SemVer." >&2
+            exit 1
+          fi
+
+          IS_PRERELEASE="false"
+          if [[ "$VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          {
+            echo "tag=$RAW_TAG"
+            echo "version=$VERSION"
+            echo "build_number=$RUN_NUMBER"
+            echo "dry_run=$DRY_RUN"
+            echo "is_prerelease=$IS_PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved release metadata: tag=$RAW_TAG version=$VERSION build=$RUN_NUMBER dry_run=$DRY_RUN prerelease=$IS_PRERELEASE"
+
+      - name: Run Universal Binary test gate and Cask syntax check
+        env:
+          UNIVERSAL: "1"
+        run: |
+          set -euo pipefail
+          bash scripts/test.sh
+          ruby -c Casks/tokspeed.rb
+
+      - name: Import optional Developer ID signing certificate
+        id: signing
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_P12_PASSWORD: ${{ secrets.MACOS_CERT_P12_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${MACOS_CERT_P12_BASE64:-}" || -z "${MACOS_SIGN_IDENTITY:-}" ]]; then
+            echo "SIGN_IDENTITY=-" >> "$GITHUB_ENV"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "No Developer ID certificate secrets configured; continuing with ad-hoc signing ('-')."
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/tokspeed-release.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/tokspeed-signing-cert.p12"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+
+          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          chmod 600 "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" \
+            -P "${MACOS_CERT_P12_PASSWORD:-}" \
+            -A \
+            -t cert \
+            -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r line; do
+            trimmed="$(echo "$line" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')"
+            [[ -n "$trimmed" ]] && EXISTING_KEYCHAINS+=("$trimmed")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$KEYCHAIN_PATH" ${EXISTING_KEYCHAINS[@]+"${EXISTING_KEYCHAINS[@]}"}
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          {
+            echo "SIGN_IDENTITY=$MACOS_SIGN_IDENTITY"
+            echo "CODESIGN_KEYCHAIN=$KEYCHAIN_PATH"
+          } >> "$GITHUB_ENV"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+          echo "Imported Developer ID certificate into temporary keychain."
+
+      - name: Build and package Universal Binary release
+        id: package
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+          APPLE_NOTARY_KEYCHAIN_PROFILE: ${{ secrets.APPLE_NOTARY_KEYCHAIN_PROFILE }}
+          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          bash scripts/package-release.sh \
+            --version "$VERSION" \
+            --build-number "$BUILD_NUMBER" \
+            --output-dir dist \
+            --universal 1
+
+          NOTARIZED="false"
+          if [[ "${SIGN_IDENTITY:--}" != "-" ]]; then
+            if [[ -n "${APPLE_NOTARY_KEYCHAIN_PROFILE:-}" ]] || \
+               [[ -n "${APPLE_NOTARY_APPLE_ID:-}" && -n "${APPLE_NOTARY_TEAM_ID:-}" && -n "${APPLE_NOTARY_PASSWORD:-}" ]]; then
+              NOTARIZED="true"
+            fi
+          fi
+          echo "notarized=$NOTARIZED" >> "$GITHUB_OUTPUT"
+
+      - name: Verify SHA256SUMS.txt and disk image integrity
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            shasum -a 256 -c SHA256SUMS.txt
+          )
+          hdiutil verify "dist/TokSpeed-${VERSION}-universal.dmg"
+
+          {
+            echo "## TokSpeed v${VERSION} Release Artifacts"
+            echo ""
+            echo '```text'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up temporary signing keychain
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -f "$RUNNER_TEMP/tokspeed-signing-cert.p12"
+          if [[ -n "${CODESIGN_KEYCHAIN:-}" && -f "$CODESIGN_KEYCHAIN" ]]; then
+            security delete-keychain "$CODESIGN_KEYCHAIN" || true
+          fi
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && steps.meta.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          NOTARIZED: ${{ steps.package.outputs.notarized }}
+        run: |
+          set -euo pipefail
+
+          DMG_FILE="dist/TokSpeed-${VERSION}-universal.dmg"
+          ZIP_FILE="dist/TokSpeed-${VERSION}-universal.zip"
+          SUMS_FILE="dist/SHA256SUMS.txt"
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+
+          {
+            echo "## TokSpeed v${VERSION}"
+            echo ""
+            echo "Universal Binary for macOS 13+ (\`arm64\` Apple Silicon + \`x86_64\` Intel). Local logs only — zero network requests, zero third-party dependencies."
+            echo ""
+            echo "### Install via Homebrew Cask"
+            echo ""
+            echo '```sh'
+            echo "brew tap thinkofuture/tokspeed https://github.com/thinkofuture/TokSpeed"
+            echo "brew install --cask tokspeed"
+            echo '```'
+            echo ""
+            echo "### Verify Checksums"
+            echo ""
+            echo '```sh'
+            echo "shasum -a 256 -c SHA256SUMS.txt"
+            echo '```'
+            echo ""
+            echo '```text'
+            cat "$SUMS_FILE"
+            echo '```'
+            echo ""
+            if [[ "$NOTARIZED" == "true" ]]; then
+              echo "> This release is signed with an Apple Developer ID and notarized."
+            else
+              echo "### First Launch (Ad-hoc Signed Build)"
+              echo ""
+              echo "This build is ad-hoc signed without Apple notarization. If macOS Gatekeeper blocks launch, run:"
+              echo ""
+              echo '```sh'
+              echo "xattr -dr com.apple.quarantine /Applications/TokSpeed.app"
+              echo '```'
+            fi
+          } > "$NOTES_FILE"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG_FILE" "$ZIP_FILE" "$SUMS_FILE" --clobber
+            gh release edit "$TAG" --notes-file "$NOTES_FILE"
+          else
+            CREATE_ARGS=(
+              "$TAG"
+              "$DMG_FILE"
+              "$ZIP_FILE"
+              "$SUMS_FILE"
+              --title "TokSpeed v${VERSION}"
+              --notes-file "$NOTES_FILE"
+            )
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh release create "${CREATE_ARGS[@]}"
+          fi
