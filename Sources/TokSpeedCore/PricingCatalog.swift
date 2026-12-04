@@ -654,6 +654,49 @@ struct PricingCatalog: Equatable {
         )
     }
 
+    func summarize(costGroups: [UsageCostGroup]) -> CostEstimateSummary {
+        guard !costGroups.isEmpty else { return .empty }
+        var totalUSD = 0.0
+        var pricedCount = 0
+        var unpricedCount = 0
+        var pricedTokens: Int64 = 0
+        var unpricedTokens: Int64 = 0
+
+        for group in costGroups {
+            let groupCount = max(0, group.count)
+            let groupTokens = max(0, group.total)
+            if let usd = estimateUSD(
+                source: group.source,
+                model: group.model,
+                uncachedInput: group.uncachedInput,
+                cachedInput: group.cachedInput,
+                visibleOutput: group.visibleOutput,
+                reasoning: group.reasoning
+            ) {
+                totalUSD += usd
+                pricedCount += groupCount
+                pricedTokens = clampedAdd(pricedTokens, groupTokens)
+            } else {
+                unpricedCount += groupCount
+                unpricedTokens = clampedAdd(unpricedTokens, groupTokens)
+            }
+        }
+
+        return CostEstimateSummary(
+            estimatedUSD: (pricedCount > 0 && totalUSD.isFinite) ? totalUSD : nil,
+            pricedCount: pricedCount,
+            unpricedCount: unpricedCount,
+            pricedTokens: pricedTokens,
+            unpricedTokens: unpricedTokens
+        )
+    }
+
+    func summarizeByGroup(costGroups: [UsageCostGroup]) -> [String: CostEstimateSummary] {
+        guard !costGroups.isEmpty else { return [:] }
+        let grouped = Dictionary(grouping: costGroups, by: \.groupKey)
+        return grouped.mapValues { summarize(costGroups: $0) }
+    }
+
     // MARK: - Formatting
 
     func formatUSD(_ usd: Double, locale: Locale = Locale(identifier: L10n.language)) -> String {
