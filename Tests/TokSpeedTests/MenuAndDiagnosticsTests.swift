@@ -107,7 +107,7 @@ private final class StubSpeedBackfillSource: SpeedBackfillSource {
                 )
             }
             let cp = IngestCheckpoint(
-                source: "speed:\(source.rawValue)",
+                source: "\(source.rawValue):speed",
                 location: "/tmp/bf-\(source.rawValue)-\(invocation)",
                 progress: "1",
                 parserVersion: "1",
@@ -163,6 +163,13 @@ final class MenuAndDiagnosticsTests: XCTestCase {
 
     private func send(_ control: NSControl) {
         XCTAssertTrue(NSApp.sendAction(control.action!, to: control.target, from: control))
+    }
+
+    private func waitUntil(timeout: TimeInterval = 4.0, condition: @escaping () -> Bool) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.015))
+        }
     }
 
     private func makeActiveSnapshot(source: SourceMode, speed: Double?, elapsed: TimeInterval, now: Date) -> SourceSnapshot {
@@ -252,13 +259,64 @@ final class MenuAndDiagnosticsTests: XCTestCase {
         XCTAssertTrue(tip.contains(Fmt.int(1_000_000)), "Tooltip must include input breakdown: \(tip)")
         XCTAssertTrue(tip.contains(Fmt.int(245_678)), "Tooltip must include output breakdown: \(tip)")
 
-        // Clicking todayUsageButton jumps directly to History -> Token usage -> Today.
+        // Clicking todayUsageButton jumps directly to History -> Token usage -> Today -> All tools -> All models.
         send(footer.todayUsageButton)
         let history = try XCTUnwrap(delegate.testHistoryController)
         defer { history.window?.close() }
+        waitUntil { !history.isLoading && history.usageSummary.total == 1_245_678 }
         XCTAssertEqual(history.window?.isVisible, true)
         XCTAssertEqual(history.selectedPage, .usage)
         XCTAssertEqual(history.selectedRange, .today)
+        XCTAssertNil(history.selectedSource)
+        XCTAssertNil(history.selectedModel)
+
+        // Add a second tool & model for today, filter History to that single tool + model,
+        // then click the footer today-usage button again and verify both filters reset.
+        let secondBucket = UsageBucket(
+            source: .codex,
+            scope: "today-2",
+            model: "gpt-5-codex",
+            kind: .call,
+            start: now,
+            input: 200_000,
+            inputReported: true,
+            cachedInput: 50_000,
+            output: 50_000,
+            reasoning: 10_000,
+            total: 250_000,
+            complete: true
+        )
+        XCTAssertEqual(store.saveUsage([secondBucket]), 1)
+
+        let secondRefreshExp = expectation(description: "updated today usage loaded")
+        delegate.refreshTodayUsage(force: true, now: now) { total in
+            XCTAssertEqual(total.total, 1_495_678)
+            secondRefreshExp.fulfill()
+        }
+        wait(for: [secondRefreshExp], timeout: 3.0)
+
+        history.configure(page: .speed, range: .month, source: .codex)
+        waitUntil { !history.isLoading }
+        history.configure(page: .usage, range: .week, source: .codex)
+        waitUntil { !history.isLoading && history.modelPopup.indexOfItem(withTitle: "gpt-5-codex") > 0 }
+        let modelIndex = history.modelPopup.indexOfItem(withTitle: "gpt-5-codex")
+        XCTAssertGreaterThan(modelIndex, 0)
+        history.modelPopup.selectItem(at: modelIndex)
+        history.reload()
+        waitUntil { !history.isLoading && history.usageSummary.total == 250_000 }
+        XCTAssertEqual(history.selectedSource, .codex)
+        XCTAssertEqual(history.selectedModel, "gpt-5-codex")
+
+        // Clicking footer today summary must reset both tool & model filters back to global Today totals.
+        send(footer.todayUsageButton)
+        waitUntil { !history.isLoading && history.usageSummary.total == 1_495_678 }
+        XCTAssertEqual(history.selectedPage, .usage)
+        XCTAssertEqual(history.selectedRange, .today)
+        XCTAssertNil(history.selectedSource)
+        XCTAssertEqual(history.toolPopup.indexOfSelectedItem, 0)
+        XCTAssertNil(history.selectedModel)
+        XCTAssertEqual(history.modelPopup.indexOfSelectedItem, 0)
+        XCTAssertEqual(history.usageSummary.total, 1_495_678)
     }
 
     // MARK: - 2. Panel Footer: Layout Toggle & ⌘Y Shortcut
@@ -553,6 +611,34 @@ final class MenuAndDiagnosticsTests: XCTestCase {
         XCTAssertEqual(controller.usageRecordsValueLabel.stringValue, Fmt.int(1))
         XCTAssertNotEqual(controller.databaseSizeValueLabel.stringValue, "—")
 
+        // Verify speed samples overview uses "Latest: <date+time>" rather than "Last scan: <clock>".
+        let threeDaysAgo = now.addingTimeInterval(-3 * 86_400)
+        var olderData = controller.currentData
+        olderData.databaseStats = DatabaseStats(
+            path: store.path,
+            mainFileBytes: 4096,
+            walFileBytes: 0,
+            shmFileBytes: 0,
+            speedSampleCount: 1,
+            usageBucketCount: 1,
+            checkpointCount: 1,
+            earliestSpeedAt: threeDaysAgo,
+            latestSpeedAt: threeDaysAgo,
+            earliestUsageAt: now,
+            latestUsageAt: now
+        )
+        controller.apply(viewData: olderData)
+        XCTAssertEqual(
+            controller.speedSamplesDetailLabel.stringValue,
+            L10n.text("Latest: %@", Fmt.shortDateTime(threeDaysAgo))
+        )
+        XCTAssertFalse(controller.speedSamplesDetailLabel.stringValue.contains(L10n.text("Last scan: %@", "")))
+
+        // Restore live stats via refresh before continuing interactive checks.
+        let reloadExp = expectation(description: "diagnostics reload after older date assertion")
+        controller.refreshAsync { reloadExp.fulfill() }
+        wait(for: [reloadExp], timeout: 3.0)
+
         // Show Database in Finder invokes closure with existing sqlite file URL.
         send(controller.revealDatabaseButton)
         XCTAssertEqual(revealedURLs.last?.path, store.path)
@@ -652,5 +738,112 @@ final class MenuAndDiagnosticsTests: XCTestCase {
 
         let reportLines = delegate.diagnosticsReportLines()
         XCTAssertTrue(reportLines.contains { $0.contains(store.path) })
+    }
+
+    func testDiagnosticsMulticastObserverPreservesExternalSubscribersAndAvoidsDuplicateRefreshes() throws {
+        let (store, _) = try makeTempStore()
+        let defaults = makeDefaults()
+        let stubUsage = StubUsageCollectorSource(source: .claude, recordsToWrite: 1, delaySeconds: 0.03)
+        let stubBackfill = StubSpeedBackfillSource(source: .codex, samplesToWrite: 2)
+        // Use a large interval so scheduleRefresh(forceScan: true) does not implicitly trigger background collection
+        // right after a recent scan.
+        let collector = UsageCollector(
+            store: store,
+            interval: 3600,
+            collectors: [stubUsage],
+            speedBackfillers: [stubBackfill]
+        )
+
+        var legacyEvents: [CollectorStatusSnapshot] = []
+        collector.onStatusChange = { snapshot in
+            legacyEvents.append(snapshot)
+        }
+        var peerEvents: [CollectorStatusSnapshot] = []
+        let peerToken = collector.addStatusObserver { snapshot in
+            peerEvents.append(snapshot)
+        }
+        defer { collector.removeStatusObserver(peerToken) }
+
+        // Seed lastRun so AppDelegate.showDiagnostics()'s scheduleRefresh doesn't launch a separate scan.
+        let warmupExp = expectation(description: "warmup scan")
+        collector.rescanNow { _ in warmupExp.fulfill() }
+        wait(for: [warmupExp], timeout: 3.0)
+        legacyEvents.removeAll()
+        peerEvents.removeAll()
+
+        let delegate = AppDelegate(
+            defaults: defaults,
+            detectInstalledTools: { [.claude, .codex] },
+            historyStore: store,
+            usageCollector: collector
+        )
+
+        // 1) prepareDiagnostics() must not trigger a redundant refresh before open().
+        let diagnostics = delegate.prepareDiagnostics()
+        XCTAssertEqual(diagnostics.refreshCount, 0)
+
+        // 2) showDiagnostics() opens the window and performs exactly 1 refreshAsync().
+        delegate.showDiagnostics()
+        defer { diagnostics.window?.close() }
+        XCTAssertTrue(diagnostics.isObservingCollector)
+        XCTAssertEqual(diagnostics.refreshCount, 1)
+
+        // Wait for initial load to settle.
+        waitUntil { diagnostics.currentData.databaseStats != nil }
+        let refreshesBeforeRescan = diagnostics.refreshCount
+
+        // 3) Manual rescan while window is open & managed by AppDelegate must trigger ONLY 1 refreshAsync()
+        //    (not 3 from onChange + statusObserver + rescanNow completion) AND must not overwrite legacy/peer observers.
+        let rescanExp = expectation(description: "single refresh manual rescan")
+        diagnostics.rescanNow {
+            rescanExp.fulfill()
+        }
+        wait(for: [rescanExp], timeout: 5.0)
+        // Drain main queue to verify no extra queued refreshAsync() arrives after completion.
+        let drainExp = expectation(description: "drain main after rescan")
+        DispatchQueue.main.async { drainExp.fulfill() }
+        wait(for: [drainExp], timeout: 1.0)
+
+        XCTAssertEqual(diagnostics.refreshCount, refreshesBeforeRescan + 1,
+                       "A single rescan must trigger exactly 1 refreshAsync on an open diagnostics window")
+        XCTAssertTrue(legacyEvents.contains { !$0.isRunning }, "DiagnosticsWindow must not overwrite collector.onStatusChange")
+        XCTAssertTrue(peerEvents.contains { !$0.isRunning }, "DiagnosticsWindow must not interfere with peer multicast observers")
+
+        // 4) Closing diagnostics window unsubscribes ONLY its own token without clearing collector.onStatusChange.
+        diagnostics.window?.close()
+        XCTAssertFalse(diagnostics.isObservingCollector)
+        XCTAssertNotNil(collector.onStatusChange)
+
+        legacyEvents.removeAll()
+        peerEvents.removeAll()
+        let afterCloseExp = expectation(description: "scan after diagnostics closed")
+        collector.rescanNow { _ in afterCloseExp.fulfill() }
+        wait(for: [afterCloseExp], timeout: 5.0)
+        let drainCloseExp = expectation(description: "drain main after close scan")
+        DispatchQueue.main.async { drainCloseExp.fulfill() }
+        wait(for: [drainCloseExp], timeout: 1.0)
+        XCTAssertTrue(legacyEvents.contains { !$0.isRunning })
+        XCTAssertTrue(peerEvents.contains { !$0.isRunning })
+
+        // 5) Exact "<source>:speed" checkpoint matching takes precedence over fuzzy fallback.
+        let exactSummary = SourceCheckpointSummary(
+            source: "codex:speed",
+            totalCount: 9,
+            completeCount: 9,
+            incompleteCount: 0,
+            latestUpdatedAt: Date()
+        )
+        let fuzzySummary = SourceCheckpointSummary(
+            source: "legacy-codex-speed-old",
+            totalCount: 1,
+            completeCount: 0,
+            incompleteCount: 1,
+            latestUpdatedAt: Date()
+        )
+        var cpData = diagnostics.currentData
+        cpData.checkpoints = [fuzzySummary, exactSummary]
+        diagnostics.apply(viewData: cpData)
+        XCTAssertTrue(diagnostics.fullReportText.contains("9/9"),
+                      "Exact '<source>:speed' checkpoint must win over fuzzy match: \(diagnostics.fullReportText)")
     }
 }

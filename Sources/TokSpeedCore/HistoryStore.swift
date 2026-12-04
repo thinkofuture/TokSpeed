@@ -462,11 +462,20 @@ final class HistoryStore {
         return (committed, committed ? inserted.value : 0)
     }
 
+    /// Writes parsed speed samples and their backfill checkpoint atomically,
+    /// returning both commit status and the count of newly inserted rows.
+    func saveSpeedCommitCount(_ samples: [SpeedHistorySample],
+                              checkpoint: IngestCheckpoint) -> (committed: Bool, inserted: Int) {
+        let inserted = UsageWriteCount()
+        var statements = speedSampleStatements(samples.filter(\.isValid), inserted: inserted)
+        statements.append(saveCheckpointStatement(checkpoint))
+        let committed = commit(statements)
+        return (committed, committed ? inserted.value : 0)
+    }
+
     /// Writes parsed speed samples and their backfill checkpoint atomically.
     func saveSpeedCommit(_ samples: [SpeedHistorySample], checkpoint: IngestCheckpoint) -> Bool {
-        var statements = speedSampleStatements(samples.filter(\.isValid), inserted: UsageWriteCount())
-        statements.append(saveCheckpointStatement(checkpoint))
-        return commit(statements)
+        saveSpeedCommitCount(samples, checkpoint: checkpoint).committed
     }
 
     private func speedSampleStatements(_ valid: [SpeedHistorySample],
@@ -1403,7 +1412,7 @@ final class HistoryStore {
         case .output:
             orderBy = "output_tokens \(dir), bucket_start DESC, source ASC, scope ASC, model ASC, bucket_kind ASC"
         case .reasoning:
-            orderBy = "reasoning_tokens \(dir), bucket_start DESC, source ASC, scope ASC, model ASC, bucket_kind ASC"
+            orderBy = "(CASE WHEN reasoning_tokens > 0 THEN reasoning_tokens ELSE NULL END) \(dir) NULLS LAST, bucket_start DESC, source ASC, scope ASC, model ASC, bucket_kind ASC"
         case .total:
             orderBy = "((CASE WHEN input_reported != 0 THEN input_tokens ELSE 0 END) + output_tokens) \(dir), bucket_start DESC, source ASC, scope ASC, model ASC, bucket_kind ASC"
         }

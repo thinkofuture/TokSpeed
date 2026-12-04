@@ -445,15 +445,18 @@ final class SpeedBackfillTests: XCTestCase {
         XCTAssertNil(store.checkpoint(source: "opencode:speed", location: "\(dbPath)#v1"),
                      "V1 must still wait until V2 reaches end")
 
-        // Pass 3 drains the last V2 row AND runs the first V1 batch (2 rows).
+        // Pass 3 drains the last V2 row (1 new) AND runs the first V1 batch (2 overlapping rows -> 0 newly inserted).
         let pass3 = backfiller.backfill(store: store, now: now.addingTimeInterval(2))
         XCTAssertEqual(pass3.speedBackfillPhase, .ok)
-        // Pass 4 drains remaining V1 rows.
+        XCTAssertEqual(pass3.speedSamplesWritten, 1, "Overlapping V1 rows already written by V2 must report 0 new inserts")
+        // Pass 4 drains remaining V1 rows (1 overlap -> 0 new, 1 v1-only -> 1 new).
         let pass4 = backfiller.backfill(store: store, now: now.addingTimeInterval(3))
         XCTAssertEqual(pass4.speedBackfillPhase, .ok)
+        XCTAssertEqual(pass4.speedSamplesWritten, 1, "Only the genuinely new v1-only row counts as written")
         // Pass 5 finishes V1 end check if previous batch was exact size 2.
         let pass5 = backfiller.backfill(store: store, now: now.addingTimeInterval(4))
         XCTAssertEqual(pass5.speedBackfillPhase, .ok)
+        XCTAssertEqual(pass5.speedSamplesWritten, 0)
 
         let stored = Dictionary(uniqueKeysWithValues: store.speedSamples(query: .init(sources: [.opencode])).map { ($0.sampleID, $0) })
         XCTAssertEqual(stored.count, 6)
@@ -946,11 +949,29 @@ final class SpeedBackfillTests: XCTestCase {
         ]
         let orchestratorB = UsageCollector(store: storeB, interval: 60, collectors: [], speedBackfillers: backfillersB)
         orchestratorB.collect(now: now)
+        let snapB = orchestratorB.statusSnapshot()
         for source in [SourceMode.codex, .claude, .opencode, .antigravity, .hermes, .cursor] {
             let live = liveBySource[source] ?? []
             let totalAfterBackfill = storeB.speedSamples(query: .init(sources: [source]))
             XCTAssertEqual(totalAfterBackfill.count, live.count,
                            "Backfill after live write must not duplicate rows for \(source.rawValue)")
+            XCTAssertEqual(snapB.sources[source]?.speedBackfillPhase, .ok)
+            XCTAssertEqual(snapB.sources[source]?.speedSamplesWrittenLastRun, 0,
+                           "Backfill after live write must report 0 newly inserted samples for \(source.rawValue)")
+        }
+
+        // Re-running backfill after deleting checkpoints against already-ingested samples must also report 0 inserted.
+        var resetDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(storeB.path, &resetDB), SQLITE_OK)
+        defer { sqlite3_close_v2(resetDB) }
+        try execSQL(resetDB, "DELETE FROM ingest_checkpoints;")
+        let orchestratorBRescan = UsageCollector(store: storeB, interval: 60, collectors: [], speedBackfillers: backfillersB)
+        orchestratorBRescan.collect(now: now.addingTimeInterval(120))
+        let snapBRescan = orchestratorBRescan.statusSnapshot()
+        for source in [SourceMode.codex, .claude, .opencode, .antigravity, .hermes, .cursor] {
+            XCTAssertEqual(snapBRescan.sources[source]?.speedBackfillPhase, .ok)
+            XCTAssertEqual(snapBRescan.sources[source]?.speedSamplesWrittenLastRun, 0,
+                           "Rescanning already-ingested samples must report 0 newly inserted rows for \(source.rawValue)")
         }
     }
 

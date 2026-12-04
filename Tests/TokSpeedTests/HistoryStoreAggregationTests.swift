@@ -397,6 +397,24 @@ final class HistoryStoreAggregationTests: XCTestCase {
             XCTAssertTrue(cachedPage.items.dropFirst(nonNilCount).allSatisfy { $0.cachedInput == nil })
         }
 
+        // Usage NULLS LAST for reasoning (0 displayed as "—") in BOTH ascending & descending
+        let reasoningAsc = store.usagePage(sort: UsageSort(column: .reasoning, direction: .ascending),
+                                           page: HistoryPageRequest(limit: 300, offset: 0))
+        let positiveReasoningCount = reasoningAsc.items.filter { $0.reasoning > 0 }.count
+        XCTAssertGreaterThan(positiveReasoningCount, 0)
+        XCTAssertLessThan(positiveReasoningCount, 260)
+        XCTAssertTrue(reasoningAsc.items.prefix(positiveReasoningCount).allSatisfy { $0.reasoning > 0 })
+        XCTAssertTrue(reasoningAsc.items.dropFirst(positiveReasoningCount).allSatisfy { $0.reasoning == 0 })
+        XCTAssertEqual(reasoningAsc.items.first?.reasoning, 1)
+        XCTAssertEqual(reasoningAsc.items.last?.reasoning, 0)
+
+        let reasoningDesc = store.usagePage(sort: UsageSort(column: .reasoning, direction: .descending),
+                                            page: HistoryPageRequest(limit: 300, offset: 0))
+        XCTAssertTrue(reasoningDesc.items.prefix(positiveReasoningCount).allSatisfy { $0.reasoning > 0 })
+        XCTAssertTrue(reasoningDesc.items.dropFirst(positiveReasoningCount).allSatisfy { $0.reasoning == 0 })
+        XCTAssertEqual(reasoningDesc.items.first?.reasoning, 6)
+        XCTAssertEqual(reasoningDesc.items.last?.reasoning, 0)
+
         // Usage sort by total uses effectiveTotal (not raw total_tokens which is 0 here)
         let totalDesc = store.usagePage(sort: UsageSort(column: .total, direction: .descending),
                                         page: HistoryPageRequest(limit: 5, offset: 0))
@@ -661,12 +679,25 @@ final class HistoryStoreAggregationTests: XCTestCase {
         XCTAssertNil(emptyStats.earliestSpeedAt)
         XCTAssertNil(emptyStats.latestUsageAt)
 
-        // Verify saveSpeedCommit advances checkpoint even when sample already exists (deduped)
+        // Verify saveSpeedCommitCount reports real newly inserted rows & advances checkpoint on deduped rewrites
         let updatedCP1 = IngestCheckpoint(source: "codex-speed", location: "/logs/a.jsonl",
                                           progress: "256", parserVersion: "1", complete: true, updatedAt: now)
-        XCTAssertTrue(store.saveSpeedCommit([backfillSample], checkpoint: updatedCP1))
+        let dupCommit = store.saveSpeedCommitCount([backfillSample], checkpoint: updatedCP1)
+        XCTAssertTrue(dupCommit.committed)
+        XCTAssertEqual(dupCommit.inserted, 0)
         XCTAssertEqual(store.checkpoint(source: "codex-speed", location: "/logs/a.jsonl")?.progress, "256")
         XCTAssertEqual(store.speedSamples().count, 2)
+
+        let freshBackfillSample = SpeedHistorySample(
+            source: .codex, sampleID: "bf-2", completedAt: now,
+            output: 180, duration: 3.0, speed: 60, basis: .stream, model: "gpt-5", firstToken: 0.3
+        )
+        let updatedCP2 = IngestCheckpoint(source: "codex-speed", location: "/logs/a.jsonl",
+                                          progress: "512", parserVersion: "1", complete: true, updatedAt: now)
+        let mixedCommit = store.saveSpeedCommitCount([backfillSample, freshBackfillSample], checkpoint: updatedCP2)
+        XCTAssertTrue(mixedCommit.committed)
+        XCTAssertEqual(mixedCommit.inserted, 1)
+        XCTAssertEqual(store.speedSamples().count, 3)
 
         // Verify WAL/SHM file sizes are reflected in databaseStats while a live reader holds a WAL snapshot
         var readerDB: OpaquePointer?
@@ -693,6 +724,9 @@ final class HistoryStoreAggregationTests: XCTestCase {
         XCTAssertFalse(failedCommit.committed)
         XCTAssertEqual(failedCommit.inserted, 0)
         XCTAssertFalse(unwritableStore.saveSpeedCommit([speedSample], checkpoint: cp1))
+        let failedCountCommit = unwritableStore.saveSpeedCommitCount([speedSample], checkpoint: cp1)
+        XCTAssertFalse(failedCountCommit.committed)
+        XCTAssertEqual(failedCountCommit.inserted, 0)
     }
 
     func testReadAsyncDeliveryAndCancellation() {

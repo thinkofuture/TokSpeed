@@ -127,9 +127,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let controller = self.historyController, controller.window?.isVisible == true {
                 controller.reload()
             }
-            if let diagnostics = self.diagnosticsController, diagnostics.window?.isVisible == true {
-                diagnostics.refreshAsync()
-            }
         }
     }
 
@@ -610,7 +607,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             layout: panelLayout,
             todayUsage: todayUsageTotal,
             onOpenTodayUsage: { [weak self] in
-                self?.showHistory(page: .usage, range: .today)
+                self?.showHistory(page: .usage, range: .today, source: .auto, resetModel: true)
             },
             onToggleLayout: { [weak self, weak menu] in
                 self?.togglePanelLayout(in: menu)
@@ -731,10 +728,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func showHistory(page: HistoryPage? = nil,
                      range: HistoryRange? = nil,
                      source: SourceMode? = nil,
+                     resetModel: Bool = false,
                      sender: Any? = nil) {
         scheduleRefresh(forceScan: true)
         let controller = ensureHistoryController()
-        controller.open(page: page, range: range, source: source, sender: sender)
+        controller.open(page: page, range: range, source: source, resetModel: resetModel, sender: sender)
     }
 
     @objc private func showHistory(_ sender: Any?) {
@@ -822,7 +820,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func prepareDiagnostics(revealInFinder: ((URL) -> Void)? = nil,
                             copyToPasteboard: ((String) -> Void)? = nil) -> DiagnosticsWindowController {
         if let controller = diagnosticsController {
-            controller.refreshAsync()
             return controller
         }
         let controller = DiagnosticsWindowController(
@@ -839,7 +836,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             copyToPasteboard: copyToPasteboard
         )
         diagnosticsController = controller
-        controller.refreshAsync()
         return controller
     }
 

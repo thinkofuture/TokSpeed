@@ -172,7 +172,7 @@
 "%@ bases" = "%@개 기준";
 "%@: %@ tok/s (P90 %@ · %@)" = "%@: %@ tok/s (P90 %@ · %@)";
 "Filter by basis to compare one measurement type" = "동일 기준으로 비교하려면 기준을 선택하세요";
-"Cached tokens are included in input and not added again to total." = "캐시 토큰은 입력에 포함되어 있으며 합계에 중복 합산되지 않습니다.";
+"Cached tokens are shown separately and not added again to total." = "캐시 토큰은 별도로 표시되며 합계에 중복 합산되지 않습니다.";
 "Reasoning tokens are shown separately and not added again to total." = "추론 토큰은 별도로 표시되며 합계에 중복 합산되지 않습니다.";
 "Mean: %@ tok/s" = "평균: %@ tok/s";
 "No matching records" = "일치하는 기록이 없습니다";
@@ -205,6 +205,7 @@
 "Checkpoints: %@" = "체크포인트: %@";
 "Not scanned yet" = "아직 스캔 안 됨";
 "Last scan: %@" = "최근 스캔: %@";
+"Latest: %@" = "최신: %@";
 "Written: %@" = "기록됨: %@";
 "Main %@ · WAL %@" = "메인 %@ · WAL %@";
 "Show Database in Finder" = "Finder에서 데이터베이스 보기";

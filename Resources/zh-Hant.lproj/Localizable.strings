@@ -172,7 +172,7 @@
 "%@ bases" = "%@ 種口徑";
 "%@: %@ tok/s (P90 %@ · %@)" = "%@：%@ tok/s（P90 %@ · %@）";
 "Filter by basis to compare one measurement type" = "請按口徑篩選以同口徑對比";
-"Cached tokens are included in input and not added again to total." = "快取 Token 已計入輸入，不會重複累加至總計。";
+"Cached tokens are shown separately and not added again to total." = "快取 Token 單獨顯示，不會重複累加至總計。";
 "Reasoning tokens are shown separately and not added again to total." = "推理 Token 單獨顯示，不會重複累加至總計。";
 "Mean: %@ tok/s" = "平均值：%@ tok/s";
 "No matching records" = "目前篩選下暫無紀錄";
@@ -205,6 +205,7 @@
 "Checkpoints: %@" = "檢查點：%@";
 "Not scanned yet" = "尚未掃描";
 "Last scan: %@" = "最近掃描：%@";
+"Latest: %@" = "最新：%@";
 "Written: %@" = "最近寫入：%@";
 "Main %@ · WAL %@" = "主檔 %@ · WAL %@";
 "Show Database in Finder" = "在 Finder 中顯示資料庫";

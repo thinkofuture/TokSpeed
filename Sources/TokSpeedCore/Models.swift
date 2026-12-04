@@ -289,6 +289,12 @@ enum Fmt {
         f.dateFormat = "HH:mm:ss"
         return f
     }()
+    private static let shortDateTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .short
+        f.timeStyle = .short
+        return f
+    }()
 
     static func tps(_ v: Double) -> String { String(format: v > 10 ? "%.0f" : "%.1f", v) }
     static func secs(_ v: Double) -> String { String(format: "%.2fs", v) }
@@ -383,6 +389,13 @@ enum Fmt {
         lock.lock()
         defer { lock.unlock() }
         return clockFormatter.string(from: d)
+    }
+
+    static func shortDateTime(_ d: Date, locale: Locale = Locale(identifier: L10n.language)) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        shortDateTimeFormatter.locale = locale
+        return shortDateTimeFormatter.string(from: d)
     }
 
     private static func formatCompactNumber(_ value: Double, maxFractionDigits: Int, locale: Locale) -> String {

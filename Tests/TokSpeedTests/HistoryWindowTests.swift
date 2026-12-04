@@ -101,6 +101,11 @@ final class HistoryWindowTests: XCTestCase {
         XCTAssertTrue(controller.kpiStrip.cards[0].toolTip?.contains(Fmt.int(25_000)) == true)
         XCTAssertEqual(controller.kpiStrip.cards[1].valueText, "20K / 5K")
         XCTAssertEqual(controller.kpiStrip.cards[2].valueText, "50%")
+        XCTAssertTrue(
+            controller.kpiStrip.cards[2].toolTip?.contains(
+                L10n.text("Cached tokens are shown separately and not added again to total.")
+            ) == true
+        )
         XCTAssertEqual(controller.kpiStrip.cards[3].valueText, "20%")
 
         // Case B: Missing input, missing cache, no reasoning -> must show "—", never fake 0 / 0%
@@ -401,5 +406,42 @@ final class HistoryWindowTests: XCTestCase {
         XCTAssertEqual(controller.reloadCount, beforeCount + 1)
         waitUntil { !controller.isLoading && controller.numberOfRows(in: controller.usageTableView) == 1 }
         XCTAssertEqual(controller.numberOfRows(in: controller.usageTableView), 1)
+    }
+
+    // 8. SpeedTrendChartView Y-axis max only considers visible dayKeys
+    @MainActor
+    func testSpeedTrendChartVisibleMaxIgnoresPointsOutsideVisibleRange() {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: Date())
+        let outOfRangeDay = cal.date(byAdding: .day, value: -30, to: today)!
+
+        let points = [
+            SpeedDailyPoint(
+                day: outOfRangeDay,
+                dayKey: HistoryCalendarAxis.dayKey(for: outOfRangeDay, calendar: cal),
+                basisGroup: .streaming,
+                count: 5,
+                mean: 950,
+                median: 900,
+                p90: 980
+            ),
+            SpeedDailyPoint(
+                day: today,
+                dayKey: HistoryCalendarAxis.dayKey(for: today, calendar: cal),
+                basisGroup: .streaming,
+                count: 5,
+                mean: 85,
+                median: 80,
+                p90: 95
+            )
+        ]
+
+        let chart = SpeedTrendChartView(frame: NSRect(x: 0, y: 0, width: 640, height: 170))
+        chart.update(points: points, range: .week, metric: .median, now: today, calendar: cal)
+        XCTAssertEqual(chart.visibleMaxValue, 80, accuracy: 1e-9,
+                       "Visible Y-axis upper bound must ignore points outside the active dayKeys window")
+        chart.update(points: points, range: .week, metric: .mean, now: today, calendar: cal)
+        XCTAssertEqual(chart.visibleMaxValue, 85, accuracy: 1e-9)
+        _ = renderToBitmap(chart)
     }
 }

@@ -127,11 +127,15 @@ final class DiagnosticsWindowController: NSWindowController, NSWindowDelegate {
 
     private let generationLock = NSLock()
     private var refreshGeneration: UInt64 = 0
-    private var isObservingCollector = false
-    private var isManualRescanInFlight = false
+    private var collectorStatusObserverToken: UUID?
+    private var manualRescanInFlightCount = 0
     private var copyFeedbackWorkItem: DispatchWorkItem?
     private var liveReportLines: [String] = []
     private(set) var currentData: DiagnosticsViewData
+    private(set) var refreshCount = 0
+
+    var isObservingCollector: Bool { collectorStatusObserverToken != nil }
+    private var isManualRescanInFlight: Bool { manualRescanInFlightCount > 0 }
 
     var fullReportText: String {
         buildDiagnosticReport()
@@ -209,22 +213,22 @@ final class DiagnosticsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func startObservingCollector() {
-        guard !isObservingCollector else { return }
-        isObservingCollector = true
-        collector.onStatusChange = { [weak self] snapshot in
+        guard collectorStatusObserverToken == nil else { return }
+        collectorStatusObserverToken = collector.addStatusObserver { [weak self] snapshot in
             self?.handleCollectorStatusChange(snapshot)
         }
     }
 
     func stopObservingCollector() {
-        guard isObservingCollector else { return }
-        isObservingCollector = false
-        collector.onStatusChange = nil
+        guard let token = collectorStatusObserverToken else { return }
+        collectorStatusObserverToken = nil
+        collector.removeStatusObserver(token)
     }
 
     // MARK: - Refresh & Actions
 
     func refreshAsync(completion: (() -> Void)? = nil) {
+        refreshCount += 1
         let live = liveDataProvider()
         liveReportLines = live.reportLines
         currentData.liveSources = live.sources
@@ -278,12 +282,12 @@ final class DiagnosticsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func rescanNow(completion: (() -> Void)? = nil) {
-        isManualRescanInFlight = true
+        manualRescanInFlightCount += 1
         updateScanningState()
         onForceSpeedScan?()
         collector.rescanNow(deliverOn: .main) { [weak self] snapshot in
             guard let self else { return }
-            self.isManualRescanInFlight = false
+            self.manualRescanInFlightCount = max(0, self.manualRescanInFlightCount - 1)
             self.currentData.collectorStatus = snapshot
             self.refreshAsync(completion: completion)
         }
@@ -308,7 +312,9 @@ final class DiagnosticsWindowController: NSWindowController, NSWindowDelegate {
         let wasRunning = currentData.collectorStatus.isRunning
         currentData.collectorStatus = snapshot
         renderOverviewAndCollectors()
-        if wasRunning && !snapshot.isRunning {
+        // When a manual rescan initiated by this window finishes, its completion handler
+        // performs the single refreshAsync call so we do not double-refresh SQLite.
+        if wasRunning && !snapshot.isRunning && !isManualRescanInFlight {
             refreshAsync()
         }
     }
@@ -610,7 +616,7 @@ final class DiagnosticsWindowController: NSWindowController, NSWindowDelegate {
                 databaseSizeDetailLabel.stringValue = URL(fileURLWithPath: stats.path).lastPathComponent
             }
             speedSamplesValueLabel.stringValue = Fmt.int(Int64(stats.speedSampleCount))
-            speedSamplesDetailLabel.stringValue = stats.latestSpeedAt.map { L10n.text("Last scan: %@", Fmt.clock($0)) } ?? ""
+            speedSamplesDetailLabel.stringValue = stats.latestSpeedAt.map { L10n.text("Latest: %@", Fmt.shortDateTime($0)) } ?? ""
             usageRecordsValueLabel.stringValue = Fmt.int(Int64(stats.usageBucketCount))
             usageRecordsDetailLabel.stringValue = L10n.text("Checkpoints: %@", Fmt.int(Int64(stats.checkpointCount)))
         } else {
@@ -992,6 +998,10 @@ final class DiagnosticsWindowController: NSWindowController, NSWindowDelegate {
         let key = source.rawValue.lowercased()
         if !speedBackfill {
             return currentData.checkpoints.first { $0.source.lowercased() == key }
+        }
+        let exactKey = "\(key):speed"
+        if let exact = currentData.checkpoints.first(where: { $0.source.lowercased() == exactKey }) {
+            return exact
         }
         return currentData.checkpoints.first { summary in
             let lowered = summary.source.lowercased()

@@ -116,6 +116,7 @@ final class UsageCollector {
     private let interval: TimeInterval
     private var _onChange: (() -> Void)?
     private var _onStatusChange: ((CollectorStatusSnapshot) -> Void)?
+    private var statusObservers: [UUID: (CollectorStatusSnapshot) -> Void] = [:]
 
     /// Called on the main queue after a completed scan, so an open history
     /// window can show newly ingested usage without being reopened.
@@ -132,7 +133,8 @@ final class UsageCollector {
         }
     }
 
-    /// Called on the main queue whenever collector run state updates.
+    /// Legacy single-slot observer kept for backward compatibility.
+    /// Prefer `addStatusObserver(_:)` / `removeStatusObserver(_:)` for multicast subscribers.
     var onStatusChange: ((CollectorStatusSnapshot) -> Void)? {
         get {
             statusLock.lock()
@@ -144,6 +146,32 @@ final class UsageCollector {
             _onStatusChange = newValue
             statusLock.unlock()
         }
+    }
+
+    /// Registers a multicast status observer delivered on the main queue.
+    @discardableResult
+    func addStatusObserver(_ observer: @escaping (CollectorStatusSnapshot) -> Void) -> UUID {
+        let token = UUID()
+        statusLock.lock()
+        statusObservers[token] = observer
+        statusLock.unlock()
+        return token
+    }
+
+    /// Unregisters a previously registered multicast status observer.
+    func removeStatusObserver(_ token: UUID) {
+        statusLock.lock()
+        statusObservers.removeValue(forKey: token)
+        statusLock.unlock()
+    }
+
+    private func snapshotStatusObserversLocked() -> [(CollectorStatusSnapshot) -> Void] {
+        var observers: [(CollectorStatusSnapshot) -> Void] = []
+        if let legacy = _onStatusChange {
+            observers.append(legacy)
+        }
+        observers.append(contentsOf: statusObservers.values)
+        return observers
     }
 
     init(store: HistoryStore, interval: TimeInterval = 60,
@@ -252,7 +280,7 @@ final class UsageCollector {
     }
 
     func collect(now: Date = Date()) {
-        _ = runCollectPass(now: now)
+        _ = runCollectPass(now: now, fromRunLoop: false)
     }
 
     private func runLoop() {
@@ -264,35 +292,23 @@ final class UsageCollector {
             status.isRunning = true
             statusLock.unlock()
 
-            let snapshot = runCollectPass(now: Date())
+            let outcome = runCollectPass(now: Date(), fromRunLoop: true)
 
-            let shouldContinue: Bool
-            let notifyChange: (() -> Void)?
-            statusLock.lock()
-            lastRun = Date()
-            notifyChange = _onChange
-            if pendingRescan || !pendingCompletions.isEmpty {
-                status.isRunning = true
-                shouldContinue = true
-            } else {
-                running = false
-                status.isRunning = false
-                shouldContinue = false
+            if let notifyChange = outcome.notifyChange {
+                DispatchQueue.main.async { notifyChange() }
             }
-            statusLock.unlock()
-
-            DispatchQueue.main.async { notifyChange?() }
             for entry in completions {
-                entry.queue.async { entry.block(snapshot) }
+                entry.queue.async { entry.block(outcome.snapshot) }
             }
-            if !shouldContinue { break }
+            if !outcome.shouldContinue { break }
         }
     }
 
-    private func runCollectPass(now: Date) -> CollectorStatusSnapshot {
+    private func runCollectPass(now: Date, fromRunLoop: Bool)
+        -> (snapshot: CollectorStatusSnapshot, shouldContinue: Bool, notifyChange: (() -> Void)?) {
         let wallStart = CFAbsoluteTimeGetCurrent()
         let startSnapshot: CollectorStatusSnapshot
-        let notifyStart: ((CollectorStatusSnapshot) -> Void)?
+        let startObservers: [(CollectorStatusSnapshot) -> Void]
         statusLock.lock()
         status.isRunning = true
         status.lastRunAt = now
@@ -307,23 +323,29 @@ final class UsageCollector {
             status.sources[backfiller.source] = entry
         }
         startSnapshot = status
-        notifyStart = _onStatusChange
+        startObservers = snapshotStatusObserversLocked()
         statusLock.unlock()
 
-        if let notifyStart {
-            DispatchQueue.main.async { notifyStart(startSnapshot) }
+        if !startObservers.isEmpty {
+            DispatchQueue.main.async {
+                for observer in startObservers { observer(startSnapshot) }
+            }
         }
 
+        var usageDetails: [SourceMode: String] = [:]
         for collector in collectors {
             let report = collector.collectWithReport(store: store, now: now)
             let scanAt = now.addingTimeInterval(max(0, CFAbsoluteTimeGetCurrent() - wallStart))
+            let trimmed = report.detail?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let usageDetail = (trimmed?.isEmpty == false) ? trimmed : nil
+            usageDetails[collector.source] = usageDetail
             statusLock.lock()
             var entry = status.sources[collector.source] ?? .idle(source: collector.source)
             entry.usagePhase = report.usagePhase
             entry.usageLastScanAt = scanAt
             entry.usageRecordsWrittenLastRun = report.usageRecordsWritten
             entry.usageLastError = report.usageError
-            entry.detail = report.detail
+            entry.detail = usageDetail
             status.sources[collector.source] = entry
             statusLock.unlock()
         }
@@ -331,34 +353,68 @@ final class UsageCollector {
         for backfiller in speedBackfillers {
             let report = backfiller.backfill(store: store, now: now)
             let scanAt = now.addingTimeInterval(max(0, CFAbsoluteTimeGetCurrent() - wallStart))
+            let trimmed = report.detail?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let speedDetail = (trimmed?.isEmpty == false) ? trimmed : nil
+            let usageDetail = usageDetails[backfiller.source]
+            let combinedDetail: String?
+            switch (usageDetail, speedDetail) {
+            case let (u?, s?) where u != s:
+                combinedDetail = "\(u) · \(s)"
+            case let (u?, _):
+                combinedDetail = u
+            case let (nil, s?):
+                combinedDetail = s
+            case (nil, nil):
+                combinedDetail = nil
+            }
             statusLock.lock()
             var entry = status.sources[backfiller.source] ?? .idle(source: backfiller.source)
             entry.speedBackfillPhase = report.speedBackfillPhase
             entry.speedBackfillLastScanAt = scanAt
             entry.speedSamplesWrittenLastRun = report.speedSamplesWritten
             entry.speedBackfillLastError = report.speedBackfillError
-            if let detail = report.detail, !detail.isEmpty {
-                entry.detail = detail
-            }
+            entry.detail = combinedDetail
             status.sources[backfiller.source] = entry
             statusLock.unlock()
         }
 
         let duration = max(0, CFAbsoluteTimeGetCurrent() - wallStart)
         let finalSnapshot: CollectorStatusSnapshot
-        let notifyEnd: ((CollectorStatusSnapshot) -> Void)?
+        let endObservers: [(CollectorStatusSnapshot) -> Void]
+        let shouldContinue: Bool
+        let notifyChange: (() -> Void)?
         statusLock.lock()
-        status.isRunning = false
+        let hasPendingFollowUp = pendingRescan || !pendingCompletions.isEmpty
         status.lastDuration = duration
         status.lastCompletedAt = now.addingTimeInterval(duration)
+        if fromRunLoop {
+            lastRun = Date()
+            notifyChange = _onChange
+            if hasPendingFollowUp {
+                status.isRunning = true
+                shouldContinue = true
+            } else {
+                running = false
+                status.isRunning = false
+                shouldContinue = false
+            }
+        } else {
+            status.isRunning = hasPendingFollowUp
+            shouldContinue = false
+            notifyChange = nil
+        }
         finalSnapshot = status
-        notifyEnd = _onStatusChange
+        // When a coalesced follow-up pass is already pending, keep `isRunning = true`
+        // and skip emitting a transient idle status transition.
+        endObservers = hasPendingFollowUp ? [] : snapshotStatusObserversLocked()
         statusLock.unlock()
 
-        if let notifyEnd {
-            DispatchQueue.main.async { notifyEnd(finalSnapshot) }
+        if !endObservers.isEmpty {
+            DispatchQueue.main.async {
+                for observer in endObservers { observer(finalSnapshot) }
+            }
         }
-        return finalSnapshot
+        return (finalSnapshot, shouldContinue, notifyChange)
     }
 }
 
@@ -1128,27 +1184,79 @@ final class ClaudeUsageCollector: UsageSourceCollector {
 
 final class OpenCodeUsageCollector: UsageSourceCollector {
     let source: SourceMode = .opencode
-    private static let batchLimit = 2000
+    private static let defaultBatchLimit = 2000
+    private static let cursorIDAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_.:"))
+
+    private struct TableCursor: Equatable {
+        var hasCursor: Bool
+        var completedMs: Double
+        var lastID: String
+
+        static let empty = TableCursor(hasCursor: false, completedMs: 0, lastID: "")
+    }
+
     private let path: String
+    private let batchLimit: Int
 
-    init(path: String = OpenCodeReader.dbPath) { self.path = path }
+    init(path: String = OpenCodeReader.dbPath, batchLimit: Int = OpenCodeUsageCollector.defaultBatchLimit) {
+        self.path = path
+        self.batchLimit = max(1, batchLimit)
+    }
 
-    private static func parseProgress(_ progress: String?) -> (v2: Int64, v1: Int64) {
-        guard let progress, !progress.isEmpty else { return (0, 0) }
-        if let single = Int64(progress) {
-            let value = max(0, single)
-            return (value, value)
+    private static func parseTableCursor(_ raw: Substring) -> TableCursor {
+        guard !raw.isEmpty else { return .empty }
+        let parts = raw.split(separator: ",", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let msText = parts.first, let ms = Double(msText), ms.isFinite else { return .empty }
+        if parts.count == 2 {
+            let decodedID = String(parts[1]).removingPercentEncoding ?? String(parts[1])
+            return TableCursor(hasCursor: true, completedMs: ms, lastID: decodedID)
         }
-        var v2: Int64 = 0
-        var v1: Int64 = 0
+        // Backward compatibility for legacy numeric-only timestamp checkpoints (`v2:<ms>;v1:<ms>`).
+        guard ms > 0 else { return .empty }
+        return TableCursor(hasCursor: true, completedMs: ms, lastID: "")
+    }
+
+    private static func encodeTableCursor(_ cursor: TableCursor) -> String {
+        guard cursor.hasCursor && cursor.completedMs.isFinite else { return "0" }
+        let msText: String
+        if cursor.completedMs.rounded(.towardZero) == cursor.completedMs &&
+           cursor.completedMs >= Double(Int64.min) &&
+           cursor.completedMs <= Double(Int64.max) {
+            msText = String(Int64(cursor.completedMs))
+        } else {
+            msText = String(cursor.completedMs)
+        }
+        let encodedID = cursor.lastID.addingPercentEncoding(withAllowedCharacters: cursorIDAllowed) ?? cursor.lastID
+        return "\(msText),\(encodedID)"
+    }
+
+    private static func parseProgress(_ progress: String?) -> (v2: TableCursor, v1: TableCursor) {
+        guard let progress, !progress.isEmpty else { return (.empty, .empty) }
+        if let single = Double(progress), single.isFinite {
+            let cursor = single > 0
+                ? TableCursor(hasCursor: true, completedMs: single, lastID: "")
+                : .empty
+            return (cursor, cursor)
+        }
+        var v2 = TableCursor.empty
+        var v1 = TableCursor.empty
         for part in progress.split(separator: ";") {
-            if part.hasPrefix("v2:"), let value = Int64(part.dropFirst(3)) {
-                v2 = max(0, value)
-            } else if part.hasPrefix("v1:"), let value = Int64(part.dropFirst(3)) {
-                v1 = max(0, value)
+            if part.hasPrefix("v2:") {
+                v2 = parseTableCursor(part.dropFirst(3))
+            } else if part.hasPrefix("v1:") {
+                v1 = parseTableCursor(part.dropFirst(3))
             }
         }
         return (v2, v1)
+    }
+
+    private static func bindTimestamp(_ value: Double, to statement: OpaquePointer?, index: Int32) -> Bool {
+        if value.rounded(.towardZero) == value &&
+           value >= Double(Int64.min) &&
+           value <= Double(Int64.max) {
+            return sqlite3_bind_int64(statement, index, Int64(value)) == SQLITE_OK
+        }
+        return sqlite3_bind_double(statement, index, value) == SQLITE_OK
     }
 
     private static func optionalNonNegativeTokenCount(_ statement: OpaquePointer?, column: Int32) -> Int64? {
@@ -1168,22 +1276,6 @@ final class OpenCodeUsageCollector: UsageSourceCollector {
         }
     }
 
-    private static func cursorTimestamp(_ statement: OpaquePointer?, column: Int32) -> Int64? {
-        switch sqlite3_column_type(statement, column) {
-        case SQLITE_INTEGER:
-            return sqlite3_column_int64(statement, column)
-        case SQLITE_FLOAT:
-            let value = sqlite3_column_double(statement, column)
-            guard value.isFinite else { return nil }
-            let rounded = ceil(value)
-            if rounded >= Double(Int64.max) { return .max }
-            if rounded <= Double(Int64.min) { return .min }
-            return Int64(rounded)
-        default:
-            return nil
-        }
-    }
-
     func collect(store: HistoryStore, now: Date) {
         _ = collectWithReport(store: store, now: now)
     }
@@ -1198,11 +1290,11 @@ final class OpenCodeUsageCollector: UsageSourceCollector {
         defer { sqlite3_close_v2(db) }
 
         let checkpoint = store.checkpoint(source: "opencode", location: path)
-        let previous: (v2: Int64, v1: Int64)
+        let previous: (v2: TableCursor, v1: TableCursor)
         if checkpoint?.parserVersion == opencodeParserVersion {
             previous = Self.parseProgress(checkpoint?.progress)
         } else {
-            previous = (0, 0)
+            previous = (.empty, .empty)
         }
 
         var merged: [String: UsageBucket] = [:]
@@ -1224,43 +1316,60 @@ final class OpenCodeUsageCollector: UsageSourceCollector {
             }
 
             let role = v2 ? "type = 'assistant'" : "json_extract(data,'$.role') = 'assistant'"
+            let completedExpr = OpenCodeReader.timestampSQL("completed")
+            let cursor = v2 ? previous.v2 : previous.v1
+            let cursorFilter = cursor.hasCursor
+                ? "AND (\(completedExpr) > ?1 OR (\(completedExpr) = ?1 AND id > ?2))"
+                : ""
             let sql = """
                 SELECT id, session_id,
                        json_extract(data,'$.tokens.output'),
                        json_extract(data,'$.tokens.input'),
                        json_extract(data,'$.tokens.reasoning'),
                        coalesce(json_extract(data,'$.model.id'),json_extract(data,'$.modelID')),
-                       json_extract(data,'$.time.completed'),
+                       \(completedExpr),
                        CASE WHEN json_type(data,'$.tokens.cache.read') IN ('integer','real')
                             THEN json_extract(data,'$.tokens.cache.read') END,
                        CASE WHEN json_type(data,'$.tokens.cache.write') IN ('integer','real')
                             THEN json_extract(data,'$.tokens.cache.write') END
                 FROM \(table)
-                WHERE \(role) AND json_type(data,'$.time.completed') IN ('integer','real')
-                  AND json_extract(data,'$.time.completed') > ?
-                ORDER BY json_extract(data,'$.time.completed') ASC LIMIT \(Self.batchLimit)
+                WHERE \(role) AND id IS NOT NULL
+                  AND json_type(data,'$.time.completed') IN ('integer','real')
+                  \(cursorFilter)
+                ORDER BY \(completedExpr) ASC, id ASC LIMIT \(batchLimit)
                 """
             var statement: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
                 return SourceCollectReport(usagePhase: .error, usageError: "Failed to query OpenCode table \(table)")
             }
             defer { sqlite3_finalize(statement) }
-            sqlite3_bind_int64(statement, 1, v2 ? previous.v2 : previous.v1)
+            if cursor.hasCursor {
+                guard Self.bindTimestamp(cursor.completedMs, to: statement, index: 1) else {
+                    return SourceCollectReport(usagePhase: .error, usageError: "Failed to bind OpenCode cursor timestamp")
+                }
+                let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+                let bindStatus = cursor.lastID.withCString { sqlite3_bind_text(statement, 2, $0, -1, transient) }
+                guard bindStatus == SQLITE_OK else {
+                    return SourceCollectReport(usagePhase: .error, usageError: "Failed to bind OpenCode cursor id")
+                }
+            }
 
             var rowCount = 0
             while true {
                 let stepStatus = sqlite3_step(statement)
                 if stepStatus == SQLITE_ROW {
                     rowCount += 1
-                    guard let cursor = Self.cursorTimestamp(statement, column: 6) else { continue }
+                    guard let completedMs = OpenCodeReader.optionalDouble(statement, 6),
+                          let id = columnText(statement, 0) else { continue }
+                    let rowCursor = TableCursor(hasCursor: true, completedMs: completedMs, lastID: id)
                     if v2 {
-                        latestV2 = max(latestV2, cursor)
+                        latestV2 = rowCursor
                     } else {
-                        latestV1 = max(latestV1, cursor)
+                        latestV1 = rowCursor
                     }
                     let output = Self.optionalNonNegativeTokenCount(statement, column: 2) ?? 0
                     let input = Self.optionalNonNegativeTokenCount(statement, column: 3) ?? 0
-                    guard output > 0 || input > 0, let id = columnText(statement, 0) else { continue }
+                    guard output > 0 || input > 0 else { continue }
                     let cacheRead = Self.optionalNonNegativeTokenCount(statement, column: 7)
                     let cacheWrite = Self.optionalNonNegativeTokenCount(statement, column: 8)
                     let cachedInput: Int64?
@@ -1270,14 +1379,13 @@ final class OpenCodeUsageCollector: UsageSourceCollector {
                         cachedInput = clampedAdd(cacheRead ?? 0, cacheWrite ?? 0)
                     }
                     let reasoning = Self.optionalNonNegativeTokenCount(statement, column: 4) ?? 0
-                    let completed = sqlite3_column_int64(statement, 6)
                     // A copied store regenerates neither id; session + message is
                     // the stable call identity across roots and profiles.
                     let sessionID = columnText(statement, 1) ?? ""
                     let bucket = UsageBucket(source: .opencode,
                         scope: "opencode:\(sessionID):\(id)",
                         model: columnText(statement, 5) ?? "", kind: .call,
-                        start: Date(timeIntervalSince1970: Double(completed) / 1000),
+                        start: Date(timeIntervalSince1970: completedMs / 1000),
                         input: input, inputReported: true, cachedInput: cachedInput, output: output,
                         reasoning: reasoning, total: nil, complete: true)
                     if let current = merged[bucket.scope] {
@@ -1294,7 +1402,7 @@ final class OpenCodeUsageCollector: UsageSourceCollector {
                     return SourceCollectReport(usagePhase: .error, usageError: "SQLite error reading OpenCode table \(table)")
                 }
             }
-            if rowCount >= Self.batchLimit {
+            if rowCount >= batchLimit {
                 if v2 { v2ReachedEnd = false } else { v1ReachedEnd = false }
             }
         }
@@ -1304,7 +1412,7 @@ final class OpenCodeUsageCollector: UsageSourceCollector {
         }
 
         let buckets = merged.values.sorted { $0.start < $1.start }
-        let progress = "v2:\(latestV2);v1:\(latestV1)"
+        let progress = "v2:\(Self.encodeTableCursor(latestV2));v1:\(Self.encodeTableCursor(latestV1))"
         let complete = v2ReachedEnd && v1ReachedEnd
         if buckets.isEmpty && checkpoint?.progress == progress &&
             checkpoint?.parserVersion == opencodeParserVersion && checkpoint?.complete == complete {
