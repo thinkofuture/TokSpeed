@@ -1,5 +1,166 @@
 import Foundation
 
+enum ProjectPathNormalizer {
+    static let maxLength = 512
+
+    /// Normalizes a raw local project path or directory identifier:
+    /// - trims surrounding whitespace and newlines
+    /// - decodes `file://` / `file://localhost` URIs
+    /// - lexically resolves `.` / `..` and collapses repeated `/`
+    /// - strips trailing `/` while preserving root `"/"`
+    /// - caps length at 512 characters and maps empty/blank input to `nil`.
+    static func normalize(_ raw: String?) -> String? {
+        guard var value = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
+            return nil
+        }
+        guard !value.contains("\0") else { return nil }
+
+        if value.lowercased().hasPrefix("file://") {
+            var stripped = String(value.dropFirst("file://".count))
+            if stripped.lowercased().hasPrefix("localhost/") {
+                stripped = String(stripped.dropFirst("localhost".count))
+            } else if stripped.lowercased() == "localhost" {
+                stripped = "/"
+            }
+            value = (stripped.removingPercentEncoding ?? stripped)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty, !value.contains("\0") else { return nil }
+        }
+
+        if value == "~" || value.hasPrefix("~/") {
+            value = (value as NSString).expandingTildeInPath
+        }
+
+        value = lexicallyNormalizePath(value)
+        guard !value.isEmpty else { return nil }
+
+        if value.count > maxLength {
+            value = String(value.prefix(maxLength))
+            while value.count > 1 && value.hasSuffix("/") {
+                value.removeLast()
+            }
+        }
+        return value.isEmpty ? nil : value
+    }
+
+    private static func lexicallyNormalizePath(_ path: String) -> String {
+        let isAbsolute = path.hasPrefix("/")
+        let parts = path.split(separator: "/", omittingEmptySubsequences: true)
+        var stack: [Substring] = []
+        stack.reserveCapacity(parts.count)
+        for part in parts {
+            if part == "." {
+                continue
+            } else if part == ".." {
+                if let last = stack.last, last != ".." {
+                    stack.removeLast()
+                } else if !isAbsolute {
+                    stack.append("..")
+                }
+            } else {
+                stack.append(part)
+            }
+        }
+        if isAbsolute {
+            return stack.isEmpty ? "/" : "/" + stack.joined(separator: "/")
+        }
+        return stack.joined(separator: "/")
+    }
+
+    /// Returns a privacy-safe short label (last non-empty path segment) without
+    /// exposing `/Users/<name>/...`.
+    static func redactedName(_ project: String?) -> String? {
+        guard let normalized = normalize(project) else { return nil }
+        if normalized == "/" { return "/" }
+        let segments = normalized.split(separator: "/", omittingEmptySubsequences: true)
+        guard let last = segments.last else { return nil }
+        return String(last)
+    }
+
+    /// Builds privacy-safe display labels for project identifiers. Uses
+    /// `redactedName` by default and automatically adds parent segments when
+    /// distinct paths share the same basename (e.g. `work/app` vs `play/app`).
+    static func displayLabels(for projects: [String]) -> [String: String] {
+        var uniqueProjects: [String] = []
+        var seen = Set<String>()
+        for project in projects where seen.insert(project).inserted {
+            uniqueProjects.append(project)
+        }
+
+        struct Entry {
+            let raw: String
+            let normalized: String
+            let segments: [String]
+        }
+
+        var entries: [Entry] = []
+        entries.reserveCapacity(uniqueProjects.count)
+        for raw in uniqueProjects {
+            guard let normalized = normalize(raw) else { continue }
+            entries.append(Entry(
+                raw: raw,
+                normalized: normalized,
+                segments: redactedSegments(forNormalizedPath: normalized)
+            ))
+        }
+
+        var depths: [String: Int] = Dictionary(uniqueKeysWithValues: entries.map { ($0.raw, 1) })
+
+        func label(for entry: Entry, depth: Int) -> String {
+            guard !entry.segments.isEmpty else { return "/" }
+            if entry.segments == ["/"] { return "/" }
+            let count = min(max(1, depth), entry.segments.count)
+            return entry.segments.suffix(count).joined(separator: "/")
+        }
+
+        let maxDepth = entries.map { $0.segments.count }.max() ?? 1
+        for _ in 1...max(1, maxDepth) {
+            var groups: [String: [Entry]] = [:]
+            for entry in entries {
+                let currentLabel = label(for: entry, depth: depths[entry.raw] ?? 1)
+                groups[currentLabel, default: []].append(entry)
+            }
+            var advancedAny = false
+            for (_, group) in groups where group.count > 1 {
+                let distinctNormalized = Set(group.map(\.normalized))
+                guard distinctNormalized.count > 1 else { continue }
+                for entry in group {
+                    let current = depths[entry.raw] ?? 1
+                    if current < entry.segments.count {
+                        depths[entry.raw] = current + 1
+                        advancedAny = true
+                    }
+                }
+            }
+            if !advancedAny { break }
+        }
+
+        var result: [String: String] = [:]
+        result.reserveCapacity(entries.count)
+        for entry in entries {
+            result[entry.raw] = label(for: entry, depth: depths[entry.raw] ?? 1)
+        }
+        return result
+    }
+
+    private static func redactedSegments(forNormalizedPath normalized: String) -> [String] {
+        if normalized == "/" { return ["/"] }
+        var segments = normalized.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        if normalized.hasPrefix("/"),
+           segments.count >= 3,
+           (segments[0] == "Users" || segments[0] == "home") {
+            segments = ["~"] + segments.dropFirst(2)
+        }
+        return segments
+    }
+}
+
+enum UsageProjectFilter: Equatable, Hashable {
+    case all
+    case project(String)
+    case unclassified
+}
+
 func clampedAdd(_ lhs: Int64, _ rhs: Int64) -> Int64 {
     let (sum, overflow) = lhs.addingReportingOverflow(rhs)
     if !overflow { return sum }
@@ -32,6 +193,38 @@ struct UsageBucket: Equatable {
     let total: Int64?
     /// A partially scanned bucket must never replace a complete one.
     let complete: Bool
+    /// Normalized local project/workspace path or identifier; nil means unclassified.
+    let project: String?
+
+    init(
+        source: SourceMode,
+        scope: String,
+        model: String,
+        kind: Kind,
+        start: Date,
+        input: Int64,
+        inputReported: Bool,
+        cachedInput: Int64?,
+        output: Int64,
+        reasoning: Int64,
+        total: Int64?,
+        complete: Bool,
+        project: String? = nil
+    ) {
+        self.source = source
+        self.scope = scope
+        self.model = model
+        self.kind = kind
+        self.start = start
+        self.input = input
+        self.inputReported = inputReported
+        self.cachedInput = cachedInput
+        self.output = output
+        self.reasoning = reasoning
+        self.total = total
+        self.complete = complete
+        self.project = ProjectPathNormalizer.normalize(project)
+    }
 
     var isValid: Bool {
         !scope.isEmpty && start.timeIntervalSinceReferenceDate.isFinite &&
@@ -65,6 +258,21 @@ struct UsageQuery: Equatable {
     /// Exclusive upper bound.
     var to: Date?
     var model: String?
+    var projectFilter: UsageProjectFilter = .all
+
+    init(
+        sources: Set<SourceMode>? = nil,
+        from: Date? = nil,
+        to: Date? = nil,
+        model: String? = nil,
+        projectFilter: UsageProjectFilter = .all
+    ) {
+        self.sources = sources
+        self.from = from
+        self.to = to
+        self.model = model
+        self.projectFilter = projectFilter
+    }
 }
 
 enum SortDirection: String, Equatable {
@@ -176,10 +384,51 @@ struct UsageSourceSummary: Equatable {
     }
 }
 
+struct UsageProjectSummary: Equatable {
+    /// nil represents unclassified records (no project recorded).
+    let project: String?
+    let input: Int64?
+    let cachedInput: Int64?
+    let output: Int64
+    let reasoning: Int64
+    let total: Int64
+    let count: Int
+    let cacheRateNumerator: Int64
+    let cacheRateDenominator: Int64
+    let cacheRateRowCount: Int
+
+    var cacheHitRate: Double? {
+        guard cacheRateRowCount > 0, cacheRateDenominator > 0 else { return nil }
+        return min(1, max(0, Double(cacheRateNumerator) / Double(cacheRateDenominator)))
+    }
+}
+
+enum UsageCostGroupBy: String, Equatable {
+    case none
+    case source
+    case project
+    case day
+}
+
+struct UsageCostGroup: Equatable {
+    /// `""` for `.none`, `source.rawValue` for `.source`, `project ?? ""` for
+    /// `.project`, and `YYYY-MM-DD` for `.day`.
+    let groupKey: String
+    let source: SourceMode
+    let model: String
+    let uncachedInput: Int64
+    let cachedInput: Int64
+    let visibleOutput: Int64
+    let reasoning: Int64
+    let total: Int64
+    let count: Int
+}
+
 enum UsageSortColumn: String, CaseIterable, Equatable {
     case time
     case source
     case model
+    case project
     case input
     case cached
     case output

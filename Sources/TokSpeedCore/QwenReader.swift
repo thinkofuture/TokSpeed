@@ -60,6 +60,24 @@ enum QwenHome {
         }
         return filename
     }
+
+    /// Resolves a fallback project from `<root>/{projects,tmp}/<dir>/chats/...`:
+    /// prefers a sibling `.project_root` file inside `<dir>`, otherwise uses a
+    /// non-64-hex readable `<dir>` name; unknown 64-char hex hashes return `nil`.
+    static func fallbackProject(forPath path: String) -> String? {
+        let components = (path as NSString).pathComponents
+        guard let chatsIdx = components.lastIndex(of: "chats"), chatsIdx >= 2 else {
+            return nil
+        }
+        let dirName = components[chatsIdx - 1]
+        guard !dirName.isEmpty, dirName != "/", !dirName.hasPrefix(".") else { return nil }
+        let projectDirPath = NSString.path(withComponents: Array(components[..<chatsIdx]))
+        if let fromMarker = GeminiParser.readProjectRootFile(in: projectDirPath) {
+            return fromMarker
+        }
+        guard !GeminiParser.isHexHash64(dirName) else { return nil }
+        return ProjectPathNormalizer.normalize(dirName)
+    }
 }
 
 // MARK: - Shared Qwen Code parser (used by live reader, usage collector, and speed backfiller)
@@ -109,11 +127,14 @@ final class QwenSessionParser {
     private struct EncodedState: Codable {
         let sessionID: String
         let authType: String?
+        let cwd: String?
     }
 
     let fallbackSessionID: String
+    let fallbackProject: String?
     private(set) var sessionID: String = ""
     private(set) var lastAuthType: String?
+    private(set) var cwd: String?
     private(set) var firstUser: String = ""
 
     var effectiveSessionID: String {
@@ -126,11 +147,13 @@ final class QwenSessionParser {
 
     init(path: String) {
         self.fallbackSessionID = QwenHome.fallbackSessionID(fromPath: path)
+        self.fallbackProject = QwenHome.fallbackProject(forPath: path)
     }
 
     func reset() {
         sessionID = ""
         lastAuthType = nil
+        cwd = nil
         firstUser = ""
     }
 
@@ -143,16 +166,30 @@ final class QwenSessionParser {
         if let auth = state.authType, !auth.isEmpty {
             lastAuthType = auth
         }
+        if let restoredCwd = ProjectPathNormalizer.normalize(state.cwd) {
+            cwd = restoredCwd
+        }
     }
 
     func encodeState() -> String? {
-        guard !sessionID.isEmpty || (lastAuthType?.isEmpty == false) else { return nil }
+        let normalizedCwd = ProjectPathNormalizer.normalize(cwd)
+        guard !sessionID.isEmpty || (lastAuthType?.isEmpty == false) || normalizedCwd != nil else { return nil }
         let state = EncodedState(
             sessionID: String(sessionID.prefix(256)),
-            authType: lastAuthType.map { String($0.prefix(128)) }
+            authType: lastAuthType.map { String($0.prefix(128)) },
+            cwd: normalizedCwd.map { String($0.prefix(ProjectPathNormalizer.maxLength)) }
         )
         guard let data = try? JSONEncoder().encode(state), data.count <= 4096 else { return nil }
         return data.base64EncodedString()
+    }
+
+    private static func extractExplicitProject(from row: [String: Any]) -> String? {
+        for key in ["cwd", "projectRoot", "project_root"] {
+            if let value = ProjectPathNormalizer.normalize(row[key] as? String) {
+                return value
+            }
+        }
+        return nil
     }
 
     /// Mirrors Qwen Code's `gen-ai-usage.ts` `outputTokenCount()` normalization:
@@ -190,6 +227,7 @@ final class QwenSessionParser {
             return
         }
         if let sid = Self.nonEmptyString(row["sessionId"]) { sessionID = sid }
+        if let dir = Self.extractExplicitProject(from: row) { cwd = dir }
         if let auth = Self.nonEmptyString(row["authType"]) ?? Self.nonEmptyString(row["auth_type"]) {
             lastAuthType = auth
         }
@@ -216,6 +254,7 @@ final class QwenSessionParser {
             return nil
         }
         if let sid = Self.nonEmptyString(row["sessionId"]) { sessionID = sid }
+        if let dir = Self.extractExplicitProject(from: row) { cwd = dir }
         if let auth = Self.nonEmptyString(row["authType"]) ?? Self.nonEmptyString(row["auth_type"]) {
             lastAuthType = auth
         } else if (row["type"] as? String) == "system",
@@ -251,6 +290,7 @@ final class QwenSessionParser {
 
     private func parseRow(_ row: [String: Any]) -> QwenParsedEvent? {
         if let sid = Self.nonEmptyString(row["sessionId"]) { sessionID = sid }
+        if let dir = Self.extractExplicitProject(from: row) { cwd = dir }
         if let auth = Self.nonEmptyString(row["authType"]) ?? Self.nonEmptyString(row["auth_type"]) {
             lastAuthType = auth
         }
@@ -328,6 +368,9 @@ final class QwenSessionParser {
             scope = "qwen:\(sid):d:\(digest)"
         }
 
+        let rowCwd = Self.extractExplicitProject(from: row)
+        if let rowCwd { cwd = rowCwd }
+        let effectiveProject = rowCwd ?? cwd ?? fallbackProject
         return UsageBucket(
             source: .qwen,
             scope: scope,
@@ -340,7 +383,8 @@ final class QwenSessionParser {
             output: effectiveOutput,
             reasoning: thoughts,
             total: nil,
-            complete: true
+            complete: true,
+            project: effectiveProject
         )
     }
 
@@ -478,6 +522,8 @@ final class QwenSessionParser {
             return []
         }
         let sid = nonEmptyString(root["sessionId"]) ?? QwenHome.fallbackSessionID(fromPath: path)
+        let rootProject = extractExplicitProject(from: root)
+        let fallbackProject = QwenHome.fallbackProject(forPath: path)
         let startTime = parseLegacyDate(root["startTime"])
 
         var buckets: [UsageBucket] = []
@@ -520,6 +566,7 @@ final class QwenSessionParser {
 
             let msgID = nonEmptyString(msg["id"]) ?? "msg-\(index)"
             let model = nonEmptyString(msg["model"]) ?? ""
+            let effectiveProject = extractExplicitProject(from: msg) ?? rootProject ?? fallbackProject
             buckets.append(UsageBucket(
                 source: .qwen,
                 scope: "qwen:\(sid):\(msgID)",
@@ -532,7 +579,8 @@ final class QwenSessionParser {
                 output: effectiveOutput,
                 reasoning: thoughts,
                 total: nil,
-                complete: true
+                complete: true,
+                project: effectiveProject
             ))
         }
         return buckets
@@ -1008,8 +1056,8 @@ final class QwenReader: SpeedSourceReader {
 final class QwenUsageCollector: UsageSourceCollector {
     let source: SourceMode = .qwen
     static let checkpointSource = "qwen"
-    private static let jsonlParserVersion = "1"
-    private static let legacyParserVersion = "legacy-1"
+    static let jsonlParserVersion = "2"
+    static let legacyParserVersion = "legacy-2"
     private static let maxLegacyJSONBytes: off_t = 32 * 1024 * 1024
 
     private let homePath: String

@@ -371,7 +371,7 @@ final class OpenCodeAndCodexUsageTests: XCTestCase {
         let collector = CodexUsageCollector(home: root.appendingPathComponent("codex").path)
         collector.collect(store: store, now: callDate.addingTimeInterval(120))
 
-        XCTAssertEqual(store.checkpoint(source: "codex", location: mainPath)?.parserVersion, "3")
+        XCTAssertEqual(store.checkpoint(source: "codex", location: mainPath)?.parserVersion, CodexUsageCollector.parserVersion)
         let buckets = store.usageBuckets(query: .init(sources: [.codex]))
         XCTAssertEqual(buckets.count, 1, "Upgrading Codex parser from v2 to v3 must not double-count main sessions")
     }
@@ -510,7 +510,7 @@ final class OpenCodeAndCodexUsageTests: XCTestCase {
         XCTAssertEqual(report.usagePhase, .ok)
 
         let cp = store.checkpoint(source: "opencode", location: dbPath)
-        XCTAssertEqual(cp?.parserVersion, "2")
+        XCTAssertEqual(cp?.parserVersion, OpenCodeUsageCollector.parserVersion)
         XCTAssertEqual(cp?.complete, true)
         XCTAssertEqual(cp?.progress, "v2:\(tBase + 5000),v2-huge;v1:\(tBase + 2500),v1-read-only")
 
@@ -1071,7 +1071,7 @@ final class OpenCodeAndCodexUsageTests: XCTestCase {
             source: "opencode",
             location: dbPath,
             progress: "v2:\(sameMs);v1:\(sameMs)",
-            parserVersion: "2",
+            parserVersion: OpenCodeUsageCollector.parserVersion,
             complete: false,
             updatedAt: now
         )
