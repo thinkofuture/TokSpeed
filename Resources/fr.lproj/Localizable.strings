@@ -172,7 +172,7 @@
 "%@ bases" = "%@ méthodes";
 "%@: %@ tok/s (P90 %@ · %@)" = "%@ : %@ tok/s (P90 %@ · %@)";
 "Filter by basis to compare one measurement type" = "Filtrez par méthode pour comparer à périmètre égal";
-"Cached tokens are included in input and not added again to total." = "Les tokens en cache sont inclus dans l'entrée et ne sont pas ajoutés deux fois.";
+"Cached tokens are shown separately and not added again to total." = "Les tokens en cache sont affichés à part sans double comptage.";
 "Reasoning tokens are shown separately and not added again to total." = "Les tokens de raisonnement sont affichés à part sans double comptage.";
 "Mean: %@ tok/s" = "Moyenne : %@ tok/s";
 "No matching records" = "Aucun enregistrement correspondant";
@@ -205,6 +205,7 @@
 "Checkpoints: %@" = "Points de contrôle : %@";
 "Not scanned yet" = "Pas encore analysé";
 "Last scan: %@" = "Dernière analyse : %@";
+"Latest: %@" = "Dernier : %@";
 "Written: %@" = "Écrits : %@";
 "Main %@ · WAL %@" = "Principal %@ · WAL %@";
 "Show Database in Finder" = "Afficher la base dans le Finder";

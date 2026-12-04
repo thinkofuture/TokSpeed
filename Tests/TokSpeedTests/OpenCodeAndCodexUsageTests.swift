@@ -512,7 +512,7 @@ final class OpenCodeAndCodexUsageTests: XCTestCase {
         let cp = store.checkpoint(source: "opencode", location: dbPath)
         XCTAssertEqual(cp?.parserVersion, "2")
         XCTAssertEqual(cp?.complete, true)
-        XCTAssertEqual(cp?.progress, "v2:\(tBase + 5000);v1:\(tBase + 2500)")
+        XCTAssertEqual(cp?.progress, "v2:\(tBase + 5000),v2-huge;v1:\(tBase + 2500),v1-read-only")
 
         let buckets = store.usageBuckets(query: .init(sources: [.opencode]))
         XCTAssertEqual(buckets.count, 7, "Upgrade rescan must update old rows in place without duplicating them")
@@ -605,7 +605,7 @@ final class OpenCodeAndCodexUsageTests: XCTestCase {
         XCTAssertEqual(r1.usageRecordsWritten, 2001)
         let cp1 = store.checkpoint(source: "opencode", location: dbPath)
         XCTAssertEqual(cp1?.complete, false)
-        XCTAssertEqual(cp1?.progress, "v2:\(base + 2000 * 1000);v1:\(base + 900_000_000)")
+        XCTAssertEqual(cp1?.progress, "v2:\(base + 2000 * 1000),m-2000;v1:\(base + 900_000_000),v1-late")
         XCTAssertEqual(store.usageBuckets(query: .init(sources: [.opencode])).count, 2001)
 
         // Pass 2: finishes remaining 50 V2 rows without being skipped by V1's later timestamp.
@@ -615,7 +615,7 @@ final class OpenCodeAndCodexUsageTests: XCTestCase {
         XCTAssertEqual(r2.usageRecordsWritten, 50)
         let cp2 = store.checkpoint(source: "opencode", location: dbPath)
         XCTAssertEqual(cp2?.complete, true)
-        XCTAssertEqual(cp2?.progress, "v2:\(base + 2050 * 1000);v1:\(base + 900_000_000)")
+        XCTAssertEqual(cp2?.progress, "v2:\(base + 2050 * 1000),m-2050;v1:\(base + 900_000_000),v1-late")
         XCTAssertEqual(store.usageBuckets(query: .init(sources: [.opencode])).count, 2051)
 
         // Pass 3: idle run does not rewrite checkpoint.
@@ -712,10 +712,24 @@ final class OpenCodeAndCodexUsageTests: XCTestCase {
         }
 
         var observedStatuses: [CollectorStatusSnapshot] = []
+        var observerAStatuses: [CollectorStatusSnapshot] = []
+        var observerBStatuses: [CollectorStatusSnapshot] = []
         var onChangeCount = 0
         collector.onStatusChange = { snapshot in
             XCTAssertTrue(Thread.isMainThread, "onStatusChange must deliver on main queue")
             observedStatuses.append(snapshot)
+        }
+        let tokenA = collector.addStatusObserver { snapshot in
+            XCTAssertTrue(Thread.isMainThread, "addStatusObserver must deliver on main queue")
+            observerAStatuses.append(snapshot)
+        }
+        let tokenB = collector.addStatusObserver { snapshot in
+            XCTAssertTrue(Thread.isMainThread, "addStatusObserver must deliver on main queue")
+            observerBStatuses.append(snapshot)
+        }
+        defer {
+            collector.removeStatusObserver(tokenA)
+            collector.removeStatusObserver(tokenB)
         }
         collector.onChange = {
             XCTAssertTrue(Thread.isMainThread, "onChange must deliver on main queue")
@@ -784,9 +798,35 @@ final class OpenCodeAndCodexUsageTests: XCTestCase {
         let finalSnapshot = collector.statusSnapshot()
         XCTAssertFalse(finalSnapshot.isRunning)
         XCTAssertEqual(finalSnapshot.sources[.codex]?.usageRecordsWrittenLastRun, 4)
+        XCTAssertEqual(finalSnapshot.sources[.codex]?.detail, "pass-2 · Backfilled 7 samples",
+                       "Usage and speed backfill details on the same tool must concatenate instead of overwriting")
         XCTAssertGreaterThanOrEqual(onChangeCount, 2)
         XCTAssertTrue(observedStatuses.contains { $0.isRunning })
         XCTAssertTrue(observedStatuses.contains { !$0.isRunning && $0.sources[.codex]?.usageRecordsWrittenLastRun == 4 })
+        // Coalesced follow-up rescan must never emit an intermediate false-idle transition between pass 1 and pass 2.
+        XCTAssertEqual(observedStatuses.filter { !$0.isRunning }.count, 1,
+                       "Coalesced rescan must emit only one final idle transition without mid-rescan jitter")
+        XCTAssertEqual(observedStatuses.last?.isRunning, false)
+        // Multicast observers must receive the same non-overwritten status stream.
+        XCTAssertEqual(observerAStatuses.count, observedStatuses.count)
+        XCTAssertEqual(observerBStatuses.count, observedStatuses.count)
+        XCTAssertEqual(observerAStatuses.filter { !$0.isRunning }.count, 1)
+        XCTAssertEqual(observerBStatuses.filter { !$0.isRunning }.count, 1)
+
+        // Removing one multicast observer must not disrupt the remaining observer or legacy onStatusChange.
+        collector.removeStatusObserver(tokenA)
+        let countABefore = observerAStatuses.count
+        let countBBefore = observerBStatuses.count
+        let countLegacyBefore = observedStatuses.count
+        let afterRemoveExp = expectation(description: "scan after removing observer A")
+        collector.rescanNow { _ in afterRemoveExp.fulfill() }
+        wait(for: [afterRemoveExp], timeout: 5)
+        let drainExp = expectation(description: "drain main after observer removal")
+        DispatchQueue.main.async { drainExp.fulfill() }
+        wait(for: [drainExp], timeout: 1)
+        XCTAssertEqual(observerAStatuses.count, countABefore)
+        XCTAssertGreaterThan(observerBStatuses.count, countBBefore)
+        XCTAssertGreaterThan(observedStatuses.count, countLegacyBefore)
     }
 
     // MARK: - 7. Idle zero-read optimization (Codex & Claude) and OpenCode SQLITE_BUSY error handling
@@ -935,5 +975,115 @@ final class OpenCodeAndCodexUsageTests: XCTestCase {
         XCTAssertEqual(okReport.usagePhase, .ok)
         XCTAssertEqual(okReport.usageRecordsWritten, 1)
         XCTAssertEqual(store.usageBuckets(query: .init(sources: [.opencode])).first?.cachedInput, 10)
+    }
+
+    func testOpenCodeCompoundCursorSameMillisecondAcrossBatchesAndLegacyUpgrade() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TokSpeedOpenCodeCompoundCursor-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let dbPath = root.appendingPathComponent("opencode-same-ms.db").path
+        var db: OpaquePointer?
+        defer { sqlite3_close_v2(db) }
+        XCTAssertEqual(sqlite3_open(dbPath, &db), SQLITE_OK)
+        try execSQL(db, """
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                type TEXT NOT NULL,
+                data TEXT NOT NULL
+            );
+            CREATE TABLE message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                data TEXT NOT NULL
+            );
+            """)
+
+        // Insert 5 V2 messages sharing the exact same integer millisecond timestamp,
+        // plus 3 V2 messages with fractional millisecond timestamps (same + sub-ms distinct),
+        // and 5 V1 messages sharing the exact same millisecond timestamp (including special chars in ID).
+        let sameMs: Int64 = 1_773_500_000_000
+        try execSQL(db, """
+            INSERT INTO session_message VALUES
+                ('v2-01', 's2', 'assistant', '{"model":{"id":"m-v2"},"time":{"completed":\(sameMs)},"tokens":{"input":10,"output":5}}'),
+                ('v2-02', 's2', 'assistant', '{"model":{"id":"m-v2"},"time":{"completed":\(sameMs)},"tokens":{"input":11,"output":5}}'),
+                ('v2-03;semi,comma', 's2', 'assistant', '{"model":{"id":"m-v2"},"time":{"completed":\(sameMs)},"tokens":{"input":12,"output":5}}'),
+                ('v2-04', 's2', 'assistant', '{"model":{"id":"m-v2"},"time":{"completed":\(sameMs)},"tokens":{"input":13,"output":5}}'),
+                ('v2-05', 's2', 'assistant', '{"model":{"id":"m-v2"},"time":{"completed":\(sameMs)},"tokens":{"input":14,"output":5}}'),
+                ('v2-f1', 's2', 'assistant', '{"model":{"id":"m-v2"},"time":{"completed":\(sameMs).25},"tokens":{"input":15,"output":5}}'),
+                ('v2-f2', 's2', 'assistant', '{"model":{"id":"m-v2"},"time":{"completed":\(sameMs).25},"tokens":{"input":16,"output":5}}'),
+                ('v2-f3', 's2', 'assistant', '{"model":{"id":"m-v2"},"time":{"completed":\(sameMs).75},"tokens":{"input":17,"output":5}}');
+            INSERT INTO message VALUES
+                ('v1-01', 's1', '{"role":"assistant","modelID":"m-v1","time":{"completed":\(sameMs)},"tokens":{"input":20,"output":6}}'),
+                ('v1-02', 's1', '{"role":"assistant","modelID":"m-v1","time":{"completed":\(sameMs)},"tokens":{"input":21,"output":6}}'),
+                ('v1-03', 's1', '{"role":"assistant","modelID":"m-v1","time":{"completed":\(sameMs)},"tokens":{"input":22,"output":6}}'),
+                ('v1-04', 's1', '{"role":"assistant","modelID":"m-v1","time":{"completed":\(sameMs)},"tokens":{"input":23,"output":6}}'),
+                ('v1-05', 's1', '{"role":"assistant","modelID":"m-v1","time":{"completed":\(sameMs)},"tokens":{"input":24,"output":6}}');
+            """)
+
+        let store = HistoryStore(path: root.appendingPathComponent("history.sqlite").path)
+        // Small batchLimit = 2 forces multiple cross-batch boundaries right inside identical millisecond groups.
+        let collector = OpenCodeUsageCollector(path: dbPath, batchLimit: 2)
+        var now = Date(timeIntervalSince1970: 1_773_500_100)
+
+        var passes = 0
+        var totalWritten = 0
+        while passes < 10 {
+            passes += 1
+            now = now.addingTimeInterval(1)
+            let report = collector.collectWithReport(store: store, now: now)
+            XCTAssertEqual(report.usagePhase, .ok)
+            totalWritten += report.usageRecordsWritten
+            if store.checkpoint(source: "opencode", location: dbPath)?.complete == true {
+                break
+            }
+        }
+
+        XCTAssertLessThan(passes, 10, "Multi-batch scan must reach completion without looping")
+        let allBuckets = store.usageBuckets(query: .init(sources: [.opencode]))
+        XCTAssertEqual(allBuckets.count, 13, "All 8 V2 + 5 V1 same-millisecond and fractional-ms messages must be ingested with zero drops")
+        XCTAssertEqual(totalWritten, 13)
+        let scopes = Set(allBuckets.map(\.scope))
+        for expected in ["opencode:s2:v2-01", "opencode:s2:v2-02", "opencode:s2:v2-03;semi,comma",
+                         "opencode:s2:v2-04", "opencode:s2:v2-05", "opencode:s2:v2-f1",
+                         "opencode:s2:v2-f2", "opencode:s2:v2-f3",
+                         "opencode:s1:v1-01", "opencode:s1:v1-02", "opencode:s1:v1-03",
+                         "opencode:s1:v1-04", "opencode:s1:v1-05"] {
+            XCTAssertTrue(scopes.contains(expected), "Missing expected scope \(expected)")
+        }
+
+        // Idle pass must write 0 and preserve checkpoint timestamp.
+        let cpBeforeIdle = try XCTUnwrap(store.checkpoint(source: "opencode", location: dbPath))
+        let idleReport = collector.collectWithReport(store: store, now: now.addingTimeInterval(60))
+        XCTAssertEqual(idleReport.usagePhase, .ok)
+        XCTAssertEqual(idleReport.usageRecordsWritten, 0)
+        XCTAssertEqual(
+            store.checkpoint(source: "opencode", location: dbPath)?.updatedAt.timeIntervalSince1970 ?? -1,
+            cpBeforeIdle.updatedAt.timeIntervalSince1970, accuracy: 0.001
+        )
+
+        // Backward compatibility: legacy v2 progress format without IDs (`v2:<ms>;v1:<ms>`) parses cleanly
+        // and recovers any same-millisecond rows before upgrading to compound cursor format.
+        let legacyStore = HistoryStore(path: root.appendingPathComponent("legacy-upgrade.sqlite").path)
+        let legacyCP = IngestCheckpoint(
+            source: "opencode",
+            location: dbPath,
+            progress: "v2:\(sameMs);v1:\(sameMs)",
+            parserVersion: "2",
+            complete: false,
+            updatedAt: now
+        )
+        XCTAssertTrue(legacyStore.saveUsageCommit([], checkpoint: legacyCP))
+        let legacyCollector = OpenCodeUsageCollector(path: dbPath, batchLimit: 20)
+        let upgradedReport = legacyCollector.collectWithReport(store: legacyStore, now: now.addingTimeInterval(120))
+        XCTAssertEqual(upgradedReport.usagePhase, .ok)
+        XCTAssertEqual(legacyStore.usageBuckets(query: .init(sources: [.opencode])).count, 13,
+                       "Legacy numeric progress checkpoint must recover same-ms rows without dropping them")
+        let upgradedCP = try XCTUnwrap(legacyStore.checkpoint(source: "opencode", location: dbPath))
+        XCTAssertTrue(upgradedCP.complete)
+        XCTAssertTrue(upgradedCP.progress.contains(",v2-f3"))
+        XCTAssertTrue(upgradedCP.progress.contains(",v1-05"))
     }
 }

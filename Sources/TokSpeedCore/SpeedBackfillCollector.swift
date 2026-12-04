@@ -29,8 +29,8 @@ private func commitSpeedSamples(_ samples: [SpeedHistorySample],
                                 checkpoint: IngestCheckpoint,
                                 store: HistoryStore) -> (written: Int, ok: Bool) {
     let valid = deduplicatedValidSpeedSamples(samples)
-    let ok = store.saveSpeedCommit(valid, checkpoint: checkpoint)
-    return (ok ? valid.count : 0, ok)
+    let result = store.saveSpeedCommitCount(valid, checkpoint: checkpoint)
+    return (result.inserted, result.committed)
 }
 
 private struct SpeedJSONLScanResult: Equatable {

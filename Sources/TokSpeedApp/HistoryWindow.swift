@@ -255,6 +255,10 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
         return displayedTools[index]
     }
 
+    var selectedModel: String? {
+        modelPopup.indexOfSelectedItem > 0 ? modelPopup.titleOfSelectedItem : nil
+    }
+
     var selectedUsageChartMode: UsageChartMode {
         UsageChartMode(rawValue: usageChartModeControl.selectedSegment) ?? .byTool
     }
@@ -590,7 +594,8 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
 
     func configure(page: HistoryPage? = nil,
                    range: HistoryRange? = nil,
-                   source: SourceMode? = nil) {
+                   source: SourceMode? = nil,
+                   resetModel: Bool = false) {
         if let page {
             pageControl.selectedSegment = page.rawValue
         }
@@ -609,15 +614,19 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
                 }
             }
         }
+        if resetModel, modelPopup.numberOfItems > 0 {
+            modelPopup.selectItem(at: 0)
+        }
         reload()
     }
 
     func open(page: HistoryPage? = nil,
               range: HistoryRange? = nil,
               source: SourceMode? = nil,
+              resetModel: Bool = false,
               sender: Any? = nil) {
-        if page != nil || range != nil || source != nil {
-            configure(page: page, range: range, source: source)
+        if page != nil || range != nil || source != nil || resetModel {
+            configure(page: page, range: range, source: source, resetModel: resetModel)
         } else {
             reload()
         }
@@ -690,7 +699,7 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
         let range = selectedRange
         let currentSource = selectedSource
         let sources: Set<SourceMode>? = currentSource.map { [$0] }
-        let selectedModel = modelPopup.indexOfSelectedItem > 0 ? modelPopup.titleOfSelectedItem : nil
+        let selectedModel = self.selectedModel
         let from = range.from()
         let basisFilter = selectedBasisFilter
         let chartMode = selectedUsageChartMode
@@ -1066,7 +1075,7 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
             cacheTipLines.append(L10n.text("%@ / %@ reported",
                                            Fmt.int(Int64(summary.cachedReportedCount)),
                                            Fmt.int(Int64(summary.count))))
-            cacheTipLines.append(L10n.text("Cached tokens are included in input and not added again to total."))
+            cacheTipLines.append(L10n.text("Cached tokens are shown separately and not added again to total."))
         } else {
             cacheTipLines.append(L10n.text("Cached: missing"))
         }

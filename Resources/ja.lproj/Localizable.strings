@@ -172,7 +172,7 @@
 "%@ bases" = "%@ 種類の基準";
 "%@: %@ tok/s (P90 %@ · %@)" = "%@: %@ tok/s（P90 %@ · %@）";
 "Filter by basis to compare one measurement type" = "同一基準で比較するには計測基準を選択";
-"Cached tokens are included in input and not added again to total." = "キャッシュトークンは入力に含まれ、合計に重複加算されません。";
+"Cached tokens are shown separately and not added again to total." = "キャッシュトークンは別表示され、合計に重複加算されません。";
 "Reasoning tokens are shown separately and not added again to total." = "推論トークンは別表示され、合計に重複加算されません。";
 "Mean: %@ tok/s" = "平均: %@ tok/s";
 "No matching records" = "該当するレコードはありません";
@@ -205,6 +205,7 @@
 "Checkpoints: %@" = "チェックポイント: %@";
 "Not scanned yet" = "未スキャン";
 "Last scan: %@" = "最終スキャン: %@";
+"Latest: %@" = "最新: %@";
 "Written: %@" = "書き込み: %@";
 "Main %@ · WAL %@" = "本体 %@ · WAL %@";
 "Show Database in Finder" = "Finder でデータベースを表示";

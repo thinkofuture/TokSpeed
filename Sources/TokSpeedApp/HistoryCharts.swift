@@ -1155,6 +1155,13 @@ final class SpeedTrendChartView: NSView {
         metric == .median ? point.median : point.mean
     }
 
+    var visibleMaxValue: Double {
+        let visibleValues = series.flatMap { entry in
+            dayKeys.compactMap { entry.pointsByDayKey[$0].map(metricValue(for:)) }
+        }
+        return visibleValues.max() ?? 1
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let trackingArea { removeTrackingArea(trackingArea) }
@@ -1213,8 +1220,7 @@ final class SpeedTrendChartView: NSView {
             return
         }
 
-        let allValues = series.flatMap { $0.pointsByDayKey.values.map(metricValue(for:)) }
-        let maxValue = allValues.max() ?? 1
+        let maxValue = visibleMaxValue
         let axis = HistoryCalendarAxis.niceUpperBound(maxValue: maxValue, steps: 4)
         let safeTop = max(axis.top, 0.1)
 

@@ -922,7 +922,7 @@ func testPanel(previewDirectory: String?) throws {
         let previewCheckpoints = [
             SourceCheckpointSummary(source: "claude", totalCount: 112, completeCount: 110, incompleteCount: 2, latestUpdatedAt: now.addingTimeInterval(-17)),
             SourceCheckpointSummary(source: "codex", totalCount: 64, completeCount: 64, incompleteCount: 0, latestUpdatedAt: now.addingTimeInterval(-17)),
-            SourceCheckpointSummary(source: "speed:claude", totalCount: 112, completeCount: 112, incompleteCount: 0, latestUpdatedAt: now.addingTimeInterval(-17))
+            SourceCheckpointSummary(source: "claude:speed", totalCount: 112, completeCount: 112, incompleteCount: 0, latestUpdatedAt: now.addingTimeInterval(-17))
         ]
         diagnostics.apply(viewData: DiagnosticsViewData(
             liveSources: [

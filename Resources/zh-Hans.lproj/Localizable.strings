@@ -172,7 +172,7 @@
 "%@ bases" = "%@ 种口径";
 "%@: %@ tok/s (P90 %@ · %@)" = "%@：%@ tok/s（P90 %@ · %@）";
 "Filter by basis to compare one measurement type" = "请按口径筛选以同口径对比";
-"Cached tokens are included in input and not added again to total." = "缓存 Token 已计入输入，不会重复累加至总计。";
+"Cached tokens are shown separately and not added again to total." = "缓存 Token 单独展示，不会重复累加至总计。";
 "Reasoning tokens are shown separately and not added again to total." = "推理 Token 单独展示，不会重复累加至总计。";
 "Mean: %@ tok/s" = "均值：%@ tok/s";
 "No matching records" = "当前筛选下暂无记录";
@@ -205,6 +205,7 @@
 "Checkpoints: %@" = "检查点：%@";
 "Not scanned yet" = "尚未扫描";
 "Last scan: %@" = "最近扫描：%@";
+"Latest: %@" = "最新：%@";
 "Written: %@" = "最近写入：%@";
 "Main %@ · WAL %@" = "主库 %@ · WAL %@";
 "Show Database in Finder" = "在 Finder 中显示数据库";
