@@ -261,3 +261,6 @@
 /* M4.1 Copilot & Goose */
 "Copilot CLI logs only record cumulative session API duration, not per-call generation speed. Token usage is tracked in History." = "Copilot CLI 日誌僅記錄工作階段累計 API 耗時，不含單次生成速度，僅在歷史記錄中統計 Token 用量。";
 "Goose sessions record cumulative token usage only, without per-call response timing. Token usage is tracked in History." = "Goose 工作階段僅記錄累計 Token 用量，不含單次回應耗時，僅在歷史記錄中統計 Token 用量。";
+
+/* M4.1 Cline Family */
+"%@ logs do not include response timing. Token usage is tracked in History." = "%@ 日誌不包含回應耗時，僅在歷史記錄中統計 Token 用量。";

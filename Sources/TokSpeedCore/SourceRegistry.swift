@@ -315,6 +315,72 @@ enum SourceRegistry {
             makeSpeedBackfiller: { QwenSpeedBackfiller() }
         ),
         SourceDescriptor(
+            source: ClineFamilyConfig.cline.source,
+            label: ClineFamilyConfig.cline.displayName,
+            fallbackSymbol: ClineFamilyConfig.cline.fallbackSymbol,
+            logoName: ClineFamilyConfig.cline.logoName,
+            palette: ClineFamilyConfig.cline.palette,
+            pollCadence: .slow5sOrActive,
+            cacheAccounting: .separateFromInput,
+            reasoningAccounting: .includedInOutput,
+            usesRecordedLiveCaption: false,
+            installRule: InstallDetectionRule(
+                customDetector: { context in
+                    ClineFamilyConfig.isExtensionInstalled(
+                        extensionID: ClineFamilyConfig.cline.extensionID,
+                        context: context
+                    )
+                }
+            ),
+            makeReader: { ClineFamilyReader(config: .cline) },
+            makeUsageCollector: { ClineFamilyUsageCollector(config: .cline) },
+            makeSpeedBackfiller: nil
+        ),
+        SourceDescriptor(
+            source: ClineFamilyConfig.roocode.source,
+            label: ClineFamilyConfig.roocode.displayName,
+            fallbackSymbol: ClineFamilyConfig.roocode.fallbackSymbol,
+            logoName: ClineFamilyConfig.roocode.logoName,
+            palette: ClineFamilyConfig.roocode.palette,
+            pollCadence: .slow5sOrActive,
+            cacheAccounting: .separateFromInput,
+            reasoningAccounting: .includedInOutput,
+            usesRecordedLiveCaption: false,
+            installRule: InstallDetectionRule(
+                customDetector: { context in
+                    ClineFamilyConfig.isExtensionInstalled(
+                        extensionID: ClineFamilyConfig.roocode.extensionID,
+                        context: context
+                    )
+                }
+            ),
+            makeReader: { ClineFamilyReader(config: .roocode) },
+            makeUsageCollector: { ClineFamilyUsageCollector(config: .roocode) },
+            makeSpeedBackfiller: nil
+        ),
+        SourceDescriptor(
+            source: ClineFamilyConfig.kilocode.source,
+            label: ClineFamilyConfig.kilocode.displayName,
+            fallbackSymbol: ClineFamilyConfig.kilocode.fallbackSymbol,
+            logoName: ClineFamilyConfig.kilocode.logoName,
+            palette: ClineFamilyConfig.kilocode.palette,
+            pollCadence: .slow5sOrActive,
+            cacheAccounting: .separateFromInput,
+            reasoningAccounting: .includedInOutput,
+            usesRecordedLiveCaption: false,
+            installRule: InstallDetectionRule(
+                customDetector: { context in
+                    ClineFamilyConfig.isExtensionInstalled(
+                        extensionID: ClineFamilyConfig.kilocode.extensionID,
+                        context: context
+                    )
+                }
+            ),
+            makeReader: { ClineFamilyReader(config: .kilocode) },
+            makeUsageCollector: { ClineFamilyUsageCollector(config: .kilocode) },
+            makeSpeedBackfiller: nil
+        ),
+        SourceDescriptor(
             source: .copilot,
             label: "Copilot CLI",
             fallbackSymbol: "chevron.left.forwardslash.chevron.right",

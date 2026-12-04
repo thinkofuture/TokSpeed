@@ -87,6 +87,13 @@ Original minimalist monochrome geometric marks created for TokSpeed template ico
 Brand names and marks remain the property of their respective owners.
 These icons identify supported tools only; no affiliation or endorsement is implied.
 
+## Cline, Roo Code, and Kilo Code
+
+Files: `cline.svg`, `roocode.svg`, `kilocode.svg`
+Original monochrome geometric template marks authored for TokSpeed (`viewBox="0 0 100 100"`, single-path `fill="white"`, compatible with `ProviderLogo.parsePath`).
+Brand names and marks remain the property of their respective owners (Cline Bot Inc., Roo Code, and Kilo Org Inc.).
+These icons identify supported VS Code extension tools only; no affiliation, endorsement, or trademark rights are implied.
+
 ## Copilot CLI and Goose
 
 Files: `copilot.svg`, `goose.svg`
