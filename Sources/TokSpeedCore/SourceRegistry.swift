@@ -313,6 +313,51 @@ enum SourceRegistry {
             makeReader: { QwenReader() },
             makeUsageCollector: { QwenUsageCollector() },
             makeSpeedBackfiller: { QwenSpeedBackfiller() }
+        ),
+        SourceDescriptor(
+            source: .copilot,
+            label: "Copilot CLI",
+            fallbackSymbol: "chevron.left.forwardslash.chevron.right",
+            logoName: "copilot",
+            palette: SourceColorPalette(
+                dark: SourceRGB(red: 0.34, green: 0.83, blue: 0.72),
+                light: SourceRGB(red: 0.06, green: 0.56, blue: 0.47)
+            ),
+            pollCadence: .slow5sOrActive,
+            cacheAccounting: .includedInInput,
+            reasoningAccounting: .includedInOutput,
+            usesRecordedLiveCaption: false,
+            installRule: InstallDetectionRule(
+                cliNames: ["copilot"]
+            ),
+            makeReader: { CopilotReader() },
+            makeUsageCollector: { CopilotUsageCollector() },
+            makeSpeedBackfiller: nil
+        ),
+        SourceDescriptor(
+            source: .goose,
+            label: "Goose",
+            fallbackSymbol: "bird.fill",
+            logoName: "goose",
+            palette: SourceColorPalette(
+                dark: SourceRGB(red: 0.93, green: 0.48, blue: 0.80),
+                light: SourceRGB(red: 0.72, green: 0.17, blue: 0.56)
+            ),
+            pollCadence: .slow5sOrActive,
+            cacheAccounting: .includedInInput,
+            reasoningAccounting: .includedInOutput,
+            usesRecordedLiveCaption: false,
+            installRule: InstallDetectionRule(
+                cliNames: ["goose"],
+                appNames: ["Goose"],
+                appBundleID: "com.electron.goose",
+                customDetector: { context in
+                    GooseHome.isDesktopAppInstalled(context: context)
+                }
+            ),
+            makeReader: { GooseReader() },
+            makeUsageCollector: { GooseUsageCollector() },
+            makeSpeedBackfiller: nil
         )
     ]
 
