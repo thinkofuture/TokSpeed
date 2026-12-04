@@ -214,3 +214,7 @@
 "Rescan Now" = "지금 다시 스캔";
 "Scanning…" = "스캔 중…";
 "No collectors configured" = "구성된 수집기가 없습니다";
+
+/* M2.2 Gemini & LM Studio */
+"LM Studio: recorded generation speed when available, otherwise end to end." = "LM Studio: 기록된 생성 속도를 우선 사용하고, 없으면 종단 간 속도를 사용합니다.";
+"Gemini CLI logs do not include response timing. Token usage is tracked in History." = "Gemini CLI 로그에는 응답 시간이 없어 기록에서 토큰 사용량만 추적합니다.";

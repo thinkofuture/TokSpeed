@@ -214,3 +214,7 @@
 "Rescan Now" = "今すぐ再スキャン";
 "Scanning…" = "スキャン中…";
 "No collectors configured" = "コレクターが設定されていません";
+
+/* M2.2 Gemini & LM Studio */
+"LM Studio: recorded generation speed when available, otherwise end to end." = "LM Studio：記録された生成速度を優先し、ない場合はエンドツーエンド速度を使用します。";
+"Gemini CLI logs do not include response timing. Token usage is tracked in History." = "Gemini CLI のログには応答時間が含まれないため、トークン使用量のみ履歴で記録します。";

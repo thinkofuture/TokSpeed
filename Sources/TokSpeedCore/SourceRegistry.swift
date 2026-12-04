@@ -232,6 +232,49 @@ enum SourceRegistry {
             makeSpeedBackfiller: { CursorSpeedBackfiller() }
         ),
         SourceDescriptor(
+            source: .gemini,
+            label: "Gemini CLI",
+            fallbackSymbol: "sparkle",
+            logoName: "gemini",
+            palette: SourceColorPalette(
+                dark: SourceRGB(red: 0.95, green: 0.48, blue: 0.65),
+                light: SourceRGB(red: 0.78, green: 0.17, blue: 0.42)
+            ),
+            pollCadence: .slow5sOrActive,
+            cacheAccounting: .includedInInput,
+            reasoningAccounting: .includedInOutput,
+            usesRecordedLiveCaption: false,
+            installRule: InstallDetectionRule(
+                cliNames: ["gemini"]
+            ),
+            makeReader: { GeminiReader() },
+            makeUsageCollector: { GeminiUsageCollector() },
+            makeSpeedBackfiller: nil
+        ),
+        SourceDescriptor(
+            source: .lmstudio,
+            label: "LM Studio",
+            fallbackSymbol: "cpu.fill",
+            logoName: "lmstudio",
+            palette: SourceColorPalette(
+                dark: SourceRGB(red: 0.68, green: 0.83, blue: 0.34),
+                light: SourceRGB(red: 0.36, green: 0.56, blue: 0.08)
+            ),
+            pollCadence: .medium2s,
+            cacheAccounting: .includedInInput,
+            reasoningAccounting: .includedInOutput,
+            usesRecordedLiveCaption: false,
+            installRule: InstallDetectionRule(
+                cliNames: ["lms"],
+                extraBinSubdirs: [".lmstudio/bin"],
+                appNames: ["LM Studio"],
+                appBundleID: "ai.elementlabs.lmstudio"
+            ),
+            makeReader: { LMStudioReader() },
+            makeUsageCollector: { LMStudioUsageCollector() },
+            makeSpeedBackfiller: { LMStudioSpeedBackfiller() }
+        ),
+        SourceDescriptor(
             source: .pi,
             label: "Pi",
             fallbackSymbol: "function",

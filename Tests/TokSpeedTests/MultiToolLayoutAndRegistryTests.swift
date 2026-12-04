@@ -27,7 +27,10 @@ final class MultiToolLayoutAndRegistryTests: XCTestCase {
         let usageCollectors = SourceRegistry.makeDefaultUsageCollectors()
         let speedBackfillers = SourceRegistry.makeDefaultSpeedBackfillers()
         XCTAssertEqual(Set(usageCollectors.map(\.source)), Set(SourceRegistry.orderedSources))
-        XCTAssertEqual(Set(speedBackfillers.map(\.source)), Set(SourceRegistry.orderedSources))
+        let expectedBackfillSources = SourceRegistry.orderedDescriptors
+            .filter { $0.makeSpeedBackfiller != nil }
+            .map(\.source)
+        XCTAssertEqual(Set(speedBackfillers.map(\.source)), Set(expectedBackfillSources))
         XCTAssertTrue(SourceRegistry.extraBinSubdirs.contains(".opencode/bin"))
 
         for descriptor in SourceRegistry.orderedDescriptors {

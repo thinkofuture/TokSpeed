@@ -214,3 +214,7 @@
 "Rescan Now" = "Rescan Now";
 "Scanning…" = "Scanning…";
 "No collectors configured" = "No collectors configured";
+
+/* M2.2 Gemini & LM Studio */
+"LM Studio: recorded generation speed when available, otherwise end to end." = "LM Studio: recorded generation speed when available, otherwise end to end.";
+"Gemini CLI logs do not include response timing. Token usage is tracked in History." = "Gemini CLI logs do not include response timing. Token usage is tracked in History.";

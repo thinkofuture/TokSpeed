@@ -214,3 +214,7 @@
 "Rescan Now" = "立即重新扫描";
 "Scanning…" = "正在扫描…";
 "No collectors configured" = "未配置后台采集器";
+
+/* M2.2 Gemini & LM Studio */
+"LM Studio: recorded generation speed when available, otherwise end to end." = "LM Studio：优先使用日志记录的生成速度，否则回退为端到端速度。";
+"Gemini CLI logs do not include response timing. Token usage is tracked in History." = "Gemini CLI 日志不包含响应耗时，仅在历史记录中统计 Token 用量。";
