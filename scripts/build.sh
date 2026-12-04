@@ -60,6 +60,13 @@ package_binary "$APP/Contents/MacOS/TokSpeed" "${APP_SLICES[@]}"
 package_binary "$HELPERS/tokspeed-cursor-hook" "${HOOK_SLICES[@]}"
 
 cp Resources/Info.plist "$APP/Contents/Info.plist"
+# Optional build-time version overrides (never mutate Resources/Info.plist in the source tree).
+if [[ -n "${TOKSPEED_VERSION:-}" ]]; then
+    plutil -replace CFBundleShortVersionString -string "$TOKSPEED_VERSION" "$APP/Contents/Info.plist"
+fi
+if [[ -n "${TOKSPEED_BUILD_NUMBER:-}" ]]; then
+    plutil -replace CFBundleVersion -string "$TOKSPEED_BUILD_NUMBER" "$APP/Contents/Info.plist"
+fi
 # Remove artwork that no longer ships when reusing a build directory.
 rsync -a --delete Resources/Logos/ "$RESOURCES/Logos/"
 mkdir -p "$RESOURCES/HermesPlugin"
@@ -71,9 +78,25 @@ done
 cp LICENSE "$RESOURCES/LICENSE"
 plutil -lint "$APP/Contents/Info.plist"
 
-# Local ad-hoc signing only; no developer certificate or notarization is needed.
-codesign --force --sign - --timestamp=none "$HELPERS/tokspeed-cursor-hook"
-codesign --force --sign - --timestamp=none "$APP"
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+CODESIGN_KEYCHAIN_ARGS=()
+if [[ -n "${CODESIGN_KEYCHAIN:-}" ]]; then
+    CODESIGN_KEYCHAIN_ARGS=(--keychain "$CODESIGN_KEYCHAIN")
+fi
+
+# Sign strictly inside-out (helper binary first, then outer .app bundle).
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+    # Default local ad-hoc signing; no developer certificate or notarization is needed.
+    codesign --force --sign - --timestamp=none "$HELPERS/tokspeed-cursor-hook"
+    codesign --force --sign - --timestamp=none "$APP"
+else
+    # Developer certificate signing enables hardened runtime and secure timestamp for notarization.
+    codesign --force --options runtime --timestamp ${CODESIGN_KEYCHAIN_ARGS[@]+"${CODESIGN_KEYCHAIN_ARGS[@]}"} --sign "$SIGN_IDENTITY" "$HELPERS/tokspeed-cursor-hook"
+    codesign --force --options runtime --timestamp ${CODESIGN_KEYCHAIN_ARGS[@]+"${CODESIGN_KEYCHAIN_ARGS[@]}"} --sign "$SIGN_IDENTITY" "$APP"
+fi
+
+EFFECTIVE_VERSION="$(plutil -extract CFBundleShortVersionString raw -o - "$APP/Contents/Info.plist")"
+EFFECTIVE_BUILD="$(plutil -extract CFBundleVersion raw -o - "$APP/Contents/Info.plist")"
 # Finder displays the bundle directory's timestamp, not the executable's.
 touch "$APP"
-echo "Built: $APP"
+echo "Built: $APP (version $EFFECTIVE_VERSION, build $EFFECTIVE_BUILD, sign: $SIGN_IDENTITY)"
