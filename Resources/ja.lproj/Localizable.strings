@@ -257,3 +257,6 @@
 "Copy Markdown Summary" = "Markdown サマリーをコピー";
 "Redact project paths (repo name only)" = "プロジェクトパスをマスク（リポジトリ名のみ）";
 "Export failed" = "書き出しに失敗しました";
+
+/* M4.1 Cline Family */
+"%@ logs do not include response timing. Token usage is tracked in History." = "%@ のログには応答時間が含まれないため、トークン使用量のみ履歴で記録します。";

@@ -257,3 +257,6 @@
 "Copy Markdown Summary" = "Copier le résumé Markdown";
 "Redact project paths (repo name only)" = "Masquer les chemins de projet (nom du dépôt uniquement)";
 "Export failed" = "Échec de l’exportation";
+
+/* M4.1 Cline Family */
+"%@ logs do not include response timing. Token usage is tracked in History." = "Les journaux %@ n’incluent pas la durée des réponses. L’utilisation de jetons est suivie dans l’historique.";

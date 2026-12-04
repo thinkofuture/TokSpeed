@@ -257,3 +257,6 @@
 "Copy Markdown Summary" = "复制 Markdown 摘要";
 "Redact project paths (repo name only)" = "脱敏项目路径（仅保留仓库名）";
 "Export failed" = "导出失败";
+
+/* M4.1 Cline Family */
+"%@ logs do not include response timing. Token usage is tracked in History." = "%@ 日志不包含响应耗时，仅在历史记录中统计 Token 用量。";

@@ -257,3 +257,6 @@
 "Copy Markdown Summary" = "Copy Markdown Summary";
 "Redact project paths (repo name only)" = "Redact project paths (repo name only)";
 "Export failed" = "Export failed";
+
+/* M4.1 Cline Family */
+"%@ logs do not include response timing. Token usage is tracked in History." = "%@ logs do not include response timing. Token usage is tracked in History.";
