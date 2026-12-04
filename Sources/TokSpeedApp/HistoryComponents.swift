@@ -143,13 +143,20 @@ struct HistoryKPICardModel: Equatable {
     let unitSuffix: String?
     let subtitle: String
     let tooltip: String
+    let mutedValue: Bool
 
-    init(title: String, value: String, unitSuffix: String? = nil, subtitle: String, tooltip: String) {
+    init(title: String,
+         value: String,
+         unitSuffix: String? = nil,
+         subtitle: String,
+         tooltip: String,
+         mutedValue: Bool = false) {
         self.title = title
         self.value = value
         self.unitSuffix = unitSuffix
         self.subtitle = subtitle
         self.tooltip = tooltip
+        self.mutedValue = mutedValue
     }
 }
 
@@ -180,17 +187,20 @@ final class HistoryKPICardView: HistorySurfaceView {
         titleLabel.textColor = .secondaryLabelColor
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.maximumNumberOfLines = 1
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        valueLabel.font = .monospacedDigitSystemFont(ofSize: 20, weight: .semibold)
+        valueLabel.font = .monospacedDigitSystemFont(ofSize: 19, weight: .semibold)
         valueLabel.textColor = .labelColor
         valueLabel.lineBreakMode = .byTruncatingTail
         valueLabel.maximumNumberOfLines = 1
         valueLabel.allowsDefaultTighteningForTruncation = true
+        valueLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         subtitleLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         subtitleLabel.textColor = .secondaryLabelColor
         subtitleLabel.lineBreakMode = .byTruncatingTail
         subtitleLabel.maximumNumberOfLines = 1
+        subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let stack = NSStackView(views: [titleLabel, valueLabel, subtitleLabel])
         stack.orientation = .vertical
@@ -201,8 +211,8 @@ final class HistoryKPICardView: HistorySurfaceView {
 
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: topAnchor, constant: 10),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 11),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -11),
             stack.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -9),
             heightAnchor.constraint(equalToConstant: 76)
         ])
@@ -216,8 +226,8 @@ final class HistoryKPICardView: HistorySurfaceView {
             let text = NSMutableAttributedString(
                 string: model.value,
                 attributes: [
-                    .font: NSFont.monospacedDigitSystemFont(ofSize: 20, weight: .semibold),
-                    .foregroundColor: NSColor.labelColor
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 19, weight: .semibold),
+                    .foregroundColor: model.mutedValue ? NSColor.secondaryLabelColor : NSColor.labelColor
                 ]
             )
             text.append(NSAttributedString(
@@ -229,8 +239,14 @@ final class HistoryKPICardView: HistorySurfaceView {
             ))
             valueLabel.attributedStringValue = text
         } else {
-            valueLabel.font = .monospacedDigitSystemFont(ofSize: 20, weight: .semibold)
-            valueLabel.textColor = model.value == "—" ? .tertiaryLabelColor : .labelColor
+            valueLabel.font = .monospacedDigitSystemFont(ofSize: 19, weight: .semibold)
+            if model.value == "—" {
+                valueLabel.textColor = .tertiaryLabelColor
+            } else if model.mutedValue {
+                valueLabel.textColor = .secondaryLabelColor
+            } else {
+                valueLabel.textColor = .labelColor
+            }
             valueLabel.stringValue = model.value
         }
         subtitleLabel.stringValue = model.subtitle
@@ -264,15 +280,21 @@ final class HistoryKPICardView: HistorySurfaceView {
 
 final class HistoryKPIStripView: NSView {
     let cards: [HistoryKPICardView]
+    private let stack: NSStackView
 
-    init(count: Int = 4) {
+    var visibleCards: [HistoryKPICardView] {
+        cards.filter { !$0.isHidden }
+    }
+
+    init(count: Int = 5) {
         self.cards = (0..<count).map { _ in HistoryKPICardView() }
+        self.stack = NSStackView(views: self.cards)
         super.init(frame: .zero)
-        let stack = NSStackView(views: cards)
         stack.orientation = .horizontal
         stack.distribution = .fillEqually
         stack.alignment = .top
         stack.spacing = 10
+        stack.detachesHiddenViews = true
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         NSLayoutConstraint.activate([
@@ -287,6 +309,7 @@ final class HistoryKPIStripView: NSView {
     required init?(coder: NSCoder) { nil }
 
     func update(_ models: [HistoryKPICardModel]) {
+        stack.spacing = models.count >= 5 ? 8 : 10
         for (index, card) in cards.enumerated() {
             if models.indices.contains(index) {
                 card.update(models[index])

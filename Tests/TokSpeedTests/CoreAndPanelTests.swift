@@ -1011,26 +1011,26 @@ func testPanel(previewDirectory: String?) throws {
 
     var previewUsage: [UsageBucket] = []
     var previewSpeed: [SpeedHistorySample] = []
-    let usageFixtures: [(Int, SourceMode, String, Int64, Int64?, Int64, Int64)] = [
-        (0, .claude, "claude-opus-4-6", 184_000, 128_000, 14_200, 3_600),
-        (0, .codex, "gpt-5.3-codex", 142_000, 96_000, 11_800, 4_200),
-        (0, .opencode, "claude-sonnet-4-5", 64_000, 32_000, 6_400, 0),
-        (0, .lmstudio, "qwen3-32b-mlx", 84_000, nil, 9_600, 0),
-        (1, .claude, "claude-opus-4-6", 220_000, 165_000, 18_500, 5_100),
-        (1, .antigravity, "gemini-3-pro", 95_000, 48_000, 9_200, 2_800),
-        (1, .gemini, "gemini-2.5-pro", 112_000, 56_000, 10_400, 3_100),
-        (2, .codex, "gpt-5.3-codex", 168_000, 112_000, 13_400, 3_900),
-        (2, .hermes, "qwen3-coder", 52_000, nil, 5_100, 0),
-        (2, .pi, "claude-sonnet-4-5", 72_000, 48_000, 6_900, 1_100),
-        (3, .claude, "claude-sonnet-4-5", 130_000, 82_000, 9_800, 1_400),
-        (3, .qwen, "qwen3-coder-plus", 126_000, 64_000, 11_200, 2_400),
-        (4, .opencode, "gpt-5.3-codex", 88_000, 44_000, 7_600, 0),
-        (4, .gemini, "gemini-2.5-flash", 76_000, 38_000, 6_800, 1_200),
-        (5, .claude, "claude-opus-4-6", 196_000, 140_000, 15_900, 4_400),
-        (5, .cursor, "claude-sonnet-4-5", 46_000, nil, 4_100, 0),
-        (5, .lmstudio, "qwen3-32b-mlx", 68_000, nil, 7_400, 0),
-        (6, .codex, "gpt-5.3-codex", 118_000, 72_000, 8_900, 2_100),
-        (6, .qwen, "qwen3-coder-plus", 94_000, 42_000, 8_400, 1_800)
+    let usageFixtures: [(Int, SourceMode, String, Int64, Int64?, Int64, Int64, String?)] = [
+        (0, .claude, "claude-opus-4-6", 184_000, 128_000, 14_200, 3_600, "/Users/demo/dev/tokspeed"),
+        (0, .codex, "gpt-5.3-codex", 142_000, 96_000, 11_800, 4_200, "/Users/demo/dev/web-app"),
+        (0, .opencode, "claude-sonnet-4-5", 64_000, 32_000, 6_400, 0, "/Users/demo/dev/tokspeed"),
+        (0, .lmstudio, "qwen3-32b-mlx", 84_000, nil, 9_600, 0, nil),
+        (1, .claude, "claude-opus-4-6", 220_000, 165_000, 18_500, 5_100, "/Users/demo/dev/tokspeed"),
+        (1, .antigravity, "gemini-3-pro", 95_000, 48_000, 9_200, 2_800, "/Users/demo/dev/api-server"),
+        (1, .gemini, "gemini-2.5-pro", 112_000, 56_000, 10_400, 3_100, "/Users/demo/dev/web-app"),
+        (2, .codex, "gpt-5.3-codex", 168_000, 112_000, 13_400, 3_900, "/Users/demo/dev/tokspeed"),
+        (2, .hermes, "qwen3-coder", 52_000, nil, 5_100, 0, nil),
+        (2, .pi, "claude-sonnet-4-5", 72_000, 48_000, 6_900, 1_100, "/Users/demo/dev/api-server"),
+        (3, .claude, "claude-sonnet-4-5", 130_000, 82_000, 9_800, 1_400, "/Users/demo/dev/web-app"),
+        (3, .qwen, "qwen3-coder-plus", 126_000, 64_000, 11_200, 2_400, "/Users/demo/dev/tokspeed"),
+        (4, .opencode, "gpt-5.3-codex", 88_000, 44_000, 7_600, 0, "/Users/demo/dev/web-app"),
+        (4, .gemini, "gemini-2.5-flash", 76_000, 38_000, 6_800, 1_200, "/Users/demo/dev/api-server"),
+        (5, .claude, "claude-opus-4-6", 196_000, 140_000, 15_900, 4_400, "/Users/demo/dev/tokspeed"),
+        (5, .cursor, "claude-sonnet-4-5", 46_000, nil, 4_100, 0, nil),
+        (5, .lmstudio, "qwen3-32b-mlx", 68_000, nil, 7_400, 0, nil),
+        (6, .codex, "gpt-5.3-codex", 118_000, 72_000, 8_900, 2_100, "/Users/demo/dev/web-app"),
+        (6, .qwen, "qwen3-coder-plus", 94_000, 42_000, 8_400, 1_800, "/Users/demo/dev/api-server")
     ]
     precondition(Set(usageFixtures.map(\.1)) == Set(ToolOrder.popular), "Usage preview fixtures must cover all 10 platforms")
     for (idx, item) in usageFixtures.enumerated() {
@@ -1038,7 +1038,7 @@ func testPanel(previewDirectory: String?) throws {
         previewUsage.append(UsageBucket(
             source: item.1, scope: "preview:\(idx)", model: item.2, kind: .call, start: ts,
             input: item.3, inputReported: true, cachedInput: item.4, output: item.5,
-            reasoning: item.6, total: nil, complete: true
+            reasoning: item.6, total: nil, complete: true, project: item.7
         ))
     }
     _ = previewStore.saveUsage(previewUsage)
@@ -1088,7 +1088,11 @@ func testPanel(previewDirectory: String?) throws {
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
     }
 
-    let historyPreview = HistoryWindowController(store: previewStore, installedSourcesProvider: { Set(ToolOrder.popular) })
+    let historyPreview = HistoryWindowController(
+        store: previewStore,
+        installedSourcesProvider: { Set(ToolOrder.popular) },
+        pricingCatalogProvider: { PricingCatalog() }
+    )
     defer { historyPreview.window?.close() }
     for dark in [true, false] {
         let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)

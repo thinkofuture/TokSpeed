@@ -232,3 +232,28 @@
 "%dm %ds" = "%dm %ds";
 "%dh" = "%dh";
 "%dh %dm" = "%dh %dm";
+
+/* M3 History Pricing, Export & Projects */
+"Est. API cost" = "Est. API cost";
+"API equivalent" = "API equivalent";
+"Unpriced" = "Unpriced";
+"%@ unpriced" = "%@ unpriced";
+"Est. cost" = "Est. cost";
+"Est. API cost: %@" = "Est. API cost: %@";
+"Priced: %@ / %@" = "Priced: %@ / %@";
+"Unpriced: %@ (%@)" = "Unpriced: %@ (%@)";
+"Currency: %@ (1 USD = %@ %@)" = "Currency: %@ (1 USD = %@ %@)";
+"API-equivalent estimate using offline reference rates. Cached input uses cache-read pricing; unknown or local models are shown as Unpriced." = "API-equivalent estimate using offline reference rates. Cached input uses cache-read pricing; unknown or local models are shown as Unpriced.";
+"No matching API reference price for this model or local source." = "No matching API reference price for this model or local source.";
+"Pricing config notice: %@" = "Pricing config notice: %@";
+"All projects" = "All projects";
+"Project" = "Project";
+"By project" = "By project";
+"Unclassified" = "Unclassified";
+"No project path recorded in local logs." = "No project path recorded in local logs.";
+"Export" = "Export";
+"Export CSV…" = "Export CSV…";
+"Export JSON…" = "Export JSON…";
+"Copy Markdown Summary" = "Copy Markdown Summary";
+"Redact project paths (repo name only)" = "Redact project paths (repo name only)";
+"Export failed" = "Export failed";

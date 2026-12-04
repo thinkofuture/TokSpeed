@@ -232,3 +232,28 @@
 "%dm %ds" = "%d 分 %d 秒";
 "%dh" = "%d 小时";
 "%dh %dm" = "%d 小时 %d 分";
+
+/* M3 History Pricing, Export & Projects */
+"Est. API cost" = "估算 API 费用";
+"API equivalent" = "按 API 等价估算";
+"Unpriced" = "未定价";
+"%@ unpriced" = "%@ 未计价";
+"Est. cost" = "估算费用";
+"Est. API cost: %@" = "估算 API 费用：%@";
+"Priced: %@ / %@" = "已计价：%@ / %@";
+"Unpriced: %@ (%@)" = "未计价：%@（%@）";
+"Currency: %@ (1 USD = %@ %@)" = "币种：%@（1 USD = %@ %@）";
+"API-equivalent estimate using offline reference rates. Cached input uses cache-read pricing; unknown or local models are shown as Unpriced." = "按离线参考单价估算 API 等价成本。缓存输入按 cache-read 单价计算，未知或本地模型显示未定价。";
+"No matching API reference price for this model or local source." = "该模型或本地来源无匹配的 API 参考单价。";
+"Pricing config notice: %@" = "定价配置提示：%@";
+"All projects" = "所有项目";
+"Project" = "项目";
+"By project" = "按项目";
+"Unclassified" = "未归类";
+"No project path recorded in local logs." = "本地日志未记录项目路径。";
+"Export" = "导出";
+"Export CSV…" = "导出 CSV…";
+"Export JSON…" = "导出 JSON…";
+"Copy Markdown Summary" = "复制 Markdown 摘要";
+"Redact project paths (repo name only)" = "脱敏项目路径（仅保留仓库名）";
+"Export failed" = "导出失败";

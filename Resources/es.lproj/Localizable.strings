@@ -232,3 +232,28 @@
 "%dm %ds" = "%d min %d s";
 "%dh" = "%d h";
 "%dh %dm" = "%d h %d min";
+
+/* M3 History Pricing, Export & Projects */
+"Est. API cost" = "Costo API est.";
+"API equivalent" = "Equivalente API";
+"Unpriced" = "Sin precio";
+"%@ unpriced" = "%@ sin precio";
+"Est. cost" = "Costo est.";
+"Est. API cost: %@" = "Costo API est.: %@";
+"Priced: %@ / %@" = "Con precio: %@ / %@";
+"Unpriced: %@ (%@)" = "Sin precio: %@ (%@)";
+"Currency: %@ (1 USD = %@ %@)" = "Moneda: %@ (1 USD = %@ %@)";
+"API-equivalent estimate using offline reference rates. Cached input uses cache-read pricing; unknown or local models are shown as Unpriced." = "Estimación equivalente de API con tarifas de referencia sin conexión. La entrada en caché usa tarifa de lectura en caché; los modelos desconocidos o locales se muestran como Sin precio.";
+"No matching API reference price for this model or local source." = "No hay una tarifa de referencia de API para este modelo o fuente local.";
+"Pricing config notice: %@" = "Aviso de configuración de precios: %@";
+"All projects" = "Todos los proyectos";
+"Project" = "Proyecto";
+"By project" = "Por proyecto";
+"Unclassified" = "Sin clasificar";
+"No project path recorded in local logs." = "No se registró una ruta de proyecto en los registros locales.";
+"Export" = "Exportar";
+"Export CSV…" = "Exportar CSV…";
+"Export JSON…" = "Exportar JSON…";
+"Copy Markdown Summary" = "Copiar resumen Markdown";
+"Redact project paths (repo name only)" = "Ocultar rutas de proyecto (solo nombre del repo)";
+"Export failed" = "Error al exportar";
