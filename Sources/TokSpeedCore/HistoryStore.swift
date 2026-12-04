@@ -1707,24 +1707,44 @@ final class HistoryStore {
         END
         """
 
-    private static let cacheDenominatorExprSQL = """
-        CASE
-            WHEN input_reported != 0 AND cached_input_tokens IS NOT NULL THEN
-                CASE
-                    WHEN source IN ('claude', 'opencode', 'antigravity') THEN MAX(0, input_tokens) + MAX(0, cached_input_tokens)
-                    WHEN cached_input_tokens > input_tokens THEN MAX(0, input_tokens) + MAX(0, cached_input_tokens)
-                    ELSE MAX(0, input_tokens)
-                END
-            ELSE 0
-        END
-        """
+    static func sqlSafeSourceInPredicate(_ rawValues: [String]) -> String? {
+        let safeValues = rawValues.filter { value in
+            !value.isEmpty && value.unicodeScalars.allSatisfy { scalar in
+                (scalar >= "a" && scalar <= "z")
+                    || (scalar >= "A" && scalar <= "Z")
+                    || (scalar >= "0" && scalar <= "9")
+                    || scalar == "_" || scalar == "-"
+            }
+        }
+        guard !safeValues.isEmpty else { return nil }
+        return "source IN (" + safeValues.map { "'\($0)'" }.joined(separator: ", ") + ")"
+    }
 
-    private static let reasoningDenominatorExprSQL = """
-        CASE
-            WHEN source IN ('antigravity', 'opencode') OR reasoning_tokens > output_tokens THEN MAX(0, output_tokens) + MAX(0, reasoning_tokens)
-            ELSE MAX(0, output_tokens)
-        END
-        """
+    static let cacheDenominatorExprSQL: String = {
+        let separateClause = sqlSafeSourceInPredicate(SourceRegistry.separateCacheSourceRawValues)
+            .map { "                    WHEN \($0) THEN MAX(0, input_tokens) + MAX(0, cached_input_tokens)\n" } ?? ""
+        return """
+            CASE
+                WHEN input_reported != 0 AND cached_input_tokens IS NOT NULL THEN
+                    CASE
+            \(separateClause)                    WHEN cached_input_tokens > input_tokens THEN MAX(0, input_tokens) + MAX(0, cached_input_tokens)
+                        ELSE MAX(0, input_tokens)
+                    END
+                ELSE 0
+            END
+            """
+    }()
+
+    static let reasoningDenominatorExprSQL: String = {
+        let separateCondition = sqlSafeSourceInPredicate(SourceRegistry.separateReasoningSourceRawValues)
+            .map { "\($0) OR " } ?? ""
+        return """
+            CASE
+                WHEN \(separateCondition)reasoning_tokens > output_tokens THEN MAX(0, output_tokens) + MAX(0, reasoning_tokens)
+                ELSE MAX(0, output_tokens)
+            END
+            """
+    }()
 
     private static func sumExpr(_ expression: String, asReal: Bool) -> String {
         asReal ? "SUM(CAST((\(expression)) AS REAL))" : "SUM(\(expression))"

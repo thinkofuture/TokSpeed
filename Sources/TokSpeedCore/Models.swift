@@ -63,32 +63,19 @@ enum SourceMode: String, CaseIterable {
     static let allTools: [SourceMode] = ToolOrder.popular
 
     var label: String {
-        switch self {
-        case .auto: return L10n.text("Automatic")
-        case .codex: return "Codex"
-        case .opencode: return "OpenCode"
-        case .claude: return "Claude Code"
-        case .antigravity: return "Antigravity"
-        case .hermes: return "Hermes"
-        case .cursor: return "Cursor"
-        }
+        if self == .auto { return L10n.text("Automatic") }
+        return SourceRegistry.descriptor(for: self)?.label ?? rawValue
     }
 
     var symbol: String {
-        switch self {
-        case .codex, .auto: return "bolt.fill"
-        case .opencode: return "terminal.fill"
-        case .claude: return "sparkles"
-        case .antigravity: return "moon.stars.fill"
-        case .hermes: return "person.crop.circle.fill"
-        case .cursor: return "cursorarrow"
-        }
+        if self == .auto { return "bolt.fill" }
+        return SourceRegistry.descriptor(for: self)?.fallbackSymbol ?? "bolt.fill"
     }
 }
 
 enum ToolOrder {
     // A static popularity-oriented default, not a measured or network-fetched ranking.
-    static let popular: [SourceMode] = [.claude, .codex, .opencode, .antigravity, .hermes, .cursor]
+    static let popular: [SourceMode] = SourceRegistry.orderedSources
 
     static func normalized(_ saved: [String]) -> [SourceMode] {
         var result: [SourceMode] = []
