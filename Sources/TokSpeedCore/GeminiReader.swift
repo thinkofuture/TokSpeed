@@ -18,6 +18,14 @@ enum GeminiParser {
         let path: String
         let format: SessionFormat
         let stamp: LocalFileStamp
+        let projectHint: String?
+
+        init(path: String, format: SessionFormat, stamp: LocalFileStamp, projectHint: String? = nil) {
+            self.path = path
+            self.format = format
+            self.stamp = stamp
+            self.projectHint = projectHint
+        }
 
         var modifiedAt: Date {
             Date(timeIntervalSince1970: Double(stamp.modifiedSeconds) + Double(stamp.modifiedNanos) / 1e9)
@@ -43,6 +51,145 @@ enum GeminiParser {
         return (userHome as NSString).appendingPathComponent(".gemini")
     }
 
+    static func isHexHash64(_ value: String) -> Bool {
+        guard value.utf8.count == 64 else { return false }
+        return value.utf8.allSatisfy { byte in
+            (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 70) || (byte >= 97 && byte <= 102)
+        }
+    }
+
+    private static func looksLikePath(_ value: String) -> Bool {
+        value.hasPrefix("/") || value.hasPrefix("~") || value.lowercased().hasPrefix("file://")
+    }
+
+    static func readProjectRootFile(in projectDirPath: String) -> String? {
+        let markerPath = (projectDirPath as NSString).appendingPathComponent(".project_root")
+        guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: markerPath)) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: 4096),
+              !data.isEmpty,
+              let text = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        for line in text.split(whereSeparator: \.isNewline) {
+            if let normalized = ProjectPathNormalizer.normalize(String(line)) {
+                return normalized
+            }
+        }
+        return nil
+    }
+
+    static func loadProjectsMap(in root: String) -> [String: String] {
+        let projectsPath = (root as NSString).appendingPathComponent("projects.json")
+        guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: projectsPath)) else {
+            return [:]
+        }
+        defer { try? handle.close() }
+        let data: Data
+        do {
+            let size = try handle.seekToEnd()
+            guard size > 0, size <= 4 * 1024 * 1024 else { return [:] }
+            try handle.seek(toOffset: 0)
+            data = try handle.readToEnd() ?? Data()
+        } catch {
+            return [:]
+        }
+        guard let rawObject = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return [:]
+        }
+        let entries = (rawObject["projects"] as? [String: Any]) ?? rawObject
+        var map: [String: String] = [:]
+
+        func register(key: String, path: String) {
+            let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedKey.isEmpty, let normalized = ProjectPathNormalizer.normalize(path) else { return }
+            map[trimmedKey] = normalized
+            map[trimmedKey.lowercased()] = normalized
+        }
+
+        for (key, value) in entries {
+            if let strValue = nonEmptyString(value) {
+                if looksLikePath(key) && !looksLikePath(strValue) {
+                    register(key: strValue, path: key)
+                } else if looksLikePath(strValue) {
+                    register(key: key, path: strValue)
+                } else {
+                    register(key: key, path: strValue)
+                }
+            } else if let dictValue = value as? [String: Any] {
+                let candidatePath = nonEmptyString(dictValue["projectRoot"])
+                    ?? nonEmptyString(dictValue["project_root"])
+                    ?? nonEmptyString(dictValue["root"])
+                    ?? nonEmptyString(dictValue["path"])
+                    ?? nonEmptyString(dictValue["cwd"])
+                    ?? nonEmptyString(dictValue["directory"])
+                if let candidatePath {
+                    if !looksLikePath(key) {
+                        register(key: key, path: candidatePath)
+                    }
+                    for aliasKey in ["slug", "name", "hash", "id", "dir"] {
+                        if let alias = nonEmptyString(dictValue[aliasKey]) {
+                            register(key: alias, path: candidatePath)
+                        }
+                    }
+                } else if looksLikePath(key) {
+                    for aliasKey in ["slug", "name", "hash", "id", "dir"] {
+                        if let alias = nonEmptyString(dictValue[aliasKey]) {
+                            register(key: alias, path: key)
+                        }
+                    }
+                }
+            }
+        }
+        return map
+    }
+
+    static func resolveProjectHint(
+        projectDir: String,
+        projectDirPath: String,
+        projectsMap: [String: String]
+    ) -> String? {
+        if let fromMarker = readProjectRootFile(in: projectDirPath) {
+            return fromMarker
+        }
+        if let fromMap = projectsMap[projectDir] ?? projectsMap[projectDir.lowercased()] {
+            return fromMap
+        }
+        guard !isHexHash64(projectDir) else { return nil }
+        return ProjectPathNormalizer.normalize(projectDir)
+    }
+
+    private static func resolveProjectFallback(forSessionPath path: String) -> String? {
+        let components = (path as NSString).pathComponents
+        guard let chatsIdx = components.lastIndex(of: "chats"), chatsIdx >= 2 else {
+            return nil
+        }
+        let projectDir = components[chatsIdx - 1]
+        guard !projectDir.isEmpty, projectDir != "/", !projectDir.hasPrefix(".") else { return nil }
+        let projectDirPath = NSString.path(withComponents: Array(components[..<chatsIdx]))
+        var projectsMap: [String: String] = [:]
+        if chatsIdx >= 3, components[chatsIdx - 2] == "tmp" {
+            let geminiRoot = NSString.path(withComponents: Array(components[..<(chatsIdx - 2)]))
+            projectsMap = loadProjectsMap(in: geminiRoot)
+        }
+        return resolveProjectHint(
+            projectDir: projectDir,
+            projectDirPath: projectDirPath,
+            projectsMap: projectsMap
+        )
+    }
+
+    private static func extractExplicitProject(from row: [String: Any]) -> String? {
+        for key in ["cwd", "projectRoot", "project_root"] {
+            if let value = ProjectPathNormalizer.normalize(row[key] as? String) {
+                return value
+            }
+        }
+        return nil
+    }
+
     /// Discovers Gemini CLI chat session files strictly under `<root>/tmp/*/chats/`:
     /// - New JSONL format: `*.jsonl` (including `session-*.jsonl`)
     /// - Legacy monolithic JSON format: `session-*.json`
@@ -54,17 +201,23 @@ enum GeminiParser {
             return []
         }
 
+        let projectsMap = loadProjectsMap(in: root)
         var seenCanonical = Set<String>()
         var files: [DiscoveredFile] = []
 
         for projectDir in projectDirs where !projectDir.hasPrefix(".") {
-            let chatsDir = ((tmpRoot as NSString).appendingPathComponent(projectDir) as NSString)
-                .appendingPathComponent("chats")
+            let projectDirPath = (tmpRoot as NSString).appendingPathComponent(projectDir)
+            let chatsDir = (projectDirPath as NSString).appendingPathComponent("chats")
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: chatsDir, isDirectory: &isDir), isDir.boolValue,
                   let enumerator = fm.enumerator(atPath: chatsDir) else {
                 continue
             }
+            let projectHint = resolveProjectHint(
+                projectDir: projectDir,
+                projectDirPath: projectDirPath,
+                projectsMap: projectsMap
+            )
             while let relative = enumerator.nextObject() as? String {
                 let components = relative.split(separator: "/")
                 if components.contains(where: { $0.hasPrefix(".") }) {
@@ -83,7 +236,7 @@ enum GeminiParser {
                 guard let stamp = LocalFileStamp(fullPath) else { continue }
                 let canonical = URL(fileURLWithPath: fullPath).resolvingSymlinksInPath().path
                 guard seenCanonical.insert(canonical).inserted else { continue }
-                files.append(DiscoveredFile(path: fullPath, format: format, stamp: stamp))
+                files.append(DiscoveredFile(path: fullPath, format: format, stamp: stamp, projectHint: projectHint))
             }
         }
         return files
@@ -97,9 +250,18 @@ enum GeminiParser {
     ) -> ParsedSession? {
         switch file.format {
         case .jsonl:
-            return parseJSONLFile(at: file.path, maxLineBytes: maxLineBytes, readChunkBytes: readChunkBytes)
+            return parseJSONLFileResolved(
+                at: file.path,
+                maxLineBytes: maxLineBytes,
+                readChunkBytes: readChunkBytes,
+                projectFallback: file.projectHint
+            )
         case .legacyJSON:
-            return parseLegacyJSONFile(at: file.path, maxBytes: maxJSONFileBytes)
+            return parseLegacyJSONFileResolved(
+                at: file.path,
+                maxBytes: maxJSONFileBytes,
+                projectFallback: file.projectHint
+            )
         }
     }
 
@@ -109,7 +271,24 @@ enum GeminiParser {
     static func parseJSONLFile(
         at path: String,
         maxLineBytes: Int = maxJSONLLineBytes,
-        readChunkBytes: Int = defaultReadChunkBytes
+        readChunkBytes: Int = defaultReadChunkBytes,
+        projectFallback: String? = nil
+    ) -> ParsedSession? {
+        let resolvedFallback = ProjectPathNormalizer.normalize(projectFallback)
+            ?? resolveProjectFallback(forSessionPath: path)
+        return parseJSONLFileResolved(
+            at: path,
+            maxLineBytes: maxLineBytes,
+            readChunkBytes: readChunkBytes,
+            projectFallback: resolvedFallback
+        )
+    }
+
+    private static func parseJSONLFileResolved(
+        at path: String,
+        maxLineBytes: Int,
+        readChunkBytes: Int,
+        projectFallback: String?
     ) -> ParsedSession? {
         guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else {
             return nil
@@ -120,6 +299,7 @@ enum GeminiParser {
         let fallbackID = fallbackSessionID(forPath: path)
         var sessionID = fallbackID
         var hasExplicitSessionID = false
+        var sessionProject: String?
         var startTime: Date?
         var lastUpdated: Date?
         var latestModel = ""
@@ -135,6 +315,11 @@ enum GeminiParser {
             // already-consumed API tokens are never rolled back.
             if isMutationRecord(row) {
                 return
+            }
+
+            let rowProject = extractExplicitProject(from: row)
+            if let rowProject {
+                sessionProject = rowProject
             }
 
             let rowType = row["type"] as? String
@@ -155,7 +340,13 @@ enum GeminiParser {
             if let model = nonEmptyString(row["model"]) {
                 latestModel = model
             }
-            if let parsed = parseGeminiMessage(row: row, sessionID: sessionID, fallbackDate: startTime) {
+            let effectiveProject = rowProject ?? sessionProject ?? projectFallback
+            if let parsed = parseGeminiMessage(
+                row: row,
+                sessionID: sessionID,
+                fallbackDate: startTime,
+                project: effectiveProject
+            ) {
                 mergeBucket(parsed.bucket, key: parsed.key, into: &bucketsByKey, order: &keyOrder)
             }
         }
@@ -213,7 +404,21 @@ enum GeminiParser {
         )
     }
 
-    static func parseLegacyJSONFile(at path: String, maxBytes: Int = maxJSONFileBytes) -> ParsedSession? {
+    static func parseLegacyJSONFile(
+        at path: String,
+        maxBytes: Int = maxJSONFileBytes,
+        projectFallback: String? = nil
+    ) -> ParsedSession? {
+        let resolvedFallback = ProjectPathNormalizer.normalize(projectFallback)
+            ?? resolveProjectFallback(forSessionPath: path)
+        return parseLegacyJSONFileResolved(at: path, maxBytes: maxBytes, projectFallback: resolvedFallback)
+    }
+
+    private static func parseLegacyJSONFileResolved(
+        at path: String,
+        maxBytes: Int,
+        projectFallback: String?
+    ) -> ParsedSession? {
         guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else {
             return nil
         }
@@ -250,6 +455,7 @@ enum GeminiParser {
         }
 
         let sessionID = nonEmptyString(root["sessionId"]) ?? fallbackID
+        let rootProject = extractExplicitProject(from: root)
         let startTime = parseDate(root["startTime"])
         let lastUpdated = parseDate(root["lastUpdated"])
         let messages = root["messages"] as? [[String: Any]] ?? []
@@ -263,7 +469,13 @@ enum GeminiParser {
             if let model = nonEmptyString(row["model"]) {
                 latestModel = model
             }
-            if let parsed = parseGeminiMessage(row: row, sessionID: sessionID, fallbackDate: startTime) {
+            let effectiveProject = extractExplicitProject(from: row) ?? rootProject ?? projectFallback
+            if let parsed = parseGeminiMessage(
+                row: row,
+                sessionID: sessionID,
+                fallbackDate: startTime,
+                project: effectiveProject
+            ) {
                 mergeBucket(parsed.bucket, key: parsed.key, into: &bucketsByKey, order: &keyOrder)
             }
         }
@@ -293,7 +505,8 @@ enum GeminiParser {
     private static func parseGeminiMessage(
         row: [String: Any],
         sessionID: String,
-        fallbackDate: Date?
+        fallbackDate: Date?,
+        project: String?
     ) -> (key: String, bucket: UsageBucket)? {
         guard (row["type"] as? String) == "gemini",
               let tokens = row["tokens"] as? [String: Any] else {
@@ -349,7 +562,8 @@ enum GeminiParser {
             output: output,
             reasoning: thoughts,
             total: nil,
-            complete: true
+            complete: true,
+            project: project
         )
         guard bucket.isValid else { return nil }
         return (scope, bucket)
@@ -390,7 +604,8 @@ enum GeminiParser {
                 output: candidate.output,
                 reasoning: mergedReasoning,
                 total: nil,
-                complete: candidate.complete
+                complete: candidate.complete,
+                project: candidate.project ?? existing.project
             )
         }
     }
@@ -577,7 +792,7 @@ final class GeminiReader: SpeedSourceReader {
 final class GeminiUsageCollector: UsageSourceCollector {
     let source: SourceMode = .gemini
     static let checkpointSource = "gemini"
-    static let parserVersion = "1"
+    static let parserVersion = "2"
 
     private let rootProvider: () -> String
     private let batchLimit: Int

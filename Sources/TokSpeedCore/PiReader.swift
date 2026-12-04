@@ -72,6 +72,7 @@ final class PiSessionParser {
 
     private struct EncodedState: Codable {
         let sessionID: String
+        let cwd: String?
     }
 
     let fallbackSessionID: String
@@ -107,14 +108,22 @@ final class PiSessionParser {
 
     func restoreState(_ encoded: String) {
         guard let data = Data(base64Encoded: encoded),
-              let state = try? JSONDecoder().decode(EncodedState.self, from: data),
-              !state.sessionID.isEmpty else { return }
-        sessionID = state.sessionID
+              let state = try? JSONDecoder().decode(EncodedState.self, from: data) else { return }
+        if !state.sessionID.isEmpty {
+            sessionID = state.sessionID
+        }
+        if let restoredCwd = ProjectPathNormalizer.normalize(state.cwd) {
+            cwd = restoredCwd
+        }
     }
 
     func encodeState() -> String? {
-        guard !sessionID.isEmpty else { return nil }
-        let state = EncodedState(sessionID: String(sessionID.prefix(256)))
+        let normalizedCwd = ProjectPathNormalizer.normalize(cwd)
+        guard !sessionID.isEmpty || normalizedCwd != nil else { return nil }
+        let state = EncodedState(
+            sessionID: String(sessionID.prefix(256)),
+            cwd: normalizedCwd.map { String($0.prefix(ProjectPathNormalizer.maxLength)) }
+        )
         guard let data = try? JSONEncoder().encode(state), data.count <= 4096 else { return nil }
         return data.base64EncodedString()
     }
@@ -170,6 +179,11 @@ final class PiSessionParser {
 
     private func parseRow(_ row: [String: Any]) -> PiParsedEvent? {
         let type = row["type"] as? String ?? ""
+        let rowCwd = ProjectPathNormalizer.normalize(row["cwd"] as? String)
+        if let rowCwd {
+            cwd = rowCwd
+        }
+        let effectiveProject = rowCwd ?? ProjectPathNormalizer.normalize(cwd)
 
         switch type {
         case "session":
@@ -256,7 +270,8 @@ final class PiSessionParser {
                         output: parsedUsage.output,
                         reasoning: parsedUsage.reasoning,
                         total: nil,
-                        complete: true
+                        complete: true,
+                        project: effectiveProject
                     )
                 }
 
@@ -320,7 +335,8 @@ final class PiSessionParser {
                 output: parsedUsage.output,
                 reasoning: parsedUsage.reasoning,
                 total: nil,
-                complete: true
+                complete: true,
+                project: effectiveProject
             )
             return .auxiliaryUsage(bucket)
 
@@ -803,7 +819,7 @@ final class PiReader: SpeedSourceReader {
 final class PiUsageCollector: UsageSourceCollector {
     let source: SourceMode = .pi
     static let checkpointSource = "pi"
-    private static let parserVersion = "1"
+    static let parserVersion = "2"
 
     private let sessionsDir: String
     private let batchLimit: Int

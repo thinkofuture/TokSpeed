@@ -694,9 +694,9 @@ final class UsageHistoryBugfixTests: XCTestCase {
         let collector = ClaudeUsageCollector(home: root.appendingPathComponent("claude").path)
         collector.collect(store: store, now: tStreamFinal)
 
-        // Upgraded collector must use independent parserVersion "3" and re-scan the v2 file.
+        // Upgraded collector must use independent parserVersion and re-scan the v2 file.
         let updatedCP = store.checkpoint(source: "claude", location: logPath)
-        XCTAssertEqual(updatedCP?.parserVersion, "3")
+        XCTAssertEqual(updatedCP?.parserVersion, ClaudeUsageCollector.parserVersion)
         XCTAssertEqual(updatedCP?.complete, true)
 
         let buckets = store.usageBuckets(query: .init(sources: [.claude]))

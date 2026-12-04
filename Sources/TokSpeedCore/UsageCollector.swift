@@ -2,9 +2,6 @@ import Foundation
 import SQLite3
 
 private let jsonlParserVersion = "2"
-private let codexParserVersion = "3"
-private let claudeParserVersion = "3"
-private let opencodeParserVersion = "2"
 
 enum CollectorPhase: String, Equatable {
     case idle
@@ -705,6 +702,23 @@ func sqliteTablePresence(_ db: OpaquePointer, named name: String) -> SQLiteTable
     }
 }
 
+func sqliteTableColumns(_ db: OpaquePointer, table: String) -> [String] {
+    guard sqliteTablePresence(db, named: table) == .present else { return [] }
+    var statement: OpaquePointer?
+    guard sqlite3_prepare_v2(db, "PRAGMA table_info(\(table))", -1, &statement, nil) == SQLITE_OK,
+          let statement else {
+        return []
+    }
+    defer { sqlite3_finalize(statement) }
+    var columns: [String] = []
+    while sqlite3_step(statement) == SQLITE_ROW {
+        if let name = columnText(statement, 1), !name.isEmpty {
+            columns.append(name)
+        }
+    }
+    return columns
+}
+
 func columnText(_ statement: OpaquePointer?, _ column: Int32) -> String? {
     guard let pointer = sqlite3_column_text(statement, column) else { return nil }
     let count = Int(sqlite3_column_bytes(statement, column))
@@ -715,6 +729,7 @@ func columnText(_ statement: OpaquePointer?, _ column: Int32) -> String? {
 // MARK: - Codex
 
 final class CodexUsageCollector: UsageSourceCollector {
+    static let parserVersion = "4"
     let source: SourceMode = .codex
     private let home: String
 
@@ -756,6 +771,7 @@ final class CodexUsageCollector: UsageSourceCollector {
     private struct ParserState: Codable {
         var sessionID: String
         var model: String
+        var project: String?
         var sawFirstSessionMeta: Bool
         var isChildOrFork: Bool
         var childStartTimestamp: Double?
@@ -772,6 +788,7 @@ final class CodexUsageCollector: UsageSourceCollector {
     private final class LineParser {
         var sessionID = ""
         var model = ""
+        var project: String?
         var sawFirstSessionMeta = false
         var isChildOrFork = false
         var childStartTimestamp: Double?
@@ -786,6 +803,7 @@ final class CodexUsageCollector: UsageSourceCollector {
                 sessionID = state.sessionID
             }
             model = state.model
+            project = ProjectPathNormalizer.normalize(state.project)
             sawFirstSessionMeta = state.sawFirstSessionMeta
             isChildOrFork = state.isChildOrFork
             childStartTimestamp = state.childStartTimestamp
@@ -798,6 +816,7 @@ final class CodexUsageCollector: UsageSourceCollector {
             let state = ParserState(
                 sessionID: String(sessionID.prefix(128)),
                 model: String(model.prefix(256)),
+                project: project.map { String($0.prefix(ProjectPathNormalizer.maxLength)) },
                 sawFirstSessionMeta: sawFirstSessionMeta,
                 isChildOrFork: isChildOrFork,
                 childStartTimestamp: childStartTimestamp,
@@ -828,20 +847,34 @@ final class CodexUsageCollector: UsageSourceCollector {
                        let id = (payload["id"] as? String) ?? (payload["session_id"] as? String), !id.isEmpty {
                         sessionID = id
                     }
+                    if let cwd = ProjectPathNormalizer.normalize(payload["cwd"] as? String) {
+                        project = cwd
+                    }
                     childStartTimestamp = ts
                     isChildOrFork = CodexUsageCollector.isChildOrForkMeta(payload)
                 } else if isChildOrFork {
                     // Subsequent session_meta in a sub-agent/fork rollout is a
-                    // replayed parent header; never overwrite classification or
-                    // sessionID, and mark that a parent replay prefix started.
+                    // replayed parent header; never overwrite classification,
+                    // sessionID, or child cwd, and mark that a parent replay
+                    // prefix started.
                     sawParentReplayMeta = true
                     sawChildActivityAfterMeta = false
+                } else if let cwd = ProjectPathNormalizer.normalize(payload["cwd"] as? String) {
+                    project = cwd
                 }
                 return nil
             }
 
             if type == "turn_context" {
                 if let name = payload["model"] as? String, !name.isEmpty { model = name }
+                let isParentReplay = isChildOrFork && (
+                    (childStartTimestamp.map { ts + 1e-6 < $0 } ?? false) ||
+                    (sawParentReplayMeta && !sawChildActivityAfterMeta)
+                )
+                if !isParentReplay,
+                   let cwd = ProjectPathNormalizer.normalize(payload["cwd"] as? String) {
+                    project = cwd
+                }
                 return nil
             }
 
@@ -948,7 +981,7 @@ final class CodexUsageCollector: UsageSourceCollector {
             let identity = HistoryStore.digest(identitySource)
             return UsageBucket(source: .codex, scope: "call:" + identity, model: name, kind: .call,
                 start: date, input: input, inputReported: true, cachedInput: cached, output: output,
-                reasoning: reasoning, total: total, complete: true)
+                reasoning: reasoning, total: total, complete: true, project: project)
         }
     }
 
@@ -972,7 +1005,7 @@ final class CodexUsageCollector: UsageSourceCollector {
                 let checkpoint = savedCheckpoints[path]
                 let needsScan = jsonlNeedsScan(
                     checkpoint,
-                    parserVersion: codexParserVersion,
+                    parserVersion: Self.parserVersion,
                     inode: inode,
                     size: size,
                     mtime: date.timeIntervalSince1970
@@ -1006,7 +1039,7 @@ final class CodexUsageCollector: UsageSourceCollector {
                 path: file.path,
                 checkpointSource: "codex",
                 store: store,
-                parserVersion: codexParserVersion,
+                parserVersion: Self.parserVersion,
                 now: now,
                 existingCheckpoint: .some(file.checkpoint),
                 restoreState: { parser.restoreState($0) },
@@ -1040,6 +1073,7 @@ final class CodexUsageCollector: UsageSourceCollector {
 // MARK: - Claude Code
 
 final class ClaudeUsageCollector: UsageSourceCollector {
+    static let parserVersion = "4"
     let source: SourceMode = .claude
     private let home: String
     private let maxSkipBudget: Int64
@@ -1049,42 +1083,98 @@ final class ClaudeUsageCollector: UsageSourceCollector {
         self.maxSkipBudget = maxSkipBudget
     }
 
-    private func parse(_ line: Data) -> UsageBucket? {
-        guard let row = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
-              (row["type"] as? String) == "assistant",
-              let message = row["message"] as? [String: Any],
-              let usage = message["usage"] as? [String: Any],
-              let stamp = row["timestamp"] as? String,
-              let date = ISO8601DateParser.parse(stamp) else { return nil }
-        // One API call is written as several assistant lines sharing the call
-        // ids and repeating the same usage, plus an early partial line. Key on
-        // the call identity, falling back to the line uuid on older logs; the
-        // store keeps the most complete payload under that key.
-        let messageID = (message["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let requestID = (row["requestId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let identity: String
-        if !messageID.isEmpty || !requestID.isEmpty {
-            identity = "call:\(messageID.utf8.count):\(messageID):\(requestID)"
-        } else if let uuid = row["uuid"] as? String, !uuid.isEmpty {
-            identity = "uuid:\(uuid)"
-        } else { return nil }
-        let input = usage.int64("input_tokens")
-        let output = usage.int64("output_tokens")
-        guard input > 0 || output > 0 else { return nil }
-        let read = usage["cache_read_input_tokens"] as? NSNumber
-        let created = usage["cache_creation_input_tokens"] as? NSNumber
-        let cached: Int64?
-        if read == nil && created == nil { cached = nil }
-        else { cached = clampedAdd(read?.int64Value ?? 0, created?.int64Value ?? 0) }
-        let reasoning = (usage["output_tokens_details"] as? [String: Any])?.int64("thinking_tokens") ?? 0
-        // Streaming Claude transcripts repeat one call: an early line has a
-        // null stop reason, the finished line names it. Rank the finished line
-        // above any partial copy regardless of the numbers it happens to carry.
-        let complete = (message["stop_reason"] as? String) != nil
-        return UsageBucket(source: .claude, scope: identity,
-            model: message["model"] as? String ?? "", kind: .call, start: date,
-            input: input, inputReported: true, cachedInput: cached, output: output,
-            reasoning: reasoning, total: nil, complete: complete)
+    /// Derives a fallback project directory segment from `~/.claude/projects/<dir>/...`.
+    /// Never blindly converts `-` to `/` because repository names themselves contain hyphens:
+    /// leading-hyphen encoded directory names are kept verbatim, while non-hyphen names are used directly.
+    static func fallbackProject(forPath path: String, projectsRoot: String) -> String? {
+        let normalizedRoot = (ProjectPathNormalizer.normalize(projectsRoot) ?? projectsRoot)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let normalizedPath = (ProjectPathNormalizer.normalize(path) ?? path)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let prefix = normalizedRoot.isEmpty ? "" : normalizedRoot + "/"
+        guard !prefix.isEmpty, normalizedPath.hasPrefix(prefix) else { return nil }
+        let relative = normalizedPath.dropFirst(prefix.count)
+        let components = relative.split(separator: "/", omittingEmptySubsequences: true)
+        // Drop the transcript filename itself; only directory segments qualify.
+        guard components.count >= 2 else { return nil }
+        let directoryComponents = components.dropLast()
+        for segment in directoryComponents {
+            let name = String(segment)
+            if name == "subagents" || name.isEmpty { continue }
+            return ProjectPathNormalizer.normalize(name)
+        }
+        return nil
+    }
+
+    private struct ParserState: Codable {
+        var cwd: String?
+    }
+
+    private final class LineParser {
+        let fallbackProject: String?
+        private(set) var cwd: String?
+
+        init(fallbackProject: String?) {
+            self.fallbackProject = fallbackProject
+        }
+
+        func restoreState(_ encoded: String) {
+            guard let data = Data(base64Encoded: encoded),
+                  let state = try? JSONDecoder().decode(ParserState.self, from: data) else { return }
+            if let restored = ProjectPathNormalizer.normalize(state.cwd) {
+                cwd = restored
+            }
+        }
+
+        func encodeState() -> String? {
+            guard let cwd, !cwd.isEmpty else { return nil }
+            let state = ParserState(cwd: String(cwd.prefix(ProjectPathNormalizer.maxLength)))
+            guard let data = try? JSONEncoder().encode(state), data.count <= 4096 else { return nil }
+            return data.base64EncodedString()
+        }
+
+        func parse(_ line: Data) -> UsageBucket? {
+            guard let row = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return nil }
+            let rowCwd = ProjectPathNormalizer.normalize(row["cwd"] as? String)
+            if let rowCwd {
+                cwd = rowCwd
+            }
+            guard (row["type"] as? String) == "assistant",
+                  let message = row["message"] as? [String: Any],
+                  let usage = message["usage"] as? [String: Any],
+                  let stamp = row["timestamp"] as? String,
+                  let date = ISO8601DateParser.parse(stamp) else { return nil }
+            // One API call is written as several assistant lines sharing the call
+            // ids and repeating the same usage, plus an early partial line. Key on
+            // the call identity, falling back to the line uuid on older logs; the
+            // store keeps the most complete payload under that key.
+            let messageID = (message["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let requestID = (row["requestId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let identity: String
+            if !messageID.isEmpty || !requestID.isEmpty {
+                identity = "call:\(messageID.utf8.count):\(messageID):\(requestID)"
+            } else if let uuid = row["uuid"] as? String, !uuid.isEmpty {
+                identity = "uuid:\(uuid)"
+            } else { return nil }
+            let input = usage.int64("input_tokens")
+            let output = usage.int64("output_tokens")
+            guard input > 0 || output > 0 else { return nil }
+            let read = usage["cache_read_input_tokens"] as? NSNumber
+            let created = usage["cache_creation_input_tokens"] as? NSNumber
+            let cached: Int64?
+            if read == nil && created == nil { cached = nil }
+            else { cached = clampedAdd(read?.int64Value ?? 0, created?.int64Value ?? 0) }
+            let reasoning = (usage["output_tokens_details"] as? [String: Any])?.int64("thinking_tokens") ?? 0
+            // Streaming Claude transcripts repeat one call: an early line has a
+            // null stop reason, the finished line names it. Rank the finished line
+            // above any partial copy regardless of the numbers it happens to carry.
+            let complete = (message["stop_reason"] as? String) != nil
+            let project = rowCwd ?? cwd ?? fallbackProject
+            return UsageBucket(source: .claude, scope: identity,
+                model: message["model"] as? String ?? "", kind: .call, start: date,
+                input: input, inputReported: true, cachedInput: cached, output: output,
+                reasoning: reasoning, total: nil, complete: complete, project: project)
+        }
     }
 
     func collect(store: HistoryStore, now: Date) {
@@ -1103,7 +1193,7 @@ final class ClaudeUsageCollector: UsageSourceCollector {
             let checkpoint = savedCheckpoints[path]
             let needsScan = jsonlNeedsScan(
                 checkpoint,
-                parserVersion: claudeParserVersion,
+                parserVersion: Self.parserVersion,
                 inode: inode,
                 size: size,
                 mtime: date.timeIntervalSince1970
@@ -1131,15 +1221,18 @@ final class ClaudeUsageCollector: UsageSourceCollector {
         var errorCount = 0
         var firstError: String?
         for file in batch {
+            let parser = LineParser(fallbackProject: Self.fallbackProject(forPath: file.path, projectsRoot: root))
             let result = scanJSONL(
                 path: file.path,
                 checkpointSource: "claude",
                 store: store,
-                parserVersion: claudeParserVersion,
+                parserVersion: Self.parserVersion,
                 now: now,
                 existingCheckpoint: .some(file.checkpoint),
                 maxSkipBudget: maxSkipBudget,
-                parse: parse
+                restoreState: { parser.restoreState($0) },
+                saveState: { parser.encodeState() },
+                parse: { parser.parse($0) }
             )
             totalWritten += result.recordsWritten
             if let error = result.error {
@@ -1168,6 +1261,7 @@ final class ClaudeUsageCollector: UsageSourceCollector {
 // MARK: - OpenCode
 
 final class OpenCodeUsageCollector: UsageSourceCollector {
+    static let parserVersion = "3"
     let source: SourceMode = .opencode
     private static let defaultBatchLimit = 2000
     private static let cursorIDAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_.:"))
@@ -1276,7 +1370,7 @@ final class OpenCodeUsageCollector: UsageSourceCollector {
 
         let checkpoint = store.checkpoint(source: "opencode", location: path)
         let previous: (v2: TableCursor, v1: TableCursor)
-        if checkpoint?.parserVersion == opencodeParserVersion {
+        if checkpoint?.parserVersion == Self.parserVersion {
             previous = Self.parseProgress(checkpoint?.progress)
         } else {
             previous = (.empty, .empty)
@@ -1300,6 +1394,14 @@ final class OpenCodeUsageCollector: UsageSourceCollector {
                 foundAnyTable = true
             }
 
+            let sessionTable = v2 ? "session_v2" : "session"
+            let sessionColumns = Set(sqliteTableColumns(db, table: sessionTable).map { $0.lowercased() })
+            let hasSessionDirectory = sessionColumns.contains("id") && sessionColumns.contains("directory")
+            let directorySelect = hasSessionDirectory ? "_s._session_directory" : "NULL"
+            let directoryJoin = hasSessionDirectory
+                ? "LEFT JOIN (SELECT id AS _session_join_id, directory AS _session_directory FROM \(sessionTable)) _s ON _s._session_join_id = \(table).session_id"
+                : ""
+
             let role = v2 ? "type = 'assistant'" : "json_extract(data,'$.role') = 'assistant'"
             let completedExpr = OpenCodeReader.timestampSQL("completed")
             let cursor = v2 ? previous.v2 : previous.v1
@@ -1316,8 +1418,10 @@ final class OpenCodeUsageCollector: UsageSourceCollector {
                        CASE WHEN json_type(data,'$.tokens.cache.read') IN ('integer','real')
                             THEN json_extract(data,'$.tokens.cache.read') END,
                        CASE WHEN json_type(data,'$.tokens.cache.write') IN ('integer','real')
-                            THEN json_extract(data,'$.tokens.cache.write') END
+                            THEN json_extract(data,'$.tokens.cache.write') END,
+                       \(directorySelect)
                 FROM \(table)
+                \(directoryJoin)
                 WHERE \(role) AND id IS NOT NULL
                   AND json_type(data,'$.time.completed') IN ('integer','real')
                   \(cursorFilter)
@@ -1367,15 +1471,19 @@ final class OpenCodeUsageCollector: UsageSourceCollector {
                     // A copied store regenerates neither id; session + message is
                     // the stable call identity across roots and profiles.
                     let sessionID = columnText(statement, 1) ?? ""
+                    let project = ProjectPathNormalizer.normalize(columnText(statement, 9))
                     let bucket = UsageBucket(source: .opencode,
                         scope: "opencode:\(sessionID):\(id)",
                         model: columnText(statement, 5) ?? "", kind: .call,
                         start: Date(timeIntervalSince1970: completedMs / 1000),
                         input: input, inputReported: true, cachedInput: cachedInput, output: output,
-                        reasoning: reasoning, total: nil, complete: true)
+                        reasoning: reasoning, total: nil, complete: true, project: project)
                     if let current = merged[bucket.scope] {
                         if bucket.quality > current.quality ||
-                            (bucket.quality == current.quality && bucket.start < current.start) {
+                            (bucket.quality == current.quality && (
+                                (current.project == nil && bucket.project != nil) ||
+                                (bucket.start < current.start && (bucket.project != nil || current.project == nil))
+                            )) {
                             merged[bucket.scope] = bucket
                         }
                     } else {
@@ -1400,11 +1508,11 @@ final class OpenCodeUsageCollector: UsageSourceCollector {
         let progress = "v2:\(Self.encodeTableCursor(latestV2));v1:\(Self.encodeTableCursor(latestV1))"
         let complete = v2ReachedEnd && v1ReachedEnd
         if buckets.isEmpty && checkpoint?.progress == progress &&
-            checkpoint?.parserVersion == opencodeParserVersion && checkpoint?.complete == complete {
+            checkpoint?.parserVersion == Self.parserVersion && checkpoint?.complete == complete {
             return SourceCollectReport(usagePhase: .ok, usageRecordsWritten: 0)
         }
         let cp = IngestCheckpoint(source: "opencode", location: path, progress: progress,
-            parserVersion: opencodeParserVersion, complete: complete, updatedAt: now)
+            parserVersion: Self.parserVersion, complete: complete, updatedAt: now)
         let committed = commitUsageBuckets(buckets, checkpoint: cp, store: store)
         return committed.ok
             ? SourceCollectReport(usagePhase: .ok, usageRecordsWritten: committed.written)
@@ -1415,31 +1523,55 @@ final class OpenCodeUsageCollector: UsageSourceCollector {
 // MARK: - Antigravity
 
 final class AntigravityUsageCollector: UsageSourceCollector {
-    private static let parserVersion = "2"
+    static let parserVersion = "3"
+    private static let workspaceColumnCandidates = [
+        "workspace_uri",
+        "workspace_path",
+        "workspace_root",
+        "directory",
+        "cwd"
+    ]
+
+    private struct ConversationSummaryRow {
+        let id: String
+        let project: String?
+    }
+
     let source: SourceMode = .antigravity
     private let rootsProvider: () -> [String]
-    private var summaryCaches: [String: SQLiteDatabaseCache<[String]>] = [:]
+    private var summaryCaches: [String: SQLiteDatabaseCache<[ConversationSummaryRow]>] = [:]
     private(set) var databaseReadCount = 0
 
     init(roots: (() -> [String])? = nil) {
         self.rootsProvider = roots ?? { AntigravityReader.defaultRoots() }
     }
 
-    private func conversationIDs(_ path: String) -> [String]? {
+    private func conversationSummaries(_ path: String) -> [ConversationSummaryRow]? {
         guard let db = openReadOnly(path) else { return nil }
         databaseReadCount += 1
         defer { sqlite3_close_v2(db) }
+        let existingColumns = Set(sqliteTableColumns(db, table: "conversation_summaries").map { $0.lowercased() })
+        let matchedColumns = Self.workspaceColumnCandidates.filter { existingColumns.contains($0) }
+        let sql: String
+        if matchedColumns.isEmpty {
+            sql = "SELECT conversation_id FROM conversation_summaries"
+        } else {
+            let projectExpr = "COALESCE(" + matchedColumns.map { "NULLIF(\($0), '')" }.joined(separator: ", ") + ")"
+            sql = "SELECT conversation_id, \(projectExpr) FROM conversation_summaries"
+        }
         var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT conversation_id FROM conversation_summaries", -1, &statement, nil) == SQLITE_OK,
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK,
               let statement else { return nil }
         defer { sqlite3_finalize(statement) }
-        var ids: [String] = []
+        var rows: [ConversationSummaryRow] = []
         while true {
             let stepStatus = sqlite3_step(statement)
             if stepStatus == SQLITE_ROW {
-                if let id = columnText(statement, 0), UUID(uuidString: id) != nil { ids.append(id) }
+                guard let id = columnText(statement, 0), UUID(uuidString: id) != nil else { continue }
+                let project = matchedColumns.isEmpty ? nil : ProjectPathNormalizer.normalize(columnText(statement, 1))
+                rows.append(ConversationSummaryRow(id: id, project: project))
             } else if stepStatus == SQLITE_DONE {
-                return ids
+                return rows
             } else {
                 return nil
             }
@@ -1515,7 +1647,7 @@ final class AntigravityUsageCollector: UsageSourceCollector {
     }
 
     private func bucket(_ usage: ProtoFields, scope: String, model: String,
-                        start: Date) -> UsageBucket? {
+                        start: Date, project: String?) -> UsageBucket? {
         let totalOutput = usage.integer(3)
         let visible = usage.integer(10)
         let thinking = usage.integer(9) ?? 0
@@ -1533,7 +1665,7 @@ final class AntigravityUsageCollector: UsageSourceCollector {
             cachedInput: cached.flatMap { $0 <= UInt64(Int64.max) ? Int64($0) : nil },
             output: Int64(outputValue),
             reasoning: Int64(min(reasoningValue, UInt64(Int64.max))),
-            total: nil, complete: true)
+            total: nil, complete: true, project: project)
     }
 
     private static func indices(_ data: Data?) -> [Int]? {
@@ -1551,7 +1683,7 @@ final class AntigravityUsageCollector: UsageSourceCollector {
         return shift == 0 ? result : nil
     }
 
-    private func collect(conversation path: String, id: String, store: HistoryStore, now: Date,
+    private func collect(conversation path: String, id: String, project: String?, store: HistoryStore, now: Date,
                          existingCheckpoint: IngestCheckpoint?? = nil) -> (written: Int, error: String?) {
         guard let before = SQLiteDatabaseStamp(path) else { return (0, nil) }
         let checkpoint: IngestCheckpoint?
@@ -1568,8 +1700,6 @@ final class AntigravityUsageCollector: UsageSourceCollector {
                String(parts[1]) == before.fingerprint {
                 return (0, nil)
             }
-        } else if let checkpoint, let savedLatest = Int64(checkpoint.progress) {
-            previous = savedLatest
         }
 
         var merged: [String: UsageBucket] = [:]
@@ -1628,9 +1758,9 @@ final class AntigravityUsageCollector: UsageSourceCollector {
                             let model = Self.text(chat, 19) ?? Self.text(chat, 21) ?? ""
                             let fallback = "call:\(id):\(rowID):\(stepIndex.map(String.init) ?? "-")"
                             keep(bucket(usage, scope: Self.identity(usage, fallback: fallback),
-                                        model: model, start: at))
+                                        model: model, start: at, project: project))
                             for (n, retry) in Self.retryUsages(chat, field: 17).enumerated() {
-                                keep(bucket(retry, scope: "\(fallback):retry:\(n)", model: model, start: at))
+                                keep(bucket(retry, scope: "\(fallback):retry:\(n)", model: model, start: at, project: project))
                             }
                         } else if stepStatus == SQLITE_DONE {
                             break
@@ -1648,11 +1778,11 @@ final class AntigravityUsageCollector: UsageSourceCollector {
                     let scope = "step:\(id):\(index)"
                     if let usage = step.usage {
                         keep(bucket(usage, scope: Self.identity(usage, fallback: scope),
-                                    model: step.model, start: step.start))
+                                    model: step.model, start: step.start, project: project))
                     }
                     for (n, retry) in step.retries.enumerated() {
                         keep(bucket(retry, scope: "\(scope):retry:\(n)",
-                                    model: step.model, start: step.start))
+                                    model: step.model, start: step.start, project: project))
                     }
                 }
             }
@@ -1688,17 +1818,18 @@ final class AntigravityUsageCollector: UsageSourceCollector {
             let summaryPath = "\(root)/conversation_summaries.db"
             guard FileManager.default.fileExists(atPath: summaryPath) else { continue }
             foundSummaryDB = true
-            guard let ids = summaryCaches[root, default: .init()].read(summaryPath, load: conversationIDs) else {
+            guard let summaries = summaryCaches[root, default: .init()].read(summaryPath, load: conversationSummaries) else {
                 attempts += 1
                 errorCount += 1
                 if firstError == nil { firstError = "Failed to read Antigravity conversation_summaries.db" }
                 continue
             }
-            for id in ids where UUID(uuidString: id) != nil {
-                let conversationPath = "\(root)/conversations/\(id).db"
+            for summary in summaries where UUID(uuidString: summary.id) != nil {
+                let conversationPath = "\(root)/conversations/\(summary.id).db"
                 guard FileManager.default.fileExists(atPath: conversationPath) else { continue }
                 attempts += 1
-                let result = collect(conversation: conversationPath, id: id, store: store, now: now,
+                let result = collect(conversation: conversationPath, id: summary.id, project: summary.project,
+                                     store: store, now: now,
                                      existingCheckpoint: .some(savedCheckpoints[conversationPath]))
                 totalWritten += result.written
                 if let error = result.error {
