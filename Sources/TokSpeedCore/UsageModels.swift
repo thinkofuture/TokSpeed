@@ -68,13 +68,11 @@ enum ProjectPathNormalizer {
     }
 
     /// Returns a privacy-safe short label (last non-empty path segment) without
-    /// exposing `/Users/<name>/...`.
+    /// exposing `/Users/<name>`, `/home/<name>`, or hyphen-encoded home directories.
     static func redactedName(_ project: String?) -> String? {
         guard let normalized = normalize(project) else { return nil }
-        if normalized == "/" { return "/" }
-        let segments = normalized.split(separator: "/", omittingEmptySubsequences: true)
-        guard let last = segments.last else { return nil }
-        return String(last)
+        let segments = redactedSegments(forNormalizedPath: normalized)
+        return segments.last
     }
 
     /// Builds privacy-safe display labels for project identifiers. Uses
@@ -147,11 +145,50 @@ enum ProjectPathNormalizer {
         if normalized == "/" { return ["/"] }
         var segments = normalized.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
         if normalized.hasPrefix("/"),
-           segments.count >= 3,
-           (segments[0] == "Users" || segments[0] == "home") {
-            segments = ["~"] + segments.dropFirst(2)
+           segments.count >= 2 {
+            let rootLower = segments[0].lowercased()
+            if rootLower == "users" || rootLower == "home" {
+                segments = ["~"] + segments.dropFirst(2)
+            }
         }
-        return segments
+        var expanded: [String] = []
+        expanded.reserveCapacity(segments.count)
+        for segment in segments {
+            if let decoded = redactedHyphenEncodedHomeSegments(segment) {
+                expanded.append(contentsOf: decoded)
+            } else {
+                expanded.append(segment)
+            }
+        }
+        return expanded.isEmpty ? ["/"] : expanded
+    }
+
+    /// Detects Claude/Qwen/Pi hyphen-encoded home directory names such as
+    /// `-Users-<user>-dev-tokspeed`, `-home-<user>-work-app`, `-Users-<user>`,
+    /// `--Users-<user>-repo--`, or `Users-<user>-...` and strips the `Users/<user>`
+    /// or `home/<user>` prefix so OS usernames are never leaked when redacting paths.
+    private static func redactedHyphenEncodedHomeSegments(_ segment: String) -> [String]? {
+        let hasLeadingHyphen = segment.hasPrefix("-")
+        let trimmed = segment.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        guard !trimmed.isEmpty else { return nil }
+        let parts = trimmed.split(separator: "-", omittingEmptySubsequences: true).map(String.init)
+        guard parts.count >= 2 else { return nil }
+
+        let first = parts[0]
+        let firstLower = first.lowercased()
+        let isEncodedHomePrefix: Bool
+        if hasLeadingHyphen {
+            isEncodedHomePrefix = (firstLower == "users" || firstLower == "home")
+        } else {
+            isEncodedHomePrefix = (first == "Users") || (firstLower == "home" && parts.count >= 3)
+        }
+        guard isEncodedHomePrefix else { return nil }
+
+        let remainder = Array(parts.dropFirst(2))
+        if remainder.isEmpty {
+            return ["~"]
+        }
+        return ["~"] + remainder
     }
 }
 

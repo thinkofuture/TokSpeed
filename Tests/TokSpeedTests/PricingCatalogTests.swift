@@ -226,6 +226,31 @@ final class PricingCatalogTests: XCTestCase {
         XCTAssertEqual(catalog.pricing(for: "gpt-5_exp"), PricingCatalog.builtinModels["gpt-5"])
         XCTAssertEqual(catalog.pricing(for: "gpt-5/custom"), PricingCatalog.builtinModels["gpt-5"])
         XCTAssertNil(catalog.pricing(for: "gpt-5x"))
+
+        // Higher-priced tiers and unknown newer minor versions must NOT silently inherit cheaper/older base rates
+        for unpricedVariant in [
+            "o3-pro",
+            "o1-pro",
+            "claude-opus-4-7",
+            "claude-opus-4.7",
+            "claude-4.7-opus",
+            "gpt-5.3",
+            "gpt-5.5",
+            "gpt-5.0-pro",
+            "minimax-m2.9",
+            "kimi-k2.9",
+            "kimi-k2-thinking",
+            "qwen3-coder-thinking",
+            "glm-4.7-air"
+        ] {
+            XCTAssertNil(
+                catalog.pricing(for: unpricedVariant),
+                "Built-in boundary prefix must NOT swallow unknown tier/version '\(unpricedVariant)'"
+            )
+        }
+        // Known catalog entries that happen to contain minor versions/tiers still match exactly
+        XCTAssertEqual(catalog.pricing(for: "gpt-5.3-codex"), PricingCatalog.builtinModels["gpt-5.3-codex"])
+        XCTAssertEqual(catalog.pricing(for: "gpt-4o-audio-preview"), PricingCatalog.builtinModels["gpt-4o"])
     }
 
     // MARK: - 4. Placeholder, Unknown, LM Studio, Quantized & :free Honesty
@@ -303,6 +328,74 @@ final class PricingCatalogTests: XCTestCase {
         // Custom cloud "deepseek-r1" must NOT swallow ":free" route (':' is not a boundary char)
         XCTAssertNil(catalog.pricing(for: "deepseek/deepseek-r1:free", source: .opencode))
         XCTAssertEqual(catalog.pricing(for: "deepseek/deepseek-r1", source: .opencode)?.inputPerMillion, 1.0)
+    }
+
+    func testCloudCustomOverridesNeverLeakIntoLMStudioQuantizedOrFreeModels() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let configURL = dir.appendingPathComponent("pricing.json")
+        let json = """
+        {
+          "currency": "USD",
+          "rates": { "CNY": 7.35 },
+          "models": {
+            "qwen3-coder": { "input": 1.5, "output": 6.0 },
+            "gpt-5": { "input": 2.0, "output": 12.0 },
+            "deepseek-r1": { "input": 0.9, "output": 2.7 }
+          }
+        }
+        """
+        try json.write(to: configURL, atomically: true, encoding: .utf8)
+
+        let catalog = PricingCatalog.load(configPath: configURL.path)
+        XCTAssertNil(catalog.configLoadError)
+        XCTAssertEqual(catalog.currency, .usd)
+        XCTAssertEqual(catalog.exchangeRate, 1.0, accuracy: 1e-9)
+        XCTAssertEqual(catalog.exchangeRate(for: .cny), 7.35, accuracy: 1e-9)
+        XCTAssertEqual(catalog.rates[.cny] ?? -1, 7.35, accuracy: 1e-9)
+
+        // Cloud sources pick up custom overrides normally
+        XCTAssertEqual(catalog.pricing(for: "qwen3-coder", source: .qwen)?.inputPerMillion, 1.5)
+        XCTAssertEqual(catalog.pricing(for: "openai/gpt-5", source: .codex)?.inputPerMillion, 2.0)
+        XCTAssertEqual(catalog.pricing(for: "deepseek/deepseek-r1", source: .opencode)?.inputPerMillion, 0.9)
+
+        // LM Studio local runs MUST NOT inherit cloud overrides (even with identical bare model name)
+        XCTAssertNil(catalog.pricing(for: "qwen3-coder", source: .lmstudio))
+        XCTAssertNil(catalog.pricing(for: "lmstudio-community/qwen3-coder-4bit", source: .lmstudio))
+        XCTAssertNil(catalog.pricing(for: "gpt-5", source: .lmstudio))
+        XCTAssertNil(catalog.pricing(for: "deepseek-r1", source: .lmstudio))
+
+        // Quantized & :free models on cloud sources MUST NOT inherit custom cloud overrides via normalized/prefix matching
+        XCTAssertNil(catalog.pricing(for: "gpt-5-q4_k_m", source: .codex))
+        XCTAssertNil(catalog.pricing(for: "deepseek-r1-gguf", source: .opencode))
+        XCTAssertNil(catalog.pricing(for: "gpt-5:free", source: .opencode))
+        XCTAssertNil(catalog.pricing(for: "openai/gpt-5:free", source: .opencode))
+
+        // Explicit exact raw key for a quantized LM Studio model (or scoped `lmstudio:<model>`) DOES match
+        let explicitLocalURL = dir.appendingPathComponent("pricing-explicit-local.json")
+        let explicitJSON = """
+        {
+          "models": {
+            "qwen3-coder": { "input": 1.5, "output": 6.0 },
+            "lmstudio-community/qwen3-coder-4bit": { "input": 0.08, "output": 0.16 },
+            "lmstudio:qwen3-coder": { "input": 0.04, "output": 0.08 }
+          }
+        }
+        """
+        try explicitJSON.write(to: explicitLocalURL, atomically: true, encoding: .utf8)
+        let explicitCatalog = PricingCatalog.load(configPath: explicitLocalURL.path)
+        XCTAssertEqual(
+            explicitCatalog.pricing(for: "lmstudio-community/qwen3-coder-4bit", source: .lmstudio)?.inputPerMillion,
+            0.08
+        )
+        XCTAssertEqual(
+            explicitCatalog.pricing(for: "qwen3-coder", source: .lmstudio)?.inputPerMillion,
+            0.04
+        )
+        XCTAssertEqual(
+            explicitCatalog.pricing(for: "qwen3-coder", source: .qwen)?.inputPerMillion,
+            1.5
+        )
     }
 
     // MARK: - 5. Cache & Reasoning Accounting Honesty (No Double-Counting)

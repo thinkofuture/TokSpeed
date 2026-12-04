@@ -144,7 +144,7 @@ final class PiSessionParser {
         let type = row["type"] as? String ?? ""
         if type == "session" {
             if let id = Self.nonEmptyString(row["id"]) { sessionID = id }
-            if let dir = Self.nonEmptyString(row["cwd"]) { cwd = dir }
+            if let dir = ProjectPathNormalizer.normalize(row["cwd"] as? String) { cwd = dir }
         } else if type == "session_info" {
             if let name = Self.nonEmptyString(row["name"]) { sessionName = name }
         } else if type == "message", firstUser.isEmpty,
@@ -188,7 +188,6 @@ final class PiSessionParser {
         switch type {
         case "session":
             if let id = Self.nonEmptyString(row["id"]) { sessionID = id }
-            if let dir = Self.nonEmptyString(row["cwd"]) { cwd = dir }
             return .header
 
         case "session_info":

@@ -763,11 +763,7 @@ enum HistoryExporter {
                 formatterCatalog: pricing
             )
         }
-        let rate: Double
-        switch target {
-        case .usd: rate = 1.0
-        case .cny: rate = PricingCatalog.defaultCNYRate
-        }
+        let rate = pricing.exchangeRate(for: target)
         let formatter = PricingCatalog(
             config: PricingConfigFile(
                 currency: target,
@@ -1014,7 +1010,7 @@ enum HistoryExporter {
         lines.append("| Cache hit rate | \(summary.cacheHitRate.map { formatPercent($0) } ?? "—") |")
         lines.append("| Reasoning share | \(summary.reasoningRate.map { formatPercent($0) } ?? "—") |")
         lines.append("| Estimated cost (API-equivalent estimate, \(context.currency.rawValue)) | \(markdownCell(formatDetailedCostLabel(cost: costSummary, count: summary.count, context: context))) |")
-        lines.append("| Unpriced calls / share | \(summary.count > 0 ? "\(costSummary.unpricedCount) / \(costSummary.totalCount) calls (\(formatPercent(costSummary.unpricedShare)))" : "—") |")
+        lines.append("| Unpriced calls / share | \(summary.count > 0 ? "\(costSummary.unpricedCount) / \(costSummary.totalCount) calls (\(formatPercent(costSummary.unpricedShare)) of tokens)" : "—") |")
 
         lines.append("")
         lines.append("### Usage by Tool")
@@ -1198,11 +1194,11 @@ enum HistoryExporter {
     ) -> String {
         guard count > 0 else { return "—" }
         guard let usd = cost.estimatedUSD else {
-            return "Unpriced (API-equivalent estimate; \(cost.unpricedCount)/\(cost.totalCount) calls unpriced, \(formatPercent(cost.unpricedShare)))"
+            return "Unpriced (API-equivalent estimate; \(cost.unpricedCount)/\(cost.totalCount) calls unpriced, \(formatPercent(cost.unpricedShare)) of tokens)"
         }
         let formatted = context.formatUSD(usd)
         if cost.unpricedCount > 0 {
-            return "\(formatted) (API-equivalent estimate; \(cost.unpricedCount)/\(cost.totalCount) calls unpriced, \(formatPercent(cost.unpricedShare)))"
+            return "\(formatted) (API-equivalent estimate; \(cost.unpricedCount)/\(cost.totalCount) calls unpriced, \(formatPercent(cost.unpricedShare)) of tokens)"
         }
         return "\(formatted) (API-equivalent estimate; 0% unpriced)"
     }

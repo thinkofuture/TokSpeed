@@ -132,6 +132,45 @@ final class ProjectAttributionTests: XCTestCase {
         for (_, label) in labels2 {
             XCTAssertFalse(label.contains("alice"), "displayLabels must never leak OS username: \(label)")
         }
+
+        // Home root & Claude/Qwen/Pi hyphen-encoded home directories must NEVER leak OS username
+        XCTAssertEqual(ProjectPathNormalizer.redactedName("/Users/alice"), "~")
+        XCTAssertEqual(ProjectPathNormalizer.redactedName("/home/alice"), "~")
+        XCTAssertEqual(ProjectPathNormalizer.redactedName("-Users-alice-dev-tokspeed"), "tokspeed")
+        XCTAssertEqual(ProjectPathNormalizer.redactedName("-home-alice-work-app"), "app")
+        XCTAssertEqual(ProjectPathNormalizer.redactedName("-Users-alice"), "~")
+        XCTAssertEqual(ProjectPathNormalizer.redactedName("-home-alice"), "~")
+        XCTAssertEqual(ProjectPathNormalizer.redactedName("Users-alice-dev-tokspeed"), "tokspeed")
+        XCTAssertEqual(ProjectPathNormalizer.redactedName("Users-alice"), "~")
+        XCTAssertEqual(ProjectPathNormalizer.redactedName("--Users-alice-repo--"), "repo")
+        // Regular non-home hyphenated repository names remain untouched
+        XCTAssertEqual(ProjectPathNormalizer.redactedName("home-assistant"), "home-assistant")
+        XCTAssertEqual(ProjectPathNormalizer.redactedName("users-service"), "users-service")
+
+        // Collision between `/Users/alice` and `/Volumes/work/alice`: home root becomes `~`, never `alice` or `Users/alice`
+        let homeCollisionLabels = ProjectPathNormalizer.displayLabels(for: [
+            "/Users/alice",
+            "/Volumes/work/alice"
+        ])
+        XCTAssertEqual(homeCollisionLabels["/Users/alice"], "~")
+        XCTAssertFalse(homeCollisionLabels["/Users/alice"]?.contains("alice") ?? true)
+        XCTAssertFalse(homeCollisionLabels["/Users/alice"]?.contains("Users") ?? true)
+        XCTAssertEqual(homeCollisionLabels["/Volumes/work/alice"], "alice")
+
+        // Hyphen-encoded paths in displayLabels disambiguate cleanly without leaking `alice`
+        let encodedLabels = ProjectPathNormalizer.displayLabels(for: [
+            "-Users-alice-dev-tokspeed",
+            "-Users-alice-work-tokspeed",
+            "-Users-alice",
+            "-home-alice-work-app"
+        ])
+        XCTAssertEqual(encodedLabels["-Users-alice-dev-tokspeed"], "dev/tokspeed")
+        XCTAssertEqual(encodedLabels["-Users-alice-work-tokspeed"], "work/tokspeed")
+        XCTAssertEqual(encodedLabels["-Users-alice"], "~")
+        XCTAssertEqual(encodedLabels["-home-alice-work-app"], "app")
+        for (_, label) in encodedLabels {
+            XCTAssertFalse(label.lowercased().contains("alice"), "Encoded displayLabels must never leak OS username: \(label)")
+        }
     }
 
     // MARK: - 2. Legacy Schema Migration (ALTER TABLE before CREATE INDEX)

@@ -241,7 +241,7 @@
 "Est. cost" = "推定コスト";
 "Est. API cost: %@" = "API 換算コスト：%@";
 "Priced: %@ / %@" = "計上済み：%@ / %@";
-"Unpriced: %@ (%@)" = "未計上：%@（%@）";
+"Unpriced: %@ calls (%@ of tokens)" = "未計上：%@ 回呼び出し（トークン比 %@）";
 "Currency: %@ (1 USD = %@ %@)" = "通貨：%@（1 USD = %@ %@）";
 "API-equivalent estimate using offline reference rates. Cached input uses cache-read pricing; unknown or local models are shown as Unpriced." = "オフライン参照単価による API 換算コストの見積りです。キャッシュ入力はキャッシュ読取単価を用い、未知・ローカルモデルは未設定と表示します。";
 "No matching API reference price for this model or local source." = "このモデルまたはローカルソースに一致する API 参照単価がありません。";

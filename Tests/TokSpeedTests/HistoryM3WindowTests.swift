@@ -147,6 +147,15 @@ final class HistoryM3WindowTests: XCTestCase {
             mixedController.kpiStrip.cards[4].subtitleText,
             L10n.text("%@ unpriced", Fmt.percent(expectedCost.unpricedShare))
         )
+        XCTAssertTrue(
+            mixedController.kpiStrip.cards[4].toolTip?.contains(
+                L10n.text(
+                    "Unpriced: %@ calls (%@ of tokens)",
+                    Fmt.int(Int64(expectedCost.unpricedCount)),
+                    Fmt.percent(expectedCost.unpricedShare)
+                )
+            ) == true
+        )
     }
 
     // 2. Project Filter Dropdown: disambiguation, tooltips, model cross-filtering, unclassified, and resetModel resets projectPopup
@@ -544,7 +553,7 @@ final class HistoryM3WindowTests: XCTestCase {
             "Est. cost",
             "Est. API cost: %@",
             "Priced: %@ / %@",
-            "Unpriced: %@ (%@)",
+            "Unpriced: %@ calls (%@ of tokens)",
             "Currency: %@ (1 USD = %@ %@)",
             "API-equivalent estimate using offline reference rates. Cached input uses cache-read pricing; unknown or local models are shown as Unpriced.",
             "No matching API reference price for this model or local source.",

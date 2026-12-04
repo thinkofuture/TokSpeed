@@ -127,6 +127,16 @@ final class TurnNotificationTracker {
                 let model = snapshot.summary.model
 
                 if var state = activeTurns[source] {
+                    if state.inactiveSince != nil {
+                        if let priorCompleted = state.lastCompletedAt {
+                            state.baselineCompletedAt = max(
+                                state.baselineCompletedAt ?? .distantPast,
+                                priorCompleted
+                            )
+                        }
+                        state.lastCompletedAt = nil
+                        state.lastCompletedSpeed = nil
+                    }
                     state.lastSeenActiveAt = now
                     state.inactiveSince = nil
                     if let liveSpeed { state.lastLiveSpeed = liveSpeed }
@@ -161,6 +171,7 @@ final class TurnNotificationTracker {
             let alignedWithTurn = completedAt >= state.start.addingTimeInterval(-2)
             let referenceTime = state.inactiveSince ?? now
             let isFreshCompletion = referenceTime.timeIntervalSince(completedAt) <= sleepGapSeconds
+                && completedAt <= referenceTime.addingTimeInterval(30)
 
             guard newerThanBaseline && alignedWithTurn && isFreshCompletion else {
                 // Timeout / abort cleanup with no fresh completion: drop without notifying.

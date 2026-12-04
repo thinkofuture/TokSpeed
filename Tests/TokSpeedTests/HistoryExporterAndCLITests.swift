@@ -220,8 +220,10 @@ final class HistoryExporterAndCLITests: XCTestCase {
         XCTAssertEqual(groupSummary.pricedCount, bucketSummary.pricedCount)
         XCTAssertEqual(groupSummary.unpricedCount, bucketSummary.unpricedCount)
         XCTAssertEqual(groupSummary.totalCount, buckets.count)
-        // SQL cost group totals match SQL usageSummary.total
-        XCTAssertEqual(groupSummary.totalTokens, store.usageSummary().total)
+        XCTAssertEqual(groupSummary.pricedTokens, bucketSummary.pricedTokens)
+        XCTAssertEqual(groupSummary.unpricedTokens, bucketSummary.unpricedTokens)
+        XCTAssertEqual(groupSummary.totalTokens, bucketSummary.totalTokens)
+        XCTAssertEqual(groupSummary.unpricedShare, bucketSummary.unpricedShare, accuracy: 1e-12)
 
         // summarizeByGroup(.source) matches per-source bucket summaries
         let bySourceMap = catalog.summarizeByGroup(costGroups: store.usageCostGroups(groupBy: .source))
@@ -230,6 +232,9 @@ final class HistoryExporterAndCLITests: XCTestCase {
             let actual = try XCTUnwrap(bySourceMap[source.rawValue], "Missing source group \(source.rawValue)")
             XCTAssertEqual(actual.pricedCount, expected.pricedCount)
             XCTAssertEqual(actual.unpricedCount, expected.unpricedCount)
+            XCTAssertEqual(actual.pricedTokens, expected.pricedTokens)
+            XCTAssertEqual(actual.unpricedTokens, expected.unpricedTokens)
+            XCTAssertEqual(actual.unpricedShare, expected.unpricedShare, accuracy: 1e-12)
             if let expectedUSD = expected.estimatedUSD {
                 XCTAssertEqual(actual.estimatedUSD ?? -1, expectedUSD, accuracy: 1e-9)
             } else {
@@ -247,13 +252,21 @@ final class HistoryExporterAndCLITests: XCTestCase {
         XCTAssertEqual(byProjectMap[""]?.unpricedCount, 2)
         XCTAssertNil(byProjectMap["/Users/alice/work/local-llm"]?.estimatedUSD)
         let alphaExpected = catalog.summarize(buckets: storedBuckets.filter { $0.project == "/Users/alice/work/alpha" })
-        XCTAssertEqual(byProjectMap["/Users/alice/work/alpha"]?.estimatedUSD ?? -1, alphaExpected.estimatedUSD ?? -2, accuracy: 1e-9)
+        let alphaActual = try XCTUnwrap(byProjectMap["/Users/alice/work/alpha"])
+        XCTAssertEqual(alphaActual.estimatedUSD ?? -1, alphaExpected.estimatedUSD ?? -2, accuracy: 1e-9)
+        XCTAssertEqual(alphaActual.pricedTokens, alphaExpected.pricedTokens)
+        XCTAssertEqual(alphaActual.unpricedTokens, alphaExpected.unpricedTokens)
+        XCTAssertEqual(alphaActual.unpricedShare, alphaExpected.unpricedShare, accuracy: 1e-12)
 
         // summarizeByGroup(.day)
         let byDayMap = catalog.summarizeByGroup(costGroups: store.usageCostGroups(groupBy: .day))
         XCTAssertEqual(Set(byDayMap.keys), ["2026-04-10", "2026-04-11"])
         let day1Expected = catalog.summarize(buckets: storedBuckets.filter { cal.isDate($0.start, inSameDayAs: day1) })
-        XCTAssertEqual(byDayMap["2026-04-10"]?.estimatedUSD ?? -1, day1Expected.estimatedUSD ?? -2, accuracy: 1e-9)
+        let day1Actual = try XCTUnwrap(byDayMap["2026-04-10"])
+        XCTAssertEqual(day1Actual.estimatedUSD ?? -1, day1Expected.estimatedUSD ?? -2, accuracy: 1e-9)
+        XCTAssertEqual(day1Actual.pricedTokens, day1Expected.pricedTokens)
+        XCTAssertEqual(day1Actual.unpricedTokens, day1Expected.unpricedTokens)
+        XCTAssertEqual(day1Actual.unpricedShare, day1Expected.unpricedShare, accuracy: 1e-12)
 
         // Also verify parity under the default built-in PricingCatalog()
         let builtinCatalog = PricingCatalog()
@@ -262,6 +275,9 @@ final class HistoryExporterAndCLITests: XCTestCase {
         XCTAssertEqual(builtinGroupSummary.estimatedUSD ?? -1, builtinBucketSummary.estimatedUSD ?? -2, accuracy: 1e-9)
         XCTAssertEqual(builtinGroupSummary.pricedCount, builtinBucketSummary.pricedCount)
         XCTAssertEqual(builtinGroupSummary.unpricedCount, builtinBucketSummary.unpricedCount)
+        XCTAssertEqual(builtinGroupSummary.pricedTokens, builtinBucketSummary.pricedTokens)
+        XCTAssertEqual(builtinGroupSummary.unpricedTokens, builtinBucketSummary.unpricedTokens)
+        XCTAssertEqual(builtinGroupSummary.unpricedShare, builtinBucketSummary.unpricedShare, accuracy: 1e-12)
 
         // Empty inputs
         XCTAssertEqual(catalog.summarize(costGroups: []), .empty)
@@ -752,6 +768,7 @@ final class HistoryExporterAndCLITests: XCTestCase {
         XCTAssertTrue(dailyUsageMD.contains("CNY"))
         XCTAssertTrue(dailyUsageMD.contains("¥"))
         XCTAssertTrue(dailyUsageMD.contains("Unpriced"))
+        XCTAssertTrue(dailyUsageMD.contains("of tokens)"))
         XCTAssertTrue(dailyUsageMD.contains("tokspeed"))
         XCTAssertTrue(dailyUsageMD.contains("Showing top 10 of 12 projects"))
         XCTAssertFalse(dailyUsageMD.contains("/Users/"))
@@ -1004,5 +1021,156 @@ final class HistoryExporterAndCLITests: XCTestCase {
         XCTAssertEqual(badRun.status, 2)
         XCTAssertTrue(badRun.stdout.isEmpty)
         XCTAssertFalse(badRun.stderr.isEmpty)
+    }
+
+    // MARK: - 7. Review Fix Regressions (Home/Hyphen Redaction, Custom CNY Override, Unpriced Token Label, Corrupt --db)
+
+    func testRedactedExportsNeverLeakOSUsernameForHomeRootAndHyphenEncodedDirs() throws {
+        let dir = try makeTempDir("tokspeed-redact-home-hyphen")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbPath = dir.appendingPathComponent("history.sqlite").path
+        let store = HistoryStore(path: dbPath)
+        let catalog = PricingCatalog()
+        let now = Date(timeIntervalSince1970: 1_776_000_000)
+
+        let buckets: [UsageBucket] = [
+            UsageBucket(
+                source: .claude, scope: "home-root", model: "claude-sonnet-4-5", kind: .call, start: now,
+                input: 100_000, inputReported: true, cachedInput: 20_000, output: 10_000, reasoning: 0,
+                total: nil, complete: true, project: "/Users/alice"
+            ),
+            UsageBucket(
+                source: .claude, scope: "hyphen-repo", model: "claude-sonnet-4-5", kind: .call, start: now.addingTimeInterval(10),
+                input: 120_000, inputReported: true, cachedInput: 30_000, output: 15_000, reasoning: 0,
+                total: nil, complete: true, project: "-Users-alice-dev-tokspeed"
+            ),
+            UsageBucket(
+                source: .qwen, scope: "hyphen-home", model: "qwen3-coder-plus", kind: .call, start: now.addingTimeInterval(20),
+                input: 80_000, inputReported: true, cachedInput: nil, output: 12_000, reasoning: 0,
+                total: nil, complete: true, project: "-Users-alice"
+            ),
+            UsageBucket(
+                source: .lmstudio, scope: "lm-unpriced", model: "qwen3-coder-4bit", kind: .call, start: now.addingTimeInterval(30),
+                input: 40_000, inputReported: true, cachedInput: nil, output: 10_000, reasoning: 0,
+                total: nil, complete: true, project: "-home-alice-work-app"
+            )
+        ]
+        XCTAssertEqual(store.saveUsage(buckets), 4)
+
+        let opts = HistoryExportOptions(redactProjectPaths: true, now: now)
+
+        let csv = HistoryExporter.exportUsageCSV(store: store, query: UsageQuery(), pricing: catalog, options: opts)
+        XCTAssertFalse(csv.lowercased().contains("alice"), "Redacted CSV must never leak OS username: \(csv)")
+        let csvRows = parseRFC4180CSV(csv)
+        XCTAssertEqual(csvRows.count, 5)
+        XCTAssertEqual(csvRows[1][2], "app")
+        XCTAssertEqual(csvRows[2][2], "~")
+        XCTAssertEqual(csvRows[3][2], "tokspeed")
+        XCTAssertEqual(csvRows[4][2], "~")
+
+        let jsonData = try HistoryExporter.exportUsageJSON(
+            store: store, query: UsageQuery(), range: .all, pricing: catalog, options: opts, includeRecords: true
+        )
+        let jsonText = String(decoding: jsonData, as: UTF8.self)
+        XCTAssertFalse(jsonText.lowercased().contains("alice"), "Redacted JSON must never leak OS username")
+
+        let md = HistoryExporter.exportUsageMarkdown(
+            store: store, query: UsageQuery(), range: .all, pricing: catalog, options: opts
+        )
+        XCTAssertFalse(md.lowercased().contains("alice"), "Redacted Markdown must never leak OS username")
+        XCTAssertTrue(md.contains("of tokens)"), "Markdown must explicitly label unpriced share as token share")
+
+        let text = HistoryExporter.renderUsageText(
+            store: store, query: UsageQuery(), range: .all, pricing: catalog, options: opts
+        )
+        XCTAssertFalse(text.lowercased().contains("alice"), "Redacted CLI text must never leak OS username")
+        XCTAssertTrue(text.contains("of tokens)"), "CLI text must explicitly label unpriced share as token share")
+
+        // Filtered project path on home root & hyphen-encoded dir must also redact cleanly
+        let filteredMD = HistoryExporter.exportUsageMarkdown(
+            store: store, query: UsageQuery(projectFilter: .project("/Users/alice")),
+            range: .all, pricing: catalog, options: opts
+        )
+        XCTAssertFalse(filteredMD.lowercased().contains("alice"))
+        XCTAssertTrue(filteredMD.contains("Project: `~`"))
+    }
+
+    func testExportCurrencyOverrideReusesCustomCNYRateFromPricingConfig() throws {
+        let dir = try makeTempDir("tokspeed-cny-override")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = HistoryStore(path: dir.appendingPathComponent("history.sqlite").path)
+        let now = Date(timeIntervalSince1970: 1_776_000_000)
+
+        // gpt-5 builtin: 1M uncached input ($1.25) + 0 cached + 100k output ($1.00) = $2.25 USD
+        XCTAssertEqual(store.saveUsage([
+            UsageBucket(
+                source: .codex, scope: "cny-1", model: "gpt-5", kind: .call, start: now,
+                input: 1_000_000, inputReported: true, cachedInput: 0, output: 100_000, reasoning: 0,
+                total: 1_100_000, complete: true, project: "/Users/dev/app"
+            )
+        ]), 1)
+
+        let pricingURL = dir.appendingPathComponent("pricing.json")
+        let pricingJSON = """
+        {
+          "currency": "USD",
+          "rates": { "CNY": 7.35 }
+        }
+        """
+        try pricingJSON.write(to: pricingURL, atomically: true, encoding: .utf8)
+        let catalog = PricingCatalog.load(configPath: pricingURL.path)
+        XCTAssertNil(catalog.configLoadError)
+        XCTAssertEqual(catalog.currency, .usd)
+        XCTAssertEqual(catalog.exchangeRate, 1.0, accuracy: 1e-9)
+        XCTAssertEqual(catalog.exchangeRate(for: .cny), 7.35, accuracy: 1e-9)
+
+        let opts = HistoryExportOptions(redactProjectPaths: true, currency: .cny, now: now)
+        let jsonData = try HistoryExporter.exportUsageJSON(
+            store: store, query: UsageQuery(), range: .all, pricing: catalog, options: opts
+        )
+        let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: jsonData) as? [String: Any])
+        let pricingMeta = try XCTUnwrap(obj["pricing"] as? [String: Any])
+        XCTAssertEqual(pricingMeta["currency"] as? String, "CNY")
+        XCTAssertEqual(pricingMeta["exchangeRate"] as? Double ?? -1, 7.35, accuracy: 1e-9)
+
+        let summaryObj = try XCTUnwrap(obj["summary"] as? [String: Any])
+        let costObj = try XCTUnwrap(summaryObj["costEstimate"] as? [String: Any])
+        XCTAssertEqual(costObj["estimatedUSD"] as? Double ?? -1, 2.25, accuracy: 1e-9)
+        XCTAssertEqual(costObj["estimatedCost"] as? Double ?? -1, 2.25 * 7.35, accuracy: 1e-9)
+
+        let csv = HistoryExporter.exportUsageCSV(store: store, query: UsageQuery(), pricing: catalog, options: opts)
+        let rows = parseRFC4180CSV(csv)
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows[1][12], "CNY")
+        XCTAssertEqual(Double(rows[1][11]) ?? -1, 2.25 * 7.35, accuracy: 1e-5)
+
+        let md = HistoryExporter.exportUsageMarkdown(store: store, query: UsageQuery(), range: .all, pricing: catalog, options: opts)
+        XCTAssertTrue(md.contains("rate 7.35"), "Markdown footnote must report custom rate 7.35: \(md)")
+    }
+
+    func testCLIRejectsNonSQLiteAndCorruptExplicitDBFilesWithExitCode2() throws {
+        let dir = try makeTempDir("tokspeed-cli-bad-db")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let now = Date(timeIntervalSince1970: 1_776_000_000)
+
+        let plainTextDB = dir.appendingPathComponent("not-a-db.sqlite")
+        try "hello world this is plain text, not sqlite".write(to: plainTextDB, atomically: true, encoding: .utf8)
+
+        let emptyDB = dir.appendingPathComponent("empty.sqlite")
+        try Data().write(to: emptyDB)
+
+        let truncatedHeaderDB = dir.appendingPathComponent("truncated.sqlite")
+        try Data("SQLite format 3\0short".utf8).write(to: truncatedHeaderDB)
+
+        for badFile in [plainTextDB, emptyDB, truncatedHeaderDB] {
+            let res = runCLI(
+                ["--usage", "--db", badFile.path, "--json"],
+                defaultStorePath: badFile.path,
+                now: now
+            )
+            XCTAssertEqual(res.code, 2, "Expected exit code 2 for invalid SQLite file \(badFile.lastPathComponent)")
+            XCTAssertTrue(res.stdout.isEmpty, "Invalid --db must not write to stdout")
+            XCTAssertFalse(res.stderr.isEmpty, "Invalid --db must write diagnostic to stderr")
+        }
     }
 }
