@@ -652,19 +652,20 @@ final class PiAndQwenTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-        for name in ["pi", "qwen"] {
+        for (name, expectedViewBox) in [("pi", "0 0 560 560"), ("qwen", "0 0 140 140")] {
             let url = repoRoot.appendingPathComponent("Resources/Logos/\(name).svg")
             let svg = try String(contentsOf: url, encoding: .utf8)
-            XCTAssertTrue(svg.contains(#"viewBox="0 0 100 100""#), "\(name).svg missing viewBox")
+            XCTAssertTrue(svg.contains(#"viewBox="\#(expectedViewBox)""#), "\(name).svg missing expected viewBox \(expectedViewBox)")
             XCTAssertTrue(svg.contains(#"fill="white""#), "\(name).svg missing fill=\"white\"")
             XCTAssertFalse(svg.contains("stroke"), "\(name).svg must not use stroke")
             XCTAssertFalse(svg.contains("transform"), "\(name).svg must not use transform")
+            XCTAssertFalse(svg.contains("<style"), "\(name).svg must not use <style>")
             XCTAssertFalse(svg.contains("<circle"), "\(name).svg must not use <circle>")
             XCTAssertFalse(svg.contains("<rect"), "\(name).svg must not use <rect>")
             let parsed = ProviderLogo.parsePath(svg)
             XCTAssertNotNil(parsed, "\(name).svg failed ProviderLogo.parsePath")
-            XCTAssertGreaterThan(parsed?.bounds.width ?? 0, 10)
-            XCTAssertGreaterThan(parsed?.bounds.height ?? 0, 10)
+            XCTAssertGreaterThan(parsed?.bounds.width ?? 0, 100)
+            XCTAssertGreaterThan(parsed?.bounds.height ?? 0, 100)
         }
 
         let piDesc = try XCTUnwrap(SourceRegistry.descriptor(for: .pi))

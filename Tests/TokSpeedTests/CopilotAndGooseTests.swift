@@ -741,16 +741,21 @@ final class CopilotAndGooseTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         let logosRoot = repoRoot.appendingPathComponent("Resources/Logos")
-        for fileName in ["copilot.svg", "goose.svg"] {
+        for (fileName, expectedViewBox, minBound) in [
+            ("copilot.svg", "0 0 24 24", CGFloat(18)),
+            ("goose.svg", "0 0 45 45", CGFloat(35))
+        ] {
             let svg = try String(contentsOf: logosRoot.appendingPathComponent(fileName), encoding: .utf8)
             let parsed = ProviderLogo.parsePath(svg)
             XCTAssertNotNil(parsed, "\(fileName) must parse cleanly with ProviderLogo.parsePath")
-            XCTAssertGreaterThan(parsed?.bounds.width ?? 0, 50)
-            XCTAssertGreaterThan(parsed?.bounds.height ?? 0, 50)
-            XCTAssertTrue(svg.contains(#"viewBox="0 0 100 100""#), "\(fileName) must use 0 0 100 100 viewBox")
+            XCTAssertGreaterThan(parsed?.bounds.width ?? 0, minBound)
+            XCTAssertGreaterThan(parsed?.bounds.height ?? 0, minBound)
+            XCTAssertTrue(svg.contains(#"viewBox="\#(expectedViewBox)""#), "\(fileName) must use \(expectedViewBox) viewBox")
             XCTAssertTrue(svg.contains(#"fill="white""#), "\(fileName) must use fill=\"white\"")
             XCTAssertFalse(svg.contains("stroke"), "\(fileName) must not use stroke")
             XCTAssertFalse(svg.contains("transform"), "\(fileName) must not use transform")
+            XCTAssertFalse(svg.contains("<style"), "\(fileName) must not use <style>")
+            XCTAssertFalse(svg.contains("<defs"), "\(fileName) must not use <defs>")
             XCTAssertFalse(svg.contains("<circle"), "\(fileName) must not use <circle>")
             XCTAssertFalse(svg.contains("<rect"), "\(fileName) must not use <rect>")
             let dRegex = try NSRegularExpression(pattern: #"\bd="([^"]+)""#)

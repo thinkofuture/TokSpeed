@@ -551,15 +551,21 @@ final class ClineFamilyTests: XCTestCase {
             .deletingLastPathComponent()
             .appendingPathComponent("Resources/Logos")
 
-        for fileName in ["cline.svg", "roocode.svg", "kilocode.svg"] {
+        for (fileName, expectedViewBox) in [
+            ("cline.svg", "0 0 113 113"),
+            ("roocode.svg", "0 0 96 96"),
+            ("kilocode.svg", "0 0 100 100")
+        ] {
             let svg = try String(contentsOf: logosRoot.appendingPathComponent(fileName), encoding: .utf8)
             let parsed = try XCTUnwrap(ProviderLogo.parsePath(svg), "\(fileName) must parse cleanly")
             XCTAssertGreaterThan(parsed.bounds.width, 0)
             XCTAssertGreaterThan(parsed.bounds.height, 0)
-            XCTAssertTrue(svg.contains(#"viewBox="0 0 100 100""#), "\(fileName) must use viewBox 0 0 100 100")
+            XCTAssertTrue(svg.contains(#"viewBox="\#(expectedViewBox)""#), "\(fileName) must use viewBox \(expectedViewBox)")
             XCTAssertTrue(svg.contains(#"fill="white""#), "\(fileName) must set fill=white")
             XCTAssertFalse(svg.contains("stroke"), "\(fileName) must not use stroke")
             XCTAssertFalse(svg.contains("transform"), "\(fileName) must not use transform")
+            XCTAssertFalse(svg.contains("<style"), "\(fileName) must not use <style>")
+            XCTAssertFalse(svg.contains("<defs"), "\(fileName) must not use <defs>")
             XCTAssertFalse(svg.contains("<circle"), "\(fileName) must not use <circle>")
             XCTAssertFalse(svg.contains("<rect"), "\(fileName) must not use <rect>")
 

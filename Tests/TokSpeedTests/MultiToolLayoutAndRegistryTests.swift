@@ -475,4 +475,112 @@ final class MultiToolLayoutAndRegistryTests: XCTestCase {
         )
         NSGraphicsContext.restoreGraphicsState()
     }
+
+    // MARK: - 5. Official SVG Logos Full-Catalog & Geometry Regression
+
+    func testAllFifteenOfficialProviderLogosParseAndRenderGeometry() throws {
+        XCTAssertEqual(SourceRegistry.orderedDescriptors.count, 15)
+
+        let logosRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Resources/Logos")
+
+        let dRegex = try NSRegularExpression(pattern: #"\bd="([^"]+)""#)
+        let forbiddenTokens = ["<rect", "<circle", "<ellipse", "<polygon", "<polyline", "<line", "<style", "<defs", "transform", "stroke"]
+
+        for descriptor in SourceRegistry.orderedDescriptors {
+            let fileName = "\(descriptor.logoName).svg"
+            let svg = try String(contentsOf: logosRoot.appendingPathComponent(fileName), encoding: .utf8)
+            XCTAssertTrue(svg.contains(#"fill="white""#), "\(fileName) must specify fill=\"white\"")
+            XCTAssertTrue(svg.contains("viewBox=\""), "\(fileName) must specify viewBox")
+            let lowered = svg.lowercased()
+            for token in forbiddenTokens {
+                XCTAssertFalse(lowered.contains(token), "\(fileName) must not contain \(token)")
+            }
+
+            let matches = dRegex.matches(in: svg, range: NSRange(svg.startIndex..., in: svg))
+            XCTAssertFalse(matches.isEmpty, "\(fileName) must have at least one <path d=...>")
+            for match in matches {
+                let d = String(svg[Range(match.range(at: 1), in: svg)!])
+                XCTAssertFalse(d.contains("A") || d.contains("a"), "\(fileName) must not contain arc commands A/a")
+            }
+
+            let parsed = try XCTUnwrap(ProviderLogo.parsePath(svg), "\(fileName) failed ProviderLogo.parsePath")
+            let bounds = parsed.bounds
+            XCTAssertGreaterThan(bounds.width, 0, "\(fileName) width must be positive")
+            XCTAssertGreaterThan(bounds.height, 0, "\(fileName) height must be positive")
+            let aspect = bounds.width / bounds.height
+            XCTAssertGreaterThanOrEqual(aspect, 0.5, "\(fileName) aspect ratio unexpectedly narrow: \(aspect)")
+            XCTAssertLessThanOrEqual(aspect, 2.0, "\(fileName) aspect ratio unexpectedly wide: \(aspect)")
+
+            // Verify ProviderLogo.image renders non-empty ink pixels with reasonable coverage.
+            let image = try XCTUnwrap(ProviderLogo.image(descriptor.source), "ProviderLogo.image nil for \(descriptor.source.rawValue)")
+            XCTAssertTrue(image.isTemplate, "\(descriptor.source.rawValue) logo must be template")
+            XCTAssertEqual(image.size, NSSize(width: 18, height: 18))
+
+            let dim = 36
+            let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: dim,
+                pixelsHigh: dim,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            )!
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            NSColor.clear.setFill()
+            NSRect(x: 0, y: 0, width: dim, height: dim).fill()
+            image.draw(in: NSRect(x: 0, y: 0, width: dim, height: dim))
+            NSGraphicsContext.restoreGraphicsState()
+
+            var inked = 0
+            for y in 0..<dim {
+                for x in 0..<dim {
+                    if let color = rep.colorAt(x: x, y: y), color.alphaComponent > 0.25 {
+                        inked += 1
+                    }
+                }
+            }
+            let coverage = Double(inked) / Double(dim * dim)
+            XCTAssertGreaterThan(coverage, 0.05, "\(fileName) rendered nearly blank (coverage=\(coverage))")
+            XCTAssertLessThan(coverage, 0.95, "\(fileName) rendered almost solid fill (coverage=\(coverage))")
+        }
+
+        // Regression: cline.svg must preserve outer outline + both rounded capsule eyes (3 <path> elements).
+        let clineSVG = try String(contentsOf: logosRoot.appendingPathComponent("cline.svg"), encoding: .utf8)
+        XCTAssertEqual(dRegex.numberOfMatches(in: clineSVG, range: NSRange(clineSVG.startIndex..., in: clineSVG)), 3)
+        let clinePath = try XCTUnwrap(ProviderLogo.parsePath(clineSVG))
+        XCTAssertTrue(clinePath.contains(NSPoint(x: 42.1, y: 64.2)), "Cline left eye must be filled")
+        XCTAssertTrue(clinePath.contains(NSPoint(x: 70.9, y: 64.2)), "Cline right eye must be filled")
+        XCTAssertFalse(clinePath.contains(NSPoint(x: 56.5, y: 64.2)), "Cline center face interior must remain hollow")
+
+        // Regression: copilot.svg arc-to-cubic conversion must keep helmet filled, visor hollow, and both eyes filled.
+        let copilotSVG = try String(contentsOf: logosRoot.appendingPathComponent("copilot.svg"), encoding: .utf8)
+        XCTAssertEqual(dRegex.numberOfMatches(in: copilotSVG, range: NSRange(copilotSVG.startIndex..., in: copilotSVG)), 2)
+        let copilotPath = try XCTUnwrap(ProviderLogo.parsePath(copilotSVG))
+        XCTAssertTrue(copilotPath.contains(NSPoint(x: 12.0, y: 3.5)), "Copilot helmet top must be filled")
+        XCTAssertFalse(copilotPath.contains(NSPoint(x: 12.0, y: 16.0)), "Copilot visor cavity must remain hollow")
+        XCTAssertTrue(copilotPath.contains(NSPoint(x: 9.5, y: 16.25)), "Copilot left eye must be filled")
+        XCTAssertTrue(copilotPath.contains(NSPoint(x: 14.5, y: 16.25)), "Copilot right eye must be filled")
+
+        // Regression: lmstudio.svg arc-to-cubic conversion must keep outer badge filled and all 4 pill bars punched out.
+        let lmstudioSVG = try String(contentsOf: logosRoot.appendingPathComponent("lmstudio.svg"), encoding: .utf8)
+        let lmstudioPath = try XCTUnwrap(ProviderLogo.parsePath(lmstudioSVG))
+        XCTAssertTrue(lmstudioPath.contains(NSPoint(x: 2.0, y: 12.0)), "LM Studio outer badge must be filled")
+        for barPoint in [
+            NSPoint(x: 10.5, y: 6.375),
+            NSPoint(x: 13.5, y: 10.125),
+            NSPoint(x: 10.5, y: 13.875),
+            NSPoint(x: 13.5, y: 17.625)
+        ] {
+            XCTAssertFalse(lmstudioPath.contains(barPoint), "LM Studio inner pill cutout at \(barPoint) must remain hollow")
+        }
+    }
 }
