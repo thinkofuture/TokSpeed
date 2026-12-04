@@ -241,7 +241,7 @@
 "Est. cost" = "估算費用";
 "Est. API cost: %@" = "估算 API 費用：%@";
 "Priced: %@ / %@" = "已計價：%@ / %@";
-"Unpriced: %@ (%@)" = "未計價：%@（%@）";
+"Unpriced: %@ calls (%@ of tokens)" = "未計價：%@ 次呼叫（佔 Token %@）";
 "Currency: %@ (1 USD = %@ %@)" = "幣種：%@（1 USD = %@ %@）";
 "API-equivalent estimate using offline reference rates. Cached input uses cache-read pricing; unknown or local models are shown as Unpriced." = "按離線參考單價估算 API 等價成本。快取輸入按 cache-read 單價計算，未知或本機模型顯示未定價。";
 "No matching API reference price for this model or local source." = "此模型或本機來源無符合的 API 參考單價。";

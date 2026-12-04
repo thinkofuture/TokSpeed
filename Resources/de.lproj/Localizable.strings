@@ -241,7 +241,7 @@
 "Est. cost" = "Gesch. Kosten";
 "Est. API cost: %@" = "Gesch. API-Kosten: %@";
 "Priced: %@ / %@" = "Bepreist: %@ / %@";
-"Unpriced: %@ (%@)" = "Ohne Preis: %@ (%@)";
+"Unpriced: %@ calls (%@ of tokens)" = "Ohne Preis: %@ Aufrufe (%@ der Tokens)";
 "Currency: %@ (1 USD = %@ %@)" = "Währung: %@ (1 USD = %@ %@)";
 "API-equivalent estimate using offline reference rates. Cached input uses cache-read pricing; unknown or local models are shown as Unpriced." = "API-Äquivalent-Schätzung mit Offline-Referenzpreisen. Cache-Eingaben nutzen Cache-Lese-Tarife; unbekannte oder lokale Modelle erscheinen als Ohne Preis.";
 "No matching API reference price for this model or local source." = "Kein passender API-Referenzpreis für dieses Modell oder diese lokale Quelle.";

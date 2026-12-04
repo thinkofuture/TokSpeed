@@ -396,6 +396,66 @@ final class TurnNotificationTests: XCTestCase {
         XCTAssertEqual(fired[0].completedAt, finalAt)
     }
 
+    func testAbortedSecondCallWithinGracePeriodDoesNotRefireFirstCallCompletion() {
+        let tracker = TurnNotificationTracker()
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+
+        // Call 1 runs 0..62s
+        for offset in stride(from: 0.0, through: 60.0, by: 20.0) {
+            let active = makeSnapshot(source: .claude, inFlightStart: t0, completedAt: nil, live: 80, last: nil)
+            XCTAssertTrue(tracker.process(snapshots: [.claude: active], enabled: true, thresholdSeconds: 60, now: t0.addingTimeInterval(offset)).isEmpty)
+        }
+
+        // t=62s: Call 1 finishes -> enters 6s grace window
+        let call1CompletedAt = t0.addingTimeInterval(62)
+        let call1Done = makeSnapshot(source: .claude, inFlightStart: nil, completedAt: call1CompletedAt, live: nil, last: 82)
+        XCTAssertTrue(tracker.process(snapshots: [.claude: call1Done], enabled: true, thresholdSeconds: 60, now: call1CompletedAt).isEmpty)
+
+        // t=65s: Within 6s grace window, Call 2 starts while snapshot still reports call1CompletedAt
+        let call2Start = t0.addingTimeInterval(65)
+        let call2Active = makeSnapshot(source: .claude, inFlightStart: call2Start, completedAt: call1CompletedAt, live: 75, last: 82)
+        XCTAssertTrue(tracker.process(snapshots: [.claude: call2Active], enabled: true, thresholdSeconds: 60, now: call2Start).isEmpty)
+
+        // t=75s: Call 2 is aborted (no new completion; completedAt remains call1CompletedAt, still within 30s freshness)
+        let call2Aborted = makeSnapshot(source: .claude, inFlightStart: nil, completedAt: call1CompletedAt, live: nil, last: 82)
+        XCTAssertTrue(tracker.process(snapshots: [.claude: call2Aborted], enabled: true, thresholdSeconds: 60, now: t0.addingTimeInterval(75)).isEmpty)
+        XCTAssertTrue(tracker.process(snapshots: [.claude: call2Aborted], enabled: true, thresholdSeconds: 60, now: t0.addingTimeInterval(81)).isEmpty)
+        XCTAssertTrue(tracker.process(snapshots: [.claude: call2Aborted], enabled: true, thresholdSeconds: 60, now: t0.addingTimeInterval(90)).isEmpty)
+    }
+
+    func testFutureCorruptCompletedAtTimestampNeverNotifies() {
+        let tracker = TurnNotificationTracker()
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+
+        // Short active turn (only 5s elapsed), then log reports a corrupted future completedAt (+3600s)
+        let active = makeSnapshot(source: .codex, inFlightStart: t0, completedAt: nil, live: 90, last: nil)
+        XCTAssertTrue(tracker.process(snapshots: [.codex: active], enabled: true, thresholdSeconds: 60, now: t0).isEmpty)
+
+        let corruptFuture = makeSnapshot(
+            source: .codex,
+            inFlightStart: nil,
+            completedAt: t0.addingTimeInterval(3600),
+            live: nil,
+            last: 90
+        )
+        XCTAssertTrue(tracker.process(snapshots: [.codex: corruptFuture], enabled: true, thresholdSeconds: 60, now: t0.addingTimeInterval(5)).isEmpty)
+        XCTAssertTrue(tracker.process(snapshots: [.codex: corruptFuture], enabled: true, thresholdSeconds: 60, now: t0.addingTimeInterval(12)).isEmpty)
+
+        // Also test a slightly-beyond-bound future timestamp (+45s ahead of now)
+        let t1 = t0.addingTimeInterval(200)
+        let active2 = makeSnapshot(source: .claude, inFlightStart: t1, completedAt: nil, live: 70, last: nil)
+        XCTAssertTrue(tracker.process(snapshots: [.claude: active2], enabled: true, thresholdSeconds: 60, now: t1).isEmpty)
+        let future45 = makeSnapshot(
+            source: .claude,
+            inFlightStart: nil,
+            completedAt: t1.addingTimeInterval(80),
+            live: nil,
+            last: 70
+        )
+        XCTAssertTrue(tracker.process(snapshots: [.claude: future45], enabled: true, thresholdSeconds: 60, now: t1.addingTimeInterval(30)).isEmpty)
+        XCTAssertTrue(tracker.process(snapshots: [.claude: future45], enabled: true, thresholdSeconds: 60, now: t1.addingTimeInterval(37)).isEmpty)
+    }
+
     func testSleepGapGreaterThan30SecondsNeverNotifies() {
         let tracker = TurnNotificationTracker()
         let t0 = Date(timeIntervalSince1970: 1_760_000_000)

@@ -165,6 +165,10 @@ enum CLI {
                 stderr("Error: --db path is a directory: \(explicitDB)")
                 return 2
             }
+            if let dbError = validateExplicitSQLiteFile(atPath: explicitDB) {
+                stderr("Error: \(dbError)")
+                return 2
+            }
         }
         if let explicitPricing = parsed.pricingPath {
             var isDir: ObjCBool = false
@@ -293,6 +297,26 @@ enum CLI {
         } catch {
             stderr("Error: failed to encode output: \(error.localizedDescription)")
             return 1
+        }
+    }
+
+    private static let sqlite3FileHeaderMagic = Data("SQLite format 3\0".utf8)
+    private static let sqlite3MinimumHeaderBytes = 100
+
+    private static func validateExplicitSQLiteFile(atPath path: String) -> String? {
+        guard let handle = FileHandle(forReadingAtPath: path) else {
+            return "cannot open database file: \(path)"
+        }
+        defer { try? handle.close() }
+        do {
+            let header = try handle.read(upToCount: sqlite3MinimumHeaderBytes) ?? Data()
+            guard header.count == sqlite3MinimumHeaderBytes,
+                  header.prefix(sqlite3FileHeaderMagic.count) == sqlite3FileHeaderMagic else {
+                return "invalid SQLite database file (expected SQLite format 3 header): \(path)"
+            }
+            return nil
+        } catch {
+            return "cannot read database file: \(path)"
         }
     }
 

@@ -1765,7 +1765,7 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
             ))
             if cost.unpricedCount > 0 {
                 costTipLines.append(L10n.text(
-                    "Unpriced: %@ (%@)",
+                    "Unpriced: %@ calls (%@ of tokens)",
                     Fmt.int(Int64(cost.unpricedCount)),
                     Fmt.percent(cost.unpricedShare)
                 ))
@@ -2343,7 +2343,7 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate, NSTab
         ]
         if cost.unpricedCount > 0 {
             tipLines.append(L10n.text(
-                "Unpriced: %@ (%@)",
+                "Unpriced: %@ calls (%@ of tokens)",
                 Fmt.int(Int64(cost.unpricedCount)),
                 Fmt.percent(cost.unpricedShare)
             ))

@@ -221,6 +221,7 @@ struct PricingCatalog: Equatable {
 
     let currency: CurrencyCode
     let exchangeRate: Double
+    let rates: [CurrencyCode: Double]
     let configLoadError: String?
     let customModelCount: Int
     let configPath: String
@@ -360,23 +361,22 @@ struct PricingCatalog: Equatable {
         let resolvedCurrency = config.currency ?? .usd
         self.currency = resolvedCurrency
 
-        var normalizedRates: [String: Double] = [:]
+        var resolvedRates: [CurrencyCode: Double] = [
+            .usd: 1.0,
+            .cny: Self.defaultCNYRate
+        ]
         for (key, value) in config.rates {
             let upper = key.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-            if !upper.isEmpty, value.isFinite, value > 0 {
-                normalizedRates[upper] = value
-            }
-        }
-        switch resolvedCurrency {
-        case .usd:
-            self.exchangeRate = 1.0
-        case .cny:
-            if let cnyRate = normalizedRates["CNY"], cnyRate.isFinite, cnyRate > 0 {
-                self.exchangeRate = cnyRate
+            guard let code = CurrencyCode(rawValue: upper), value.isFinite, value > 0 else { continue }
+            if code == .usd {
+                resolvedRates[.usd] = 1.0
             } else {
-                self.exchangeRate = Self.defaultCNYRate
+                resolvedRates[code] = value
             }
         }
+        self.rates = resolvedRates
+        self.exchangeRate = resolvedRates[resolvedCurrency]
+            ?? (resolvedCurrency == .usd ? 1.0 : Self.defaultCNYRate)
 
         var byRaw: [String: ModelPricing] = [:]
         var byNormalized: [String: ModelPricing] = [:]
@@ -405,6 +405,18 @@ struct PricingCatalog: Equatable {
         self.customModelCount = byRaw.count
         self.configPath = configPath
         self.configLoadError = configLoadError
+    }
+
+    func exchangeRate(for targetCurrency: CurrencyCode) -> Double {
+        switch targetCurrency {
+        case .usd:
+            return 1.0
+        case .cny:
+            if let rate = rates[.cny], rate.isFinite, rate > 0 {
+                return rate
+            }
+            return Self.defaultCNYRate
+        }
     }
 
     // MARK: - Normalization & Lookup
@@ -483,7 +495,26 @@ struct PricingCatalog: Equatable {
         let normalized = Self.normalizeModelName(rawLower)
         guard !Self.isPlaceholderModel(normalized) else { return nil }
 
-        // 2. User custom overrides (`pricing.json`): exact (raw -> normalized) then boundary prefix.
+        // 2. Honest exclusion guard: local LM Studio weights, quantized local builds,
+        // and :free routes never inherit custom normalized/prefix cloud overrides or the
+        // built-in cloud API catalog.
+        let excluded = (source == .lmstudio)
+            || Self.isExcludedFromBuiltinPricing(rawLower: rawLower, normalized: normalized)
+
+        if excluded {
+            if source == .lmstudio {
+                if let scopedExact = customByRawLower["lmstudio:\(rawLower)"] {
+                    return scopedExact
+                }
+                if Self.builtinModels[normalized] != nil {
+                    return nil
+                }
+            }
+            return customByRawLower[rawLower]
+        }
+
+        // 3. User custom overrides (`pricing.json`) for cloud models:
+        // exact (raw -> normalized) then boundary prefix.
         if let exactRaw = customByRawLower[rawLower] {
             return exactRaw
         }
@@ -497,17 +528,11 @@ struct PricingCatalog: Equatable {
             return customByNormalized[key]
         }
 
-        // 3. Honest exclusion: local LM Studio weights, quantized local builds, and :free routes
-        // never silently fall through to built-in cloud API pricing.
-        if source == .lmstudio || Self.isExcludedFromBuiltinPricing(rawLower: rawLower, normalized: normalized) {
-            return nil
-        }
-
-        // 4. Built-in cloud API catalog: exact match then boundary prefix (longest key first).
+        // 4. Built-in cloud API catalog: exact match then safe boundary prefix (longest key first).
         if let exactBuiltin = Self.builtinModels[normalized] {
             return exactBuiltin
         }
-        for key in Self.builtinSortedKeys where Self.matchesBoundaryPrefix(normalized, prefix: key) {
+        for key in Self.builtinSortedKeys where Self.matchesBuiltinBoundaryPrefix(normalized, prefix: key) {
             return Self.builtinModels[key]
         }
         return nil
@@ -664,7 +689,10 @@ struct PricingCatalog: Equatable {
 
         for group in costGroups {
             let groupCount = max(0, group.count)
-            let groupTokens = max(0, group.total)
+            let groupTokens = clampedAdd(
+                clampedAdd(max(0, group.uncachedInput), max(0, group.cachedInput)),
+                clampedAdd(max(0, group.visibleOutput), max(0, group.reasoning))
+            )
             if let usd = estimateUSD(
                 source: group.source,
                 model: group.model,
@@ -910,12 +938,79 @@ struct PricingCatalog: Equatable {
         return false
     }
 
+    private static let builtinTierSuffixTokens: Set<String> = [
+        "pro", "mini", "nano", "flash", "lite", "air", "max", "ultra",
+        "haiku", "sonnet", "opus", "codex", "reasoner", "thinking", "turbo", "plus"
+    ]
+
     static func matchesBoundaryPrefix(_ candidate: String, prefix: String) -> Bool {
         guard !prefix.isEmpty, candidate.hasPrefix(prefix) else { return false }
         if candidate.count == prefix.count { return true }
         let nextIndex = candidate.index(candidate.startIndex, offsetBy: prefix.count)
         let next = candidate[nextIndex]
         return next == "-" || next == "." || next == "_" || next == "/"
+    }
+
+    /// Stricter boundary-prefix check for the built-in cloud catalog so unknown higher-tier
+    /// variants (`o3-pro`, `kimi-k2-thinking`) or newer minor versions (`gpt-5.5`, `minimax-m2.9`,
+    /// `claude-opus-4-7`) are honestly reported as unpriced instead of silently inheriting a
+    /// cheaper/older model's rate.
+    static func matchesBuiltinBoundaryPrefix(_ candidate: String, prefix: String) -> Bool {
+        guard matchesBoundaryPrefix(candidate, prefix: prefix) else { return false }
+        if candidate.count == prefix.count { return true }
+
+        let boundaryIndex = candidate.index(candidate.startIndex, offsetBy: prefix.count)
+        let boundary = candidate[boundaryIndex]
+        var tail = candidate[candidate.index(after: boundaryIndex)...]
+        guard !tail.isEmpty else { return false }
+
+        var firstToken = extractLeadingToken(from: tail)
+        guard !firstToken.isEmpty else { return false }
+
+        if boundary == "." && isAllASCIIDigits(firstToken) {
+            // Only `.0` may match the base major version; reject unknown minor versions like `.3`, `.5`, `.9`.
+            guard firstToken == "0" else { return false }
+            let remainder = tail.dropFirst(firstToken.count)
+            if remainder.isEmpty {
+                return true
+            }
+            guard let nextBoundary = remainder.first,
+                  nextBoundary == "-" || nextBoundary == "_" || nextBoundary == "/" else {
+                return false
+            }
+            tail = remainder.dropFirst()
+            guard !tail.isEmpty else { return false }
+            firstToken = extractLeadingToken(from: tail)
+            guard !firstToken.isEmpty else { return false }
+        }
+
+        // Reject standalone short numeric version segments (e.g. `claude-opus-4-7` -> `7`)
+        // while keeping 4-digit/8-digit date snapshot tokens (e.g. `deepseek-r1-0528`, `2025-07`).
+        if isAllASCIIDigits(firstToken) && firstToken.count < 4 {
+            return false
+        }
+
+        // Reject cross-tier suffixes so cheaper/base models never swallow differently priced tiers.
+        // Exception: Anthropic Claude `-thinking` shares the base Claude token pricing.
+        if builtinTierSuffixTokens.contains(firstToken) {
+            if firstToken == "thinking" && prefix.hasPrefix("claude-") {
+                return true
+            }
+            return false
+        }
+
+        return true
+    }
+
+    private static func extractLeadingToken(from text: Substring) -> String {
+        String(text.prefix { ch in
+            ch != "-" && ch != "." && ch != "_" && ch != "/" && ch != ":"
+        })
+    }
+
+    private static func isAllASCIIDigits(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        return text.unicodeScalars.allSatisfy { $0.value >= 48 && $0.value <= 57 }
     }
 
     private static func sortedKeysByDescendingLength<S: Sequence>(_ keys: S) -> [String] where S.Element == String {
