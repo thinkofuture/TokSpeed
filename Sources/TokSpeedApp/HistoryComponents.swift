@@ -313,6 +313,20 @@ struct HistoryLegendItem: Equatable {
 }
 
 final class HistoryLegendView: NSView {
+    struct PlacedItem: Equatable {
+        let item: HistoryLegendItem
+        let frame: NSRect
+        let row: Int
+    }
+
+    static let rowHeight: CGFloat = 18
+    static let rowSpacing: CGFloat = 2
+    static let itemSpacing: CGFloat = 12
+    static let markerGap: CGFloat = 5
+    static let defaultMaxWidth: CGFloat = 600
+
+    private static let font = NSFont.systemFont(ofSize: 11, weight: .medium)
+
     var items: [HistoryLegendItem] = [] {
         didSet {
             invalidateIntrinsicContentSize()
@@ -320,66 +334,175 @@ final class HistoryLegendView: NSView {
         }
     }
 
-    override var allowsVibrancy: Bool { false }
-
-    override var intrinsicContentSize: NSSize {
-        guard !items.isEmpty else { return NSSize(width: 0, height: 18) }
-        let font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        let attrs: [NSAttributedString.Key: Any] = [.font: font]
-        var width: CGFloat = 0
-        for (index, item) in items.enumerated() {
-            if index > 0 { width += 12 }
-            width += (item.isLine ? 12 : 8) + 5
-            width += ceil((item.label as NSString).size(withAttributes: attrs).width)
+    var preferredMaxLayoutWidth: CGFloat = 0 {
+        didSet {
+            if abs(oldValue - preferredMaxLayoutWidth) > 0.5 {
+                invalidateIntrinsicContentSize()
+                needsDisplay = true
+            }
         }
-        return NSSize(width: min(width, 600), height: 18)
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        guard !items.isEmpty else { return }
-        let font = NSFont.systemFont(ofSize: 11, weight: .medium)
+    private var lastLayoutWidth: CGFloat = 0
+    override var allowsVibrancy: Bool { false }
+
+    private var effectiveLayoutWidth: CGFloat {
+        if preferredMaxLayoutWidth > 1 { return preferredMaxLayoutWidth }
+        if bounds.width > 1 { return bounds.width }
+        return Self.defaultMaxWidth
+    }
+
+    static func height(forRowCount rowCount: Int) -> CGFloat {
+        let rows = max(1, rowCount)
+        return CGFloat(rows) * rowHeight + CGFloat(rows - 1) * rowSpacing
+    }
+
+    private struct MeasuredEntry {
+        let item: HistoryLegendItem
+        let text: NSAttributedString
+        let textSize: NSSize
+        let markerWidth: CGFloat
+        let width: CGFloat
+    }
+
+    private static func measuredEntries(for items: [HistoryLegendItem]) -> [MeasuredEntry] {
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font,
             .foregroundColor: NSColor.secondaryLabelColor
         ]
-
-        // Right-align items inside bounds when there is spare width.
-        let spacing: CGFloat = 12
-        let entries: [(item: HistoryLegendItem, text: NSAttributedString, textSize: NSSize, markerWidth: CGFloat)] = items.map { item in
+        return items.map { item in
             let text = NSAttributedString(string: item.label, attributes: attrs)
             let size = text.size()
-            return (item, text, size, item.isLine ? 12 : 7)
+            let markerWidth: CGFloat = item.isLine ? 12 : 7
+            let width = markerWidth + markerGap + ceil(size.width)
+            return MeasuredEntry(item: item, text: text, textSize: size, markerWidth: markerWidth, width: width)
         }
-        let totalWidth = entries.enumerated().reduce(CGFloat(0)) { partial, pair in
-            partial + (pair.offset > 0 ? spacing : 0) + pair.element.markerWidth + 5 + ceil(pair.element.textSize.width)
-        }
-        var x = max(0, bounds.width - totalWidth)
-        let midY = bounds.midY
+    }
+
+    private static func wrappedRows(for entries: [MeasuredEntry], maxWidth: CGFloat) -> [[MeasuredEntry]] {
+        guard !entries.isEmpty else { return [] }
+        let limit = max(1, maxWidth)
+        var rows: [[MeasuredEntry]] = []
+        var currentRow: [MeasuredEntry] = []
+        var currentWidth: CGFloat = 0
 
         for entry in entries {
-            let itemWidth = entry.markerWidth + 5 + ceil(entry.textSize.width)
-            if x + entry.markerWidth + 16 > bounds.maxX { break }
-            if entry.item.isLine {
-                let line = NSBezierPath()
-                line.move(to: NSPoint(x: x, y: midY))
-                line.line(to: NSPoint(x: x + entry.markerWidth, y: midY))
-                line.lineWidth = 2.4
-                line.lineCapStyle = .round
-                entry.item.color.setStroke()
-                line.stroke()
+            if currentRow.isEmpty {
+                currentRow.append(entry)
+                currentWidth = entry.width
+            } else if currentWidth + itemSpacing + entry.width <= limit {
+                currentRow.append(entry)
+                currentWidth += itemSpacing + entry.width
             } else {
-                let dotRect = NSRect(x: x, y: midY - 3.5, width: 7, height: 7)
-                entry.item.color.setFill()
-                NSBezierPath(ovalIn: dotRect).fill()
+                rows.append(currentRow)
+                currentRow = [entry]
+                currentWidth = entry.width
             }
-            let textX = x + entry.markerWidth + 5
-            let maxTextW = max(0, bounds.maxX - textX)
-            let drawRect = NSRect(x: textX, y: midY - entry.textSize.height / 2,
-                                  width: min(ceil(entry.textSize.width) + 1, maxTextW),
-                                  height: ceil(entry.textSize.height))
-            entry.text.draw(with: drawRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
-            x += itemWidth + spacing
+        }
+        if !currentRow.isEmpty {
+            rows.append(currentRow)
+        }
+        return rows
+    }
+
+    private static func rowWidth(_ row: [MeasuredEntry]) -> CGFloat {
+        row.enumerated().reduce(CGFloat(0)) { partial, pair in
+            partial + (pair.offset > 0 ? itemSpacing : 0) + pair.element.width
+        }
+    }
+
+    func placedItems(in width: CGFloat? = nil, height: CGFloat? = nil) -> [PlacedItem] {
+        guard !items.isEmpty else { return [] }
+        let availableWidth = max(1, width ?? effectiveLayoutWidth)
+        let entries = Self.measuredEntries(for: items)
+        let rows = Self.wrappedRows(for: entries, maxWidth: availableWidth)
+        let totalHeight = Self.height(forRowCount: rows.count)
+        let canvasHeight = height ?? (bounds.height > 0 ? bounds.height : totalHeight)
+        let blockTopY = (canvasHeight + totalHeight) / 2
+
+        var placed: [PlacedItem] = []
+        placed.reserveCapacity(items.count)
+        for (rowIndex, row) in rows.enumerated() {
+            let rowTotalWidth = Self.rowWidth(row)
+            var x = max(0, availableWidth - rowTotalWidth)
+            let rowMaxY = blockTopY - CGFloat(rowIndex) * (Self.rowHeight + Self.rowSpacing)
+            let rowMinY = rowMaxY - Self.rowHeight
+            for entry in row {
+                let clampedWidth = min(entry.width, max(0, availableWidth - x))
+                placed.append(PlacedItem(
+                    item: entry.item,
+                    frame: NSRect(x: x, y: rowMinY, width: clampedWidth, height: Self.rowHeight),
+                    row: rowIndex
+                ))
+                x += entry.width + Self.itemSpacing
+            }
+        }
+        return placed
+    }
+
+    override var intrinsicContentSize: NSSize {
+        guard !items.isEmpty else { return NSSize(width: 0, height: Self.rowHeight) }
+        let availableWidth = effectiveLayoutWidth
+        let entries = Self.measuredEntries(for: items)
+        let rows = Self.wrappedRows(for: entries, maxWidth: availableWidth)
+        let maxRowWidth = rows.map(Self.rowWidth).max() ?? 0
+        return NSSize(
+            width: min(maxRowWidth, availableWidth),
+            height: Self.height(forRowCount: rows.count)
+        )
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        if newSize.width > 1 && abs(newSize.width - lastLayoutWidth) > 0.5 {
+            lastLayoutWidth = newSize.width
+            if preferredMaxLayoutWidth <= 1 {
+                invalidateIntrinsicContentSize()
+            }
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard !items.isEmpty, bounds.width > 0 else { return }
+        let entries = Self.measuredEntries(for: items)
+        let rows = Self.wrappedRows(for: entries, maxWidth: bounds.width)
+        let totalHeight = Self.height(forRowCount: rows.count)
+        let blockTopY = bounds.midY + totalHeight / 2
+
+        for (rowIndex, row) in rows.enumerated() {
+            let rowTotalWidth = Self.rowWidth(row)
+            var x = max(0, bounds.width - rowTotalWidth)
+            let midY = blockTopY - CGFloat(rowIndex) * (Self.rowHeight + Self.rowSpacing) - Self.rowHeight / 2
+
+            for entry in row {
+                guard x < bounds.maxX else { break }
+                if entry.item.isLine {
+                    let line = NSBezierPath()
+                    line.move(to: NSPoint(x: x, y: midY))
+                    line.line(to: NSPoint(x: min(bounds.maxX, x + entry.markerWidth), y: midY))
+                    line.lineWidth = 2.4
+                    line.lineCapStyle = .round
+                    entry.item.color.setStroke()
+                    line.stroke()
+                } else {
+                    let dotRect = NSRect(x: x, y: midY - 3.5, width: 7, height: 7)
+                    entry.item.color.setFill()
+                    NSBezierPath(ovalIn: dotRect).fill()
+                }
+                let textX = x + entry.markerWidth + Self.markerGap
+                let maxTextW = max(0, bounds.maxX - textX)
+                if maxTextW > 1 {
+                    let drawRect = NSRect(
+                        x: textX,
+                        y: midY - entry.textSize.height / 2,
+                        width: min(ceil(entry.textSize.width) + 1, maxTextW),
+                        height: ceil(entry.textSize.height)
+                    )
+                    entry.text.draw(with: drawRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+                }
+                x += entry.width + Self.itemSpacing
+            }
         }
     }
 }
@@ -546,10 +669,12 @@ final class HistoryCardContainerView: HistorySurfaceView {
 
         legendView.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         legendView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        legendView.setContentHuggingPriority(.required, for: .vertical)
+        legendView.setContentCompressionResistancePriority(.required, for: .vertical)
 
         let header = NSStackView(views: [titleLabel, spacer, legendView])
         header.orientation = .horizontal
-        header.alignment = .centerY
+        header.alignment = .top
         header.spacing = 10
         header.translatesAutoresizingMaskIntoConstraints = false
 
@@ -562,7 +687,7 @@ final class HistoryCardContainerView: HistorySurfaceView {
             header.topAnchor.constraint(equalTo: topAnchor, constant: 10),
             header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
             header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
-            header.heightAnchor.constraint(equalToConstant: 18),
+            header.heightAnchor.constraint(greaterThanOrEqualToConstant: HistoryLegendView.rowHeight),
             contentArea.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 6),
             contentArea.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             contentArea.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
@@ -571,6 +696,17 @@ final class HistoryCardContainerView: HistorySurfaceView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        if bounds.width > 0 {
+            let titleWidth = ceil(titleLabel.fittingSize.width)
+            let available = max(140, bounds.width - 28 - titleWidth - 20)
+            if abs(legendView.preferredMaxLayoutWidth - available) > 1 {
+                legendView.preferredMaxLayoutWidth = available
+            }
+        }
+        super.layout()
+    }
 
     func installChart(_ chart: NSView) {
         chart.translatesAutoresizingMaskIntoConstraints = false

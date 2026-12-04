@@ -15,7 +15,8 @@ enum ProviderLogo {
             .appendingPathComponent("Resources")
         roots.append(development)
         #endif
-        let urls = roots.map { $0.appendingPathComponent("Logos/\(source.rawValue).svg") }
+        let logoName = SourceRegistry.descriptor(for: source)?.logoName ?? source.rawValue
+        let urls = roots.map { $0.appendingPathComponent("Logos/\(logoName).svg") }
         guard let svg = urls.compactMap({ try? String(contentsOf: $0, encoding: .utf8) }).first,
               let path = parsePath(svg) else { return nil }
         let bounds = path.bounds

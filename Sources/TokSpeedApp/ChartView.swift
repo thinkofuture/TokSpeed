@@ -23,21 +23,13 @@ enum PanelStyle {
     static func color(active: Bool) -> NSColor { active ? activeColor : idleColor }
 
     static func traceColor(for source: SourceMode) -> NSColor {
-        func dynamic(dark: (CGFloat, CGFloat, CGFloat), light: (CGFloat, CGFloat, CGFloat)) -> NSColor {
-            NSColor(name: nil) { appearance in
-                let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                let c = isDark ? dark : light
-                return NSColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: 1)
-            }
+        guard let palette = SourceRegistry.descriptor(for: source)?.palette else {
+            return color(active: true)
         }
-        switch source {
-        case .claude: return dynamic(dark: (0.88, 0.56, 0.43), light: (0.77, 0.36, 0.21))
-        case .codex: return dynamic(dark: (0.35, 0.79, 0.56), light: (0.12, 0.55, 0.34))
-        case .opencode: return dynamic(dark: (0.40, 0.66, 1.00), light: (0.15, 0.44, 0.84))
-        case .antigravity: return dynamic(dark: (0.66, 0.55, 1.00), light: (0.43, 0.31, 0.85))
-        case .hermes: return dynamic(dark: (0.90, 0.71, 0.36), light: (0.72, 0.49, 0.09))
-        case .cursor: return dynamic(dark: (0.35, 0.78, 0.85), light: (0.07, 0.52, 0.59))
-        case .auto: return color(active: true)
+        return NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let c = isDark ? palette.dark : palette.light
+            return NSColor(srgbRed: CGFloat(c.red), green: CGFloat(c.green), blue: CGFloat(c.blue), alpha: 1)
         }
     }
 

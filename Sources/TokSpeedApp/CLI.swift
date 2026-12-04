@@ -57,14 +57,7 @@ enum CLI {
     private static func runDiagnostics() -> Int32 {
         let installed = InstalledTools.detect()
         let now = Date()
-        let readers: [SourceMode: any SpeedSourceReader] = [
-            .codex: CodexMultiReader(),
-            .opencode: OpenCodeReader(),
-            .claude: ClaudeReader(),
-            .antigravity: AntigravityReader(),
-            .hermes: HermesReader(),
-            .cursor: CursorReader()
-        ]
+        let readers = SourceRegistry.makeReaders()
         print("installed: \(ToolOrder.popular.filter { installed.contains($0) }.map(\.rawValue).joined(separator: ", "))")
         for source in ToolOrder.popular {
             guard let reader = readers[source] else { continue }
@@ -80,49 +73,33 @@ enum CLI {
 
     private static func runOnce(arguments: [String]) -> Int32 {
         let now = Date()
-        if let sourceName = value(after: "--source", in: arguments) {
-            switch sourceName {
-            case "cursor":
-                let path = value(after: "--log", in: arguments) ?? CursorReader.logPath()
-                let reader = CursorReader(logPath: path)
-                reader.poll(now: now)
-                reader.onceLines(now: now).forEach { print($0) }
-                return reader.hasOnceData ? 0 : 1
-            case "hermes":
-                let reader = HermesReader()
-                reader.poll(now: now)
-                reader.onceLines(now: now).forEach { print($0) }
-                return 0
-            case "opencode":
-                let dbPath = value(after: "--db", in: arguments) ?? OpenCodeReader.dbPath
-                let reader = OpenCodeReader(dbPath: dbPath)
-                reader.poll(now: now)
-                reader.onceLines(now: now).forEach { print($0) }
-                return reader.hasOnceData ? 0 : 1
-            case "antigravity":
-                let reader = AntigravityReader()
-                reader.poll(now: now)
-                reader.onceLines(now: now).forEach { print($0) }
-                return reader.hasOnceData ? 0 : 1
-            case "claude":
-                let reader = ClaudeReader()
-                reader.poll(now: now)
-                reader.onceLines(now: now).forEach { print($0) }
-                return 0
-            case "codex":
-                if let file = value(after: "--file", in: arguments) {
-                    return printRollout(URL(fileURLWithPath: file))
-                }
-                let reader = CodexMultiReader()
-                reader.poll(forceScan: true, now: now)
-                guard reader.hasOnceData || !reader.sessionID.isEmpty else {
-                    print("no rollout found under \(CodexHome.path)")
-                    return 1
-                }
-                reader.onceLines(now: now).forEach { print($0) }
+        if let sourceName = value(after: "--source", in: arguments),
+           let source = SourceMode(rawValue: sourceName), source != .auto {
+            if source == .codex, let file = value(after: "--file", in: arguments) {
+                return printRollout(URL(fileURLWithPath: file))
+            }
+            let reader: any SpeedSourceReader
+            if source == .cursor, let path = value(after: "--log", in: arguments) {
+                reader = CursorReader(logPath: path)
+            } else if source == .opencode, let dbPath = value(after: "--db", in: arguments) {
+                reader = OpenCodeReader(dbPath: dbPath)
+            } else if let registered = SourceRegistry.descriptor(for: source)?.makeReader() {
+                reader = registered
+            } else {
+                return 1
+            }
+            reader.poll(forceScan: true, now: now)
+            if source == .codex, let codex = reader as? CodexMultiReader,
+               !codex.hasOnceData && codex.sessionID.isEmpty {
+                print("no rollout found under \(CodexHome.path)")
+                return 1
+            }
+            reader.onceLines(now: now).forEach { print($0) }
+            switch source {
+            case .hermes, .claude, .codex:
                 return 0
             default:
-                break
+                return reader.hasOnceData ? 0 : 1
             }
         }
         if let file = value(after: "--file", in: arguments) {

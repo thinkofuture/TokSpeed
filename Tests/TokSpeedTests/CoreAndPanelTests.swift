@@ -372,8 +372,9 @@ func testMenuPreferences(delegate: AppDelegate, defaults: UserDefaults) {
 
     let originalItems = menu.items
     let originalFrames = panel.cards.map(\.frame)
+    let expectedAfterMove = ToolOrder.moving(.claude, to: 2, in: ToolOrder.popular)
     precondition(delegate.moveTool(.claude, to: 2, in: menu))
-    precondition(delegate.toolOrder == [.codex, .opencode, .claude, .antigravity, .hermes, .cursor])
+    precondition(delegate.toolOrder == expectedAfterMove && Array(delegate.toolOrder.prefix(3)) == [.codex, .opencode, .claude])
     precondition(menu.items.count == originalItems.count &&
         zip(originalItems, menu.items).allSatisfy { $0 === $1 }, "Reordering preserves NSMenu slots")
     precondition(menu.items.first?.view === panel && panel.cards.map(\.frame) == originalFrames,
@@ -384,11 +385,35 @@ func testMenuPreferences(delegate: AppDelegate, defaults: UserDefaults) {
     precondition(restored.toolOrder == delegate.toolOrder && restored.mode == delegate.mode && restored.display == delegate.display)
     precondition(controller.displayPopup.indexOfSelectedItem == 2)
     let firstCard = panel.cards[0]
-    precondition(firstCard.accessibilityCustomActions()?.count == 1)
-    let moveRight = firstCard.accessibilityCustomActions()!.first!
+    let firstActions = firstCard.accessibilityCustomActions() ?? []
+    if panel.cardGrid.rows > 1 {
+        precondition(firstActions.map(\.name) == [L10n.text("Move right"), L10n.text("Move down")])
+        let secondRowCard = panel.cards[panel.cardGrid.columns]
+        precondition((secondRowCard.accessibilityCustomActions() ?? []).contains { $0.name == L10n.text("Move up") })
+    } else {
+        precondition(firstActions.map(\.name) == [L10n.text("Move right")])
+    }
+    let expectedAfterRight = ToolOrder.moving(delegate.toolOrder[0], to: 1, in: delegate.toolOrder)
+    let moveRight = firstActions[0]
     precondition(moveRight.name == L10n.text("Move right") && moveRight.handler?() == true)
-    precondition(delegate.toolOrder == [.opencode, .codex, .claude, .antigravity, .hermes, .cursor], "VoiceOver can reorder without dragging")
+    precondition(delegate.toolOrder == expectedAfterRight, "VoiceOver can reorder without dragging")
+    if panel.cardGrid.rows > 1 {
+        let moveDownAction = (panel.cards[0].accessibilityCustomActions() ?? []).first { $0.name == L10n.text("Move down") }!
+        let expectedAfterDown = ToolOrder.moving(delegate.toolOrder[0], to: panel.cardGrid.columns, in: delegate.toolOrder)
+        precondition(moveDownAction.handler?() == true)
+        precondition(delegate.toolOrder == expectedAfterDown, "VoiceOver Move down must reorder across rows")
+    }
     delegate.resetToolOrder()
+    if ToolOrder.popular.count > CardGridLayout.maxColumns {
+        let extraTools = Array(ToolOrder.popular.dropFirst(CardGridLayout.maxColumns))
+        for tool in extraTools { delegate.setToolVisible(tool, visible: false) }
+        openMenu()
+        let singleRowPanel = menu.items.first!.view as! SpeedPanelView
+        precondition(singleRowPanel.cardGrid.rows == 1)
+        let singleRowFirstActions = singleRowPanel.cards[0].accessibilityCustomActions() ?? []
+        precondition(singleRowFirstActions.map(\.name) == [L10n.text("Move right")])
+        for tool in extraTools { delegate.setToolVisible(tool, visible: true) }
+    }
     openMenu()
     precondition(delegate.toolOrder == ToolOrder.popular)
     for (index, choice) in StatusDisplay.allCases.enumerated() {
@@ -470,7 +495,8 @@ func testInstalledVisibility(delegate: AppDelegate, defaults: UserDefaults, setI
     setInstalled([.codex, .opencode])
     delegate.applySnapshot(.empty(installedSources: [.codex, .opencode]))
     delegate.moveTool(.codex, to: 0)
-    precondition(delegate.savedToolOrder == [.codex, .claude, .opencode, .antigravity, .hermes, .cursor], "Hidden tools retain their saved positions")
+    let expectedTail = ToolOrder.popular.filter { ![.codex, .claude, .opencode, .antigravity].contains($0) }
+    precondition(delegate.savedToolOrder == [.codex, .claude, .opencode, .antigravity] + expectedTail, "Hidden tools retain their saved positions")
     setInstalled(Set(ToolOrder.popular))
     delegate.applySnapshot(.empty(installedSources: Set(ToolOrder.popular)))
     precondition(delegate.effectiveMode == .claude && delegate.toolOrder == delegate.savedToolOrder)
@@ -497,9 +523,24 @@ func testPanel(previewDirectory: String?) throws {
     precondition(summary().value == "46" && Fmt.tps(10) == "10.0" && Fmt.tps(8.24) == "8.2")
     let panel = SpeedPanelView(sources: ToolOrder.popular)
     precondition(abs(panel.chart.frame.height / panel.chart.frame.width - 3.0 / 5.0) < 0.001)
-    precondition(panel.chart.frame.minY > panel.cards[0].frame.maxY)
-    precondition(panel.cards.first!.frame.minX == panel.chart.frame.minX &&
-        abs(panel.cards.last!.frame.maxX - panel.chart.frame.maxX) < 0.001)
+    precondition(panel.cards.allSatisfy { panel.chart.frame.minY > $0.frame.maxY })
+    precondition(panel.cards.allSatisfy { $0.frame.width >= 60 })
+    for i in panel.cards.indices {
+        for j in (i + 1)..<panel.cards.count {
+            precondition(!panel.cards[i].frame.intersects(panel.cards[j].frame), "Legend cards must not overlap")
+        }
+    }
+    let grid = panel.cardGrid
+    precondition(panel.cards.first!.frame.minX == panel.chart.frame.minX)
+    let firstRowLast = panel.cards[min(grid.columns - 1, panel.cards.count - 1)]
+    precondition(abs(firstRowLast.frame.maxX - panel.chart.frame.maxX) < 0.001)
+    for row in 0..<grid.rows {
+        let start = row * grid.columns
+        let end = min(start + grid.columns, panel.cards.count)
+        let rowCards = panel.cards[start..<end]
+        precondition(rowCards.first!.frame.minX == panel.chart.frame.minX)
+        precondition(rowCards.allSatisfy { $0.frame.minY == rowCards.first!.frame.minY })
+    }
     for card in panel.cards {
         let source = card.source
         if let appBundle {
@@ -752,13 +793,13 @@ func testPanel(previewDirectory: String?) throws {
         print("preview: \(path)")
     }
     for dark in [true, false] {
-        let height = SpeedPanelView.height + PanelFooterView.height + 12
+        let panel = SpeedPanelView(sources: ToolOrder.popular)
+        let height = panel.frame.height + PanelFooterView.height + 12
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: PanelStyle.width, height: height), styleMask: [.borderless], backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         let root = window.contentView!
         root.wantsLayer = true
         root.layer?.backgroundColor = NSColor(white: dark ? 0.13 : 0.96, alpha: 1).cgColor
-        let panel = SpeedPanelView(sources: ToolOrder.popular)
         panel.frame.origin.y = PanelFooterView.height + 6
         root.addSubview(panel)
         let examples: [(SourceMode, Bool, Double?, [(TimeInterval, Double)])] = [
@@ -1070,12 +1111,14 @@ func testPresentationPreferences() {
     print("localization tests: passed (8 languages, matching/fallback/completeness/format arguments); selected=\(L10n.language)")
 
     precondition(ToolOrder.normalized([]) == ToolOrder.popular)
-    precondition(ToolOrder.normalized(["auto", "unknown", "t3code", "opencode", "opencode"]) == [.opencode, .claude, .codex, .antigravity, .hermes, .cursor])
+    let remainingAfterOpenCode = ToolOrder.popular.filter { $0 != .opencode }
+    precondition(ToolOrder.normalized(["auto", "unknown", "t3code", "opencode", "opencode"]) == [.opencode] + remainingAfterOpenCode)
     precondition(ToolOrder.moving(.claude, to: -1, in: ToolOrder.popular) == ToolOrder.popular)
     precondition(ToolOrder.moving(.antigravity, to: ToolOrder.popular.count, in: ToolOrder.popular) == ToolOrder.popular)
     precondition(ToolOrder.moving(.auto, to: 0, in: ToolOrder.popular) == ToolOrder.popular)
-    precondition(ToolOrder.moving(.claude, to: 3, in: ToolOrder.popular) == [.codex, .opencode, .antigravity, .claude, .hermes, .cursor])
-    precondition(ToolOrder.moving(.antigravity, to: 0, in: ToolOrder.popular) == [.antigravity, .claude, .codex, .opencode, .hermes, .cursor])
+    let tailAfterFirstFour = Array(ToolOrder.popular.dropFirst(4))
+    precondition(ToolOrder.moving(.claude, to: 3, in: ToolOrder.popular) == [.codex, .opencode, .antigravity, .claude] + tailAfterFirstFour)
+    precondition(ToolOrder.moving(.antigravity, to: 0, in: ToolOrder.popular) == [.antigravity, .claude, .codex, .opencode] + tailAfterFirstFour)
     let frames = (0..<4).map { NSRect(x: $0 * 56, y: 0, width: 56, height: 72) }
     precondition(MenuCardReorder.destination(at: NSPoint(x: 4, y: 36), frames: frames, from: 3) == .init(index: 0, slot: 0))
     precondition(MenuCardReorder.destination(at: NSPoint(x: 220, y: 36), frames: frames, from: 0) == .init(index: 3, slot: 4))

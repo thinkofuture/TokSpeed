@@ -38,17 +38,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let pollQueue = DispatchQueue(label: "io.github.thinkofuture.tokspeed.poll", qos: .utility)
 
     // Readers and poll timestamps are mutated exclusively on `pollQueue`.
-    private let readers: [SourceMode: any SpeedSourceReader] = [
-        .codex: CodexMultiReader(),
-        .opencode: OpenCodeReader(),
-        .claude: ClaudeReader(),
-        .antigravity: AntigravityReader(),
-        .hermes: HermesReader(),
-        .cursor: CursorReader()
-    ]
+    private let readers: [SourceMode: any SpeedSourceReader] = SourceRegistry.makeReaders()
     private var lastInstalledScan = Date.distantPast
     private var lastSlowPoll = Date.distantPast
-    private var lastOpenCodePoll = Date.distantPast
+    private var lastMediumPoll = Date.distantPast
     private var cachedInstalledSources: Set<SourceMode>
     private var cachedCursorHookStatus: CursorHookInstaller.HookStatus = .notInstalled
     private var cachedHermesPluginStatus: HermesPluginInstaller.PluginStatus = .notInstalled
@@ -70,6 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var currentSymbol = "-"
     private weak var speedPanel: SpeedPanelView?
     private weak var panelMenuItem: NSMenuItem?
+    private weak var activeMenu: NSMenu?
     private weak var footerMenuItem: NSMenuItem?
     private weak var footerView: PanelFooterView?
     private var settingsController: SettingsWindowController?
@@ -355,28 +349,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let installed = cachedInstalledSources
         let slowDue = forceScan || now.timeIntervalSince(lastSlowPoll) >= 5
-        let openCodeDue = forceScan || now.timeIntervalSince(lastOpenCodePoll) >= 2
+        let mediumDue = forceScan || now.timeIntervalSince(lastMediumPoll) >= 2
         if slowDue { lastSlowPoll = now }
-        if openCodeDue { lastOpenCodePoll = now }
+        if mediumDue { lastMediumPoll = now }
 
         var snapshots: [SourceMode: SourceSnapshot] = [:]
-        for source in ToolOrder.popular where installed.contains(source) {
+        for descriptor in SourceRegistry.orderedDescriptors where installed.contains(descriptor.source) {
+            let source = descriptor.source
             guard let reader = readers[source] else { continue }
-            switch source {
-            case .codex:
+            switch descriptor.pollCadence {
+            case .fast1s:
                 reader.poll(forceScan: forceScan, now: now)
-            case .antigravity, .cursor:
-                reader.poll(forceScan: forceScan, now: now)
-            case .opencode:
-                if openCodeDue { reader.poll(forceScan: forceScan, now: now) }
-            case .claude:
-                if slowDue || (openCodeDue && reader.snapshot(now: now).inFlightStart != nil) {
+            case .medium2s:
+                if mediumDue { reader.poll(forceScan: forceScan, now: now) }
+            case .slow5sOrActive:
+                if slowDue || (mediumDue && reader.snapshot(now: now).inFlightStart != nil) {
                     reader.poll(forceScan: forceScan, now: now)
                 }
-            case .hermes:
-                if openCodeDue { reader.poll(forceScan: forceScan, now: now) }
-            case .auto:
-                break
             }
             snapshots[source] = reader.snapshot(now: now)
         }
@@ -411,8 +400,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let oldVisible = toolOrder
         latestSnapshot = snapshot
         installedSources = snapshot.installedSources
-        if isMenuOpen && !isReordering && oldVisible != toolOrder, let menu = statusItem?.menu {
-            rebuildMenu(menu)
+        if isMenuOpen && !isReordering && oldVisible != toolOrder, let menu = activeMenu ?? statusItem?.menu {
+            syncOpenMenuForVisibleToolsChange(in: menu)
         }
         updateTitle(now: Date())
         if isMenuOpen && !isReordering {
@@ -465,7 +454,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private static func activeTooltipLine(source: SourceMode, speed: Double?, elapsed: Double) -> String {
-        if source == .antigravity, let valid = StatusDisplay.validSpeed(speed) {
+        if SourceRegistry.descriptor(for: source)?.usesRecordedLiveCaption == true,
+           let valid = StatusDisplay.validSpeed(speed) {
             return L10n.text("%@: latest recorded model call, %@ tok/s", source.label, Fmt.tps(valid))
         } else if let valid = StatusDisplay.validSpeed(speed) {
             return L10n.text("%@: %@ tok/s this turn (%d s elapsed)", source.label, Fmt.tps(valid), Int(elapsed))
@@ -557,6 +547,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         isMenuOpen = true
+        activeMenu = menu
         rebuildMenu(menu)
         scheduleRefresh()
         refreshTodayUsage(force: true)
@@ -564,7 +555,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuDidClose(_ menu: NSMenu) {
         isMenuOpen = false
+        if activeMenu === menu {
+            activeMenu = nil
+        }
         speedPanel?.clearHover()
+    }
+
+    private func syncOpenMenuForVisibleToolsChange(in menu: NSMenu) {
+        let hasEmptyNotice = menu.items.contains {
+            $0.title == L10n.text("No tools installed") || $0.title == L10n.text("All tools hidden")
+        }
+        if !toolOrder.isEmpty,
+           !hasEmptyNotice,
+           let pItem = panelMenuItem,
+           menu.items.contains(pItem) {
+            let panel = SpeedPanelView(sources: toolOrder, layout: panelLayout)
+            panel.onHeightChange = { [weak menu, weak pItem] in
+                guard let menu, let pItem else { return }
+                menu.itemChanged(pItem)
+            }
+            pItem.view = panel
+            speedPanel = panel
+            configureReordering(in: menu)
+            renderPanel(panel)
+            menu.itemChanged(pItem)
+            return
+        }
+        rebuildMenu(menu)
     }
 
     func rebuildMenu(_ menu: NSMenu) {
@@ -578,6 +595,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         item.view = panel
         menu.addItem(item)
+        menu.itemChanged(item)
         speedPanel = panel
         panelMenuItem = item
         if toolOrder.isEmpty {
@@ -755,16 +773,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var hidden = hiddenSources
         if visible { hidden.remove(source) } else { hidden.insert(source) }
         hiddenSources = hidden
-        if isMenuOpen, let menu = statusItem?.menu {
-            rebuildMenu(menu)
+        if isMenuOpen, let menu = activeMenu ?? statusItem?.menu {
+            syncOpenMenuForVisibleToolsChange(in: menu)
         }
         settingsChanged()
     }
 
     func resetToolOrder() {
         defaults.removeObject(forKey: "toolOrder")
-        if isMenuOpen, let menu = statusItem?.menu {
-            rebuildMenu(menu)
+        if isMenuOpen, let menu = activeMenu ?? statusItem?.menu {
+            syncOpenMenuForVisibleToolsChange(in: menu)
         }
         settingsChanged()
     }
@@ -997,7 +1015,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         self.isReordering = active
                         guard !active, self.isMenuOpen else { return }
                         if panel.cards.map(\.source) != self.toolOrder {
-                            self.rebuildMenu(menu)
+                            self.syncOpenMenuForVisibleToolsChange(in: menu)
                         } else {
                             self.updateSpeedPanel()
                         }
@@ -1012,8 +1030,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     })
             } : nil
             var actions: [NSAccessibilityCustomAction] = []
-            let labels = panel.layout == .classic ? ("Move up", "Move down") : ("Move left", "Move right")
-            for (title, destination) in [(labels.0, index - 1), (labels.1, index + 1)] where cards.indices.contains(destination) {
+            var candidateMoves: [(title: String, destination: Int)]
+            if panel.layout == .classic {
+                candidateMoves = [("Move up", index - 1), ("Move down", index + 1)]
+            } else {
+                candidateMoves = [("Move left", index - 1), ("Move right", index + 1)]
+                let grid = panel.cardGrid
+                if grid.rows > 1 && grid.columns > 0 {
+                    let row = grid.row(of: index)
+                    if row > 0 {
+                        candidateMoves.append(("Move up", index - grid.columns))
+                    }
+                    if row + 1 < grid.rows {
+                        candidateMoves.append(("Move down", min(index + grid.columns, cards.count - 1)))
+                    }
+                }
+            }
+            for (title, destination) in candidateMoves where cards.indices.contains(destination) && destination != index {
                 actions.append(NSAccessibilityCustomAction(name: L10n.text(title), handler: { [weak self, weak menu, weak card] in
                     guard let self, let menu, let card, self.toolOrder == sources else { return false }
                     return self.moveTool(card.source, to: destination, in: menu)

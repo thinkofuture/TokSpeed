@@ -126,7 +126,16 @@ final class SummaryMenuView: NSView {
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
-        if layout == .classic { layoutClassicSubviews() }
+        if layout == .classic {
+            layoutClassicSubviews()
+        } else {
+            layoutChartSubviews()
+        }
+    }
+
+    private func layoutChartSubviews() {
+        icon.frame = NSRect(x: bounds.midX - 9, y: 29, width: 18, height: 18)
+        valueLabel.frame = NSRect(x: 2, y: 3, width: max(0, bounds.width - 4), height: 22)
     }
 
     private func layoutClassicSubviews() {
@@ -272,18 +281,100 @@ final class SummaryMenuView: NSView {
             layoutClassicSubviews()
         }
         let state = summary.active ? L10n.text("Active") : L10n.text("Idle")
-        let caption = source == .antigravity && summary.current != nil ? L10n.text("Recorded") : summary.caption(now: now)
+        let usesRecordedCaption = SourceRegistry.descriptor(for: source)?.usesRecordedLiveCaption == true
+        let caption = usesRecordedCaption && summary.current != nil ? L10n.text("Recorded") : summary.caption(now: now)
         setAccessibilityLabel(summary.value == "—"
             ? L10n.text("%@, %@, %@", summary.name, state, caption)
             : L10n.text("%@, %@, %@, %@ tokens per second", summary.name, state, caption, summary.value))
     }
 }
 
+struct CardGridLayout: Equatable {
+    static let maxColumns = 5
+    static let rowSpacing: CGFloat = 4
+
+    let count: Int
+    let width: CGFloat
+    let rowHeight: CGFloat
+    let xOffset: CGFloat
+    let rows: Int
+    let columns: Int
+    let slotWidth: CGFloat
+    let totalHeight: CGFloat
+
+    init(count: Int, width: CGFloat, rowHeight: CGFloat, xOffset: CGFloat) {
+        let clampedCount = max(0, count)
+        self.count = clampedCount
+        self.width = width
+        self.rowHeight = rowHeight
+        self.xOffset = xOffset
+        if clampedCount == 0 {
+            self.rows = 0
+            self.columns = 0
+            self.slotWidth = 0
+            self.totalHeight = rowHeight
+        } else if clampedCount <= Self.maxColumns {
+            self.rows = 1
+            self.columns = clampedCount
+            self.slotWidth = width / CGFloat(clampedCount)
+            self.totalHeight = rowHeight
+        } else {
+            let computedRows = (clampedCount + Self.maxColumns - 1) / Self.maxColumns
+            let computedColumns = (clampedCount + computedRows - 1) / computedRows
+            self.rows = computedRows
+            self.columns = computedColumns
+            self.slotWidth = width / CGFloat(computedColumns)
+            self.totalHeight = CGFloat(computedRows) * rowHeight + CGFloat(computedRows - 1) * Self.rowSpacing
+        }
+    }
+
+    func row(of index: Int) -> Int {
+        guard columns > 0, index >= 0 else { return 0 }
+        return index / columns
+    }
+
+    func column(of index: Int) -> Int {
+        guard columns > 0, index >= 0 else { return 0 }
+        return index % columns
+    }
+
+    func frame(at index: Int) -> NSRect {
+        guard columns > 0, index >= 0 else { return .zero }
+        let r = row(of: index)
+        let c = column(of: index)
+        let x = xOffset + CGFloat(c) * slotWidth
+        let y = CGFloat(rows - 1 - r) * (rowHeight + Self.rowSpacing)
+        return NSRect(x: x, y: y, width: slotWidth, height: rowHeight)
+    }
+}
+
 final class SpeedPanelView: NSView {
     static let legendHeight: CGFloat = 52
-    static let chartY = legendHeight + 8
-    static let height = chartY + PanelStyle.plotHeight + 28
+    static let chartSpacing: CGFloat = 8
+    static let readoutHeight: CGFloat = 28
+    static let chartY = legendHeight + chartSpacing
+    static let height = height(for: 1, layout: .chart)
 
+    static func cardGrid(for count: Int) -> CardGridLayout {
+        CardGridLayout(
+            count: count,
+            width: PanelStyle.plotWidth,
+            rowHeight: legendHeight,
+            xOffset: PanelStyle.inset
+        )
+    }
+
+    static func height(for count: Int, layout: PanelLayout) -> CGFloat {
+        switch layout {
+        case .classic:
+            return CGFloat(count) * legendHeight + 8
+        case .chart:
+            let grid = cardGrid(for: count)
+            return grid.totalHeight + chartSpacing + PanelStyle.plotHeight + readoutHeight
+        }
+    }
+
+    let cardGrid: CardGridLayout
     let chart: CallHistoryView
     let cards: [SummaryMenuView]
     let layout: PanelLayout
@@ -297,19 +388,20 @@ final class SpeedPanelView: NSView {
 
     init(sources: [SourceMode], layout: PanelLayout = .chart) {
         self.layout = layout
-        chart = CallHistoryView(frame: NSRect(x: PanelStyle.inset, y: Self.chartY,
+        let grid = Self.cardGrid(for: sources.count)
+        self.cardGrid = grid
+        let resolvedChartY = grid.totalHeight + Self.chartSpacing
+        chart = CallHistoryView(frame: NSRect(x: PanelStyle.inset, y: resolvedChartY,
             width: PanelStyle.plotWidth, height: PanelStyle.plotHeight))
-        let slotWidth = PanelStyle.plotWidth / CGFloat(max(1, sources.count))
         cards = sources.enumerated().map { index, source in
             let frame = layout == .classic
                 ? NSRect(x: PanelStyle.inset, y: CGFloat(sources.count - index - 1) * Self.legendHeight,
                     width: PanelStyle.plotWidth, height: Self.legendHeight)
-                : NSRect(x: PanelStyle.inset + CGFloat(index) * slotWidth,
-                    y: 0, width: slotWidth, height: Self.legendHeight)
+                : grid.frame(at: index)
             return SummaryMenuView(source: source, frame: frame, layout: layout)
         }
-        let height = layout == .classic ? CGFloat(sources.count) * Self.legendHeight + 8 : Self.height
-        super.init(frame: NSRect(x: 0, y: 0, width: PanelStyle.width, height: height))
+        let panelHeight = Self.height(for: sources.count, layout: layout)
+        super.init(frame: NSRect(x: 0, y: 0, width: PanelStyle.width, height: panelHeight))
         cards.forEach { card in
             card.onHoverChange = { [weak self] source, inside in
                 guard let self else { return }

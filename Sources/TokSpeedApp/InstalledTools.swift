@@ -1,12 +1,13 @@
 import AppKit
 
 enum InstalledTools {
-    private static let applications: [SourceMode: (names: [String], id: String)] = [
-        .codex: (["Codex"], "com.openai.codex"),
-        .opencode: (["OpenCode"], "ai.opencode.desktop"),
-        .claude: (["Claude"], "com.anthropic.claudefordesktop"),
-        .antigravity: (["Antigravity"], "com.google.antigravity"),
-        .cursor: (["Cursor"], "com.todesktop.230313mzl4w4u92")
+    private static let defaultHomeBinSubdirs = [
+        ".local/bin",
+        ".bun/bin",
+        ".npm-global/bin",
+        ".volta/bin",
+        ".asdf/shims",
+        ".local/share/mise/shims"
     ]
 
     static func detect(environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -18,7 +19,7 @@ enum InstalledTools {
         // without launching a shell, invoking agents, or treating old logs as installs.
         var directories = (environment["PATH"] ?? "").components(separatedBy: ":").filter { $0.hasPrefix("/") }
         directories += systemBinDirectories
-        directories += [".local/bin", ".opencode/bin", ".bun/bin", ".npm-global/bin", ".volta/bin", ".asdf/shims", ".local/share/mise/shims"].map {
+        directories += (defaultHomeBinSubdirs + SourceRegistry.extraBinSubdirs).map {
             (home as NSString).appendingPathComponent($0)
         }
         for root in [".nvm/versions/node", ".local/share/fnm/node-versions", "Library/Application Support/fnm/node-versions"] {
@@ -37,27 +38,36 @@ enum InstalledTools {
                   let path = Bundle(url: url)?.executableURL?.path else { return false }
             return executable(path)
         }
-        return Set(ToolOrder.popular.filter { source in
-            let command = source == .claude ? "claude" : source.rawValue
-            if Set(directories).contains(where: { executable(($0 as NSString).appendingPathComponent(command)) }) { return true }
-            if source == .antigravity {
-                if Set(directories).contains(where: { executable(($0 as NSString).appendingPathComponent("agy")) }) { return true }
-                let t3Home = environment["T3CODE_HOME"].flatMap { $0.isEmpty ? nil : $0 }
-                    ?? (home as NSString).appendingPathComponent(".t3")
-                let providersRoot = ((t3Home as NSString).expandingTildeInPath as NSString)
-                    .appendingPathComponent("userdata/providers/antigravity")
-                if let entries = try? fileManager.contentsOfDirectory(atPath: providersRoot),
-                   entries.contains(where: { executable("\(providersRoot)/\($0)/antigravity-acp/bin/agentapi") }) {
-                    return true
-                }
+        let directorySet = Set(directories)
+        let appRoots = applicationDirectories ?? ["/Applications", (home as NSString).appendingPathComponent("Applications")]
+        let context = InstallDetectionContext(
+            environment: environment,
+            home: home,
+            fileManager: fileManager,
+            executable: executable
+        )
+        return Set(SourceRegistry.orderedDescriptors.compactMap { descriptor in
+            let rule = descriptor.installRule
+            if rule.cliNames.contains(where: { command in
+                directorySet.contains(where: { executable(($0 as NSString).appendingPathComponent(command)) })
+            }) {
+                return descriptor.source
             }
-            guard let app = applications[source] else { return false }
-            if let url = applicationURL(app.id), installedApp(url) { return true }
-            return (applicationDirectories ?? ["/Applications", (home as NSString).appendingPathComponent("Applications")]).contains { root in
-                app.names.contains { name in
-                    installedApp(URL(fileURLWithPath: root).appendingPathComponent("\(name).app"))
-                }
+            if let customDetector = rule.customDetector, customDetector(context) {
+                return descriptor.source
             }
+            if let bundleID = rule.appBundleID, let url = applicationURL(bundleID), installedApp(url) {
+                return descriptor.source
+            }
+            if !rule.appNames.isEmpty {
+                let foundApp = appRoots.contains { root in
+                    rule.appNames.contains { name in
+                        installedApp(URL(fileURLWithPath: root).appendingPathComponent("\(name).app"))
+                    }
+                }
+                if foundApp { return descriptor.source }
+            }
+            return nil
         })
     }
 }

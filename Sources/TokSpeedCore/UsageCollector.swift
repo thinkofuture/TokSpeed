@@ -179,15 +179,7 @@ final class UsageCollector {
          speedBackfillers: [any SpeedBackfillSource]? = nil) {
         self.store = store
         self.interval = interval
-        // The two locally verifiable sources run first.
-        let resolvedCollectors = collectors ?? [
-            CodexUsageCollector(),
-            AntigravityUsageCollector(),
-            ClaudeUsageCollector(),
-            OpenCodeUsageCollector(),
-            HermesUsageCollector(),
-            CursorUsageCollector()
-        ]
+        let resolvedCollectors = collectors ?? SourceRegistry.makeDefaultUsageCollectors()
         // Mount default local speed backfillers when callers use the default
         // collector set (production). Callers that isolate usage collectors
         // (e.g. `collectors: []` in tests) stay isolated unless they pass
@@ -196,14 +188,7 @@ final class UsageCollector {
         if let speedBackfillers {
             resolvedBackfillers = speedBackfillers
         } else if collectors == nil {
-            resolvedBackfillers = [
-                CodexSpeedBackfiller(),
-                AntigravitySpeedBackfiller(),
-                ClaudeSpeedBackfiller(),
-                OpenCodeSpeedBackfiller(),
-                HermesSpeedBackfiller(),
-                CursorSpeedBackfiller()
-            ]
+            resolvedBackfillers = SourceRegistry.makeDefaultSpeedBackfillers()
         } else {
             resolvedBackfillers = []
         }

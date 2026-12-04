@@ -261,30 +261,61 @@ enum HistoryChartTooltipRenderer {
         let padY: CGFloat = 8
         let lineSpacing: CGFloat = 3
         let colGap: CGFloat = 14
+        let multiColumnGap: CGFloat = 16
         let dotSpace: CGFloat = 12
 
-        var contentWidth = ceil(titleStr.size().width)
+        var headerWidth = ceil(titleStr.size().width)
         if let subtitleStr {
-            contentWidth = max(contentWidth, ceil(subtitleStr.size().width))
+            headerWidth = max(headerWidth, ceil(subtitleStr.size().width))
         }
-        for row in prepared {
+        func rowWidth(_ row: (color: NSColor?, label: NSAttributedString, value: NSAttributedString)) -> CGFloat {
             let dotW: CGFloat = row.color == nil ? 0 : dotSpace
-            let rowW = dotW + ceil(row.label.size().width) + (row.value.length > 0 ? colGap + ceil(row.value.size().width) : 0)
-            contentWidth = max(contentWidth, rowW)
+            return dotW + ceil(row.label.size().width) + (row.value.length > 0 ? colGap + ceil(row.value.size().width) : 0)
+        }
+        func rowHeight(_ row: (color: NSColor?, label: NSAttributedString, value: NSAttributedString)) -> CGFloat {
+            ceil(max(row.label.size().height, row.value.size().height))
+        }
+
+        var headerHeight = ceil(titleStr.size().height)
+        if let subtitleStr {
+            headerHeight += 2 + ceil(subtitleStr.size().height)
+        }
+
+        let singleColLinesHeight: CGFloat = prepared.enumerated().reduce(CGFloat(0)) { partial, pair in
+            partial + (pair.offset > 0 ? lineSpacing : 0) + rowHeight(pair.element)
+        }
+        let singleColBoxHeight = headerHeight + (prepared.isEmpty ? 0 : 5 + singleColLinesHeight) + padY * 2
+        let useTwoColumns = prepared.count > 4 && singleColBoxHeight > bounds.height - 16 && bounds.width >= 320
+
+        let leftRows: [(color: NSColor?, label: NSAttributedString, value: NSAttributedString)]
+        let rightRows: [(color: NSColor?, label: NSAttributedString, value: NSAttributedString)]
+        let contentWidth: CGFloat
+        let linesHeight: CGFloat
+
+        if useTwoColumns {
+            let split = (prepared.count + 1) / 2
+            leftRows = Array(prepared.prefix(split))
+            rightRows = Array(prepared.dropFirst(split))
+            let leftW = leftRows.map(rowWidth).max() ?? 0
+            let rightW = rightRows.map(rowWidth).max() ?? 0
+            contentWidth = max(headerWidth, leftW + multiColumnGap + rightW)
+            var h: CGFloat = 0
+            for idx in 0..<leftRows.count {
+                if idx > 0 { h += lineSpacing }
+                let lh = rowHeight(leftRows[idx])
+                let rh = idx < rightRows.count ? rowHeight(rightRows[idx]) : 0
+                h += max(lh, rh)
+            }
+            linesHeight = h
+        } else {
+            leftRows = prepared
+            rightRows = []
+            contentWidth = max(headerWidth, prepared.map(rowWidth).max() ?? 0)
+            linesHeight = singleColLinesHeight
         }
 
         let boxWidth = min(max(132, contentWidth + padX * 2), max(132, bounds.width - 16))
-        var contentHeight = ceil(titleStr.size().height)
-        if let subtitleStr {
-            contentHeight += 2 + ceil(subtitleStr.size().height)
-        }
-        if !prepared.isEmpty {
-            contentHeight += 5
-            for (idx, row) in prepared.enumerated() {
-                if idx > 0 { contentHeight += lineSpacing }
-                contentHeight += ceil(max(row.label.size().height, row.value.size().height))
-            }
-        }
+        let contentHeight = headerHeight + (prepared.isEmpty ? 0 : 5 + linesHeight)
         let boxHeight = contentHeight + padY * 2
 
         var originX = anchor.x + 12
@@ -324,25 +355,50 @@ enum HistoryChartTooltipRenderer {
             subtitleStr.draw(in: NSRect(x: boxRect.minX + padX, y: cursorY, width: boxWidth - padX * 2, height: ceil(subSize.height)))
         }
 
+        func drawRow(_ row: (color: NSColor?, label: NSAttributedString, value: NSAttributedString),
+                     minX: CGFloat, maxX: CGFloat, y: CGFloat, rowH: CGFloat) {
+            var textX = minX
+            if let color = row.color {
+                let dotRect = NSRect(x: textX, y: y + (rowH - 6) / 2, width: 6, height: 6)
+                color.setFill()
+                NSBezierPath(ovalIn: dotRect).fill()
+                textX += dotSpace
+            }
+            let valW = ceil(row.value.size().width)
+            let labelMaxW = max(10, maxX - valW - (valW > 0 ? 8 : 0) - textX)
+            row.label.draw(with: NSRect(x: textX, y: y, width: labelMaxW, height: rowH),
+                           options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+            if valW > 0 {
+                row.value.draw(at: NSPoint(x: maxX - valW, y: y))
+            }
+        }
+
         if !prepared.isEmpty {
             cursorY -= 5
-            for (idx, row) in prepared.enumerated() {
-                if idx > 0 { cursorY -= lineSpacing }
-                let rowH = ceil(max(row.label.size().height, row.value.size().height))
-                cursorY -= rowH
-                var textX = boxRect.minX + padX
-                if let color = row.color {
-                    let dotRect = NSRect(x: textX, y: cursorY + (rowH - 6) / 2, width: 6, height: 6)
-                    color.setFill()
-                    NSBezierPath(ovalIn: dotRect).fill()
-                    textX += dotSpace
+            if useTwoColumns {
+                let innerWidth = boxWidth - padX * 2
+                let colWidth = max(40, (innerWidth - multiColumnGap) / 2)
+                let leftMinX = boxRect.minX + padX
+                let leftMaxX = leftMinX + colWidth
+                let rightMinX = leftMaxX + multiColumnGap
+                let rightMaxX = boxRect.maxX - padX
+                for idx in 0..<leftRows.count {
+                    if idx > 0 { cursorY -= lineSpacing }
+                    let lh = rowHeight(leftRows[idx])
+                    let rh = idx < rightRows.count ? rowHeight(rightRows[idx]) : 0
+                    let rowH = max(lh, rh)
+                    cursorY -= rowH
+                    drawRow(leftRows[idx], minX: leftMinX, maxX: leftMaxX, y: cursorY, rowH: rowH)
+                    if idx < rightRows.count {
+                        drawRow(rightRows[idx], minX: rightMinX, maxX: rightMaxX, y: cursorY, rowH: rowH)
+                    }
                 }
-                let valW = ceil(row.value.size().width)
-                let labelMaxW = max(10, boxRect.maxX - padX - valW - (valW > 0 ? 8 : 0) - textX)
-                row.label.draw(with: NSRect(x: textX, y: cursorY, width: labelMaxW, height: rowH),
-                               options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
-                if valW > 0 {
-                    row.value.draw(at: NSPoint(x: boxRect.maxX - padX - valW, y: cursorY))
+            } else {
+                for (idx, row) in prepared.enumerated() {
+                    if idx > 0 { cursorY -= lineSpacing }
+                    let rowH = rowHeight(row)
+                    cursorY -= rowH
+                    drawRow(row, minX: boxRect.minX + padX, maxX: boxRect.maxX - padX, y: cursorY, rowH: rowH)
                 }
             }
         }
@@ -370,6 +426,22 @@ final class UsageStackedBarChartView: NSView {
         let total: Int64
         let count: Int
         let segments: [Segment]
+    }
+
+    static let maxTooltipSegments = 10
+
+    static func tooltipLines(for slot: DaySlot, maxItems: Int = maxTooltipSegments) -> [HistoryChartTooltipRenderer.Line] {
+        slot.segments
+            .sorted { $0.total > $1.total }
+            .prefix(max(0, maxItems))
+            .map { seg in
+                HistoryChartTooltipRenderer.Line(
+                    color: seg.color,
+                    label: seg.label,
+                    value: Fmt.compact(seg.total),
+                    emphasized: false
+                )
+            }
     }
 
     private(set) var slots: [DaySlot] = []
@@ -710,17 +782,7 @@ final class UsageStackedBarChartView: NSView {
             } else {
                 subtitle = L10n.text("No data")
             }
-            let lines = slot.segments
-                .sorted { $0.total > $1.total }
-                .prefix(6)
-                .map { seg in
-                    HistoryChartTooltipRenderer.Line(
-                        color: seg.color,
-                        label: seg.label,
-                        value: Fmt.compact(seg.total),
-                        emphasized: false
-                    )
-                }
+            let lines = Self.tooltipLines(for: slot)
             HistoryChartTooltipRenderer.draw(title: title, subtitle: subtitle, lines: lines, anchor: anchor, in: bounds)
         }
     }
