@@ -58,7 +58,7 @@ struct SessionSummary: Equatable {
 }
 
 enum SourceMode: String, CaseIterable {
-    case auto, codex, opencode, claude, antigravity, hermes, cursor
+    case auto, codex, opencode, claude, antigravity, hermes, cursor, gemini, lmstudio
 
     static let allTools: [SourceMode] = ToolOrder.popular
 
