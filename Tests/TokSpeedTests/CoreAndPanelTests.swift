@@ -826,9 +826,15 @@ func testPanel(previewDirectory: String?) throws {
             (.gemini, false, nil, []),
             (.lmstudio, false, nil, [(54, 61), (47, 68), (39, 70), (29, 75), (19, 71), (10, 74)]),
             (.pi, false, nil, [(51, 49), (44, 54), (34, 58), (24, 60), (13, 62)]),
-            (.qwen, true, 88, [(57, 72), (48, 79), (40, 82), (30, 85), (20, 91), (11, 86), (4, 88)])
+            (.qwen, true, 88, [(57, 72), (48, 79), (40, 82), (30, 85), (20, 91), (11, 86), (4, 88)]),
+            (.cline, false, nil, []),
+            (.roocode, false, nil, []),
+            (.kilocode, false, nil, []),
+            (.copilot, false, nil, []),
+            (.goose, false, nil, [])
         ]
-        precondition(Set(examples.map(\.0)) == Set(ToolOrder.popular), "Preview examples must cover all 10 platforms")
+        precondition(Set(examples.map(\.0)) == Set(ToolOrder.popular),
+                     "Preview examples must cover all \(ToolOrder.popular.count) platforms")
         let sampleSummaries = Dictionary(uniqueKeysWithValues: examples.map { entry -> (SourceMode, SpeedSummary) in
             let (source, active, live, readings) = entry
             let history = readings.map { point($0.0 * 60, $0.1) }
@@ -1030,9 +1036,15 @@ func testPanel(previewDirectory: String?) throws {
         (5, .cursor, "claude-sonnet-4-5", 46_000, nil, 4_100, 0, nil),
         (5, .lmstudio, "qwen3-32b-mlx", 68_000, nil, 7_400, 0, nil),
         (6, .codex, "gpt-5.3-codex", 118_000, 72_000, 8_900, 2_100, "/Users/demo/dev/web-app"),
-        (6, .qwen, "qwen3-coder-plus", 94_000, 42_000, 8_400, 1_800, "/Users/demo/dev/api-server")
+        (6, .qwen, "qwen3-coder-plus", 94_000, 42_000, 8_400, 1_800, "/Users/demo/dev/api-server"),
+        (1, .cline, "claude-sonnet-4-5", 82_000, 148_000, 9_400, 0, "/Users/demo/dev/tokspeed"),
+        (2, .roocode, "claude-opus-4-6", 68_000, 112_000, 7_800, 0, "/Users/demo/dev/web-app"),
+        (3, .kilocode, "gemini-2.5-pro", 74_000, 96_000, 6_900, 0, "/Users/demo/dev/api-server"),
+        (4, .copilot, "claude-sonnet-4-5", 104_000, 58_000, 8_600, 0, "/Users/demo/dev/tokspeed"),
+        (5, .goose, "claude-sonnet-4-5", 92_000, 44_000, 7_200, 0, "/Users/demo/dev/api-server")
     ]
-    precondition(Set(usageFixtures.map(\.1)) == Set(ToolOrder.popular), "Usage preview fixtures must cover all 10 platforms")
+    precondition(Set(usageFixtures.map(\.1)) == Set(ToolOrder.popular),
+                 "History usage preview fixtures must cover all \(ToolOrder.popular.count) platforms")
     for (idx, item) in usageFixtures.enumerated() {
         let ts = calendar.date(byAdding: .day, value: -item.0, to: todayNoon)!.addingTimeInterval(Double(idx) * 180)
         previewUsage.append(UsageBucket(
@@ -1070,6 +1082,9 @@ func testPanel(previewDirectory: String?) throws {
         (6, .claude, "claude-opus-4-6", .stream, 90.2, 0.88),
         (6, .codex, "gpt-5.3-codex", .stream, 115.6, 0.59)
     ]
+    let usageOnlySources: Set<SourceMode> = [.gemini, .cline, .roocode, .kilocode, .copilot, .goose]
+    precondition(Set(speedFixtures.map(\.1)).isDisjoint(with: usageOnlySources),
+                 "Speed preview fixtures must never include usage-only platforms")
     for (idx, item) in speedFixtures.enumerated() {
         let ts = calendar.date(byAdding: .day, value: -item.0, to: todayNoon)!.addingTimeInterval(Double(idx) * 240)
         previewSpeed.append(SpeedHistorySample(

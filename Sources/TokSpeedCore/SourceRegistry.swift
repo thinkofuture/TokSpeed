@@ -43,6 +43,27 @@ struct InstallDetectionContext {
     let home: String
     let fileManager: FileManager
     let executable: (String) -> Bool
+    let applicationDirectories: [String]
+    let applicationURL: (String) -> URL?
+
+    init(
+        environment: [String: String],
+        home: String,
+        fileManager: FileManager = .default,
+        executable: @escaping (String) -> Bool,
+        applicationDirectories: [String]? = nil,
+        applicationURL: @escaping (String) -> URL? = { _ in nil }
+    ) {
+        self.environment = environment
+        self.home = home
+        self.fileManager = fileManager
+        self.executable = executable
+        self.applicationDirectories = applicationDirectories ?? [
+            "/Applications",
+            (home as NSString).appendingPathComponent("Applications")
+        ]
+        self.applicationURL = applicationURL
+    }
 }
 
 struct InstallDetectionRule {

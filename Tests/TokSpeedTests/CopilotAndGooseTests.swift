@@ -852,11 +852,240 @@ final class CopilotAndGooseTests: XCTestCase {
         XCTAssertTrue(detect { $0 == "com.electron.goose" ? elsewhere : nil }.contains(.goose))
 
         // Verify customDetector also detects com.block.goose bundle ID in ~/Applications.
-        _ = try writeAppBundle(
+        let userBlockApp = try writeAppBundle(
             at: "Applications/BlockGoose.app",
             execName: "Goose",
             bundleID: "com.block.goose"
         )
         XCTAssertTrue(detect().contains(.goose), "customDetector must detect com.block.goose desktop bundle")
+        try fm.removeItem(at: userBlockApp)
+        XCTAssertFalse(detect().contains(.goose))
+
+        // Verify customDetector scans injected system /Applications directories (outside home/Applications).
+        let systemAppsDir = root.appendingPathComponent("SystemApplications", isDirectory: true)
+        try fm.createDirectory(at: systemAppsDir, withIntermediateDirectories: true)
+        let systemBlockApp = try writeAppBundle(
+            at: "SystemApplications/BlockGoose.app",
+            execName: "Goose",
+            bundleID: "com.block.goose"
+        )
+        let systemDetected = InstalledTools.detect(
+            environment: ["PATH": ""],
+            home: root.path,
+            systemBinDirectories: [],
+            applicationDirectories: [systemAppsDir.path],
+            applicationURL: { _ in nil }
+        )
+        XCTAssertTrue(systemDetected.contains(.goose), "customDetector must inspect injected /Applications directories")
+
+        // Move com.block.goose outside Applications -> Launch Services lookup detects it cleanly.
+        let customBlockApp = root.appendingPathComponent("CustomApps/BlockGoose.app")
+        try fm.moveItem(at: systemBlockApp, to: customBlockApp)
+        XCTAssertFalse(detect().contains(.goose))
+        XCTAssertTrue(
+            detect { $0 == "com.block.goose" ? customBlockApp : nil }.contains(.goose),
+            "customDetector must detect com.block.goose via Launch Services lookup"
+        )
+
+        // Bundles located inside .Trash must never count as installed (via Launch Services or directory scan).
+        let trashedApp = try writeAppBundle(
+            at: ".Trash/BlockGoose.app",
+            execName: "Goose",
+            bundleID: "com.block.goose"
+        )
+        XCTAssertFalse(
+            detect { $0 == "com.block.goose" ? trashedApp : nil }.contains(.goose),
+            "Trashed com.block.goose app must be ignored"
+        )
+    }
+
+    // MARK: - 10. Anti-2x Regression: Copilot Shutdown->Usage Upgrade & Goose Delayed/Switched Model
+
+    func testCopilotShutdownUpgradeToAssistantUsageCleansStaleShutdownRowsAtomically() throws {
+        let root = try makeTempDir("TokSpeedCopilotUpgradeAnti2x")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let copilotRoot = root.appendingPathComponent(".copilot")
+        // Include SQL LIKE metacharacters (_ and %) in session ID to verify ESCAPE '\' isolation.
+        let targetSessionID = "sess_1%target"
+        let siblingSessionID = "sessX1Xtarget"
+
+        let targetDir = copilotRoot.appendingPathComponent("session-state/\(targetSessionID)")
+        let siblingDir = copilotRoot.appendingPathComponent("session-state/\(siblingSessionID)")
+        let targetEvents = targetDir.appendingPathComponent("events.jsonl")
+        let siblingEvents = siblingDir.appendingPathComponent("events.jsonl")
+
+        let initialTargetShutdown: [String: Any] = [
+            "id": "shut-1",
+            "type": "session.shutdown",
+            "timestamp": "2026-06-10T10:00:00Z",
+            "data": [
+                "modelMetrics": [
+                    "claude-sonnet-4.5": [
+                        "usage": ["inputTokens": 3000, "outputTokens": 500, "cacheReadTokens": 1000]
+                    ]
+                ]
+            ]
+        ]
+        try writeJSONLines([initialTargetShutdown], to: targetEvents)
+
+        let siblingShutdown: [String: Any] = [
+            "id": "shut-sib",
+            "type": "session.shutdown",
+            "timestamp": "2026-06-10T10:01:00Z",
+            "data": [
+                "modelMetrics": [
+                    "gpt-5": [
+                        "usage": ["inputTokens": 2000, "outputTokens": 300]
+                    ]
+                ]
+            ]
+        ]
+        try writeJSONLines([siblingShutdown], to: siblingEvents)
+
+        let store = HistoryStore(path: root.appendingPathComponent("history.sqlite").path)
+        let collector = CopilotUsageCollector(root: copilotRoot.path)
+        let now = Date()
+
+        // Pass 1: Both sessions ingest session.shutdown summaries.
+        let r1 = collector.collectWithReport(store: store, now: now)
+        XCTAssertEqual(r1.usagePhase, .ok)
+        XCTAssertEqual(r1.usageRecordsWritten, 2)
+        XCTAssertEqual(store.usageBuckets(query: UsageQuery(sources: [.copilot])).count, 2)
+
+        // Pass 2: Target session resumes and records per-call assistant.usage events.
+        // Its stale :shutdown: row must be deleted atomically in the same transaction,
+        // while siblingSessionID (which would match an unescaped LIKE) must remain intact!
+        let call1: [String: Any] = [
+            "id": "call-1",
+            "type": "assistant.usage",
+            "timestamp": "2026-06-10T09:58:00Z",
+            "data": [
+                "model": "claude-sonnet-4.5",
+                "inputTokens": 3000,
+                "outputTokens": 500,
+                "cacheReadTokens": 1000
+            ]
+        ]
+        let call2: [String: Any] = [
+            "id": "call-2",
+            "type": "assistant.usage",
+            "timestamp": "2026-06-10T10:20:00Z",
+            "data": [
+                "model": "claude-sonnet-4.5",
+                "inputTokens": 1200,
+                "outputTokens": 250
+            ]
+        ]
+        try writeJSONLines([initialTargetShutdown, call1, call2], to: targetEvents)
+
+        let r2 = collector.collectWithReport(store: store, now: now.addingTimeInterval(30))
+        XCTAssertEqual(r2.usagePhase, .ok)
+        XCTAssertEqual(r2.usageRecordsWritten, 2)
+
+        let buckets = store.usageBuckets(query: UsageQuery(sources: [.copilot]))
+        XCTAssertEqual(buckets.count, 3, "Target shutdown row must be replaced by 2 per-call rows, plus 1 untouched sibling shutdown row")
+        XCTAssertFalse(
+            buckets.contains { $0.scope.hasPrefix("copilot:\(targetSessionID):shutdown:") },
+            "Stale target :shutdown: rows must be cleaned when upgrading to assistant.usage"
+        )
+        XCTAssertEqual(
+            buckets.filter { $0.scope.hasPrefix("copilot:\(targetSessionID):usage:") }.count,
+            2
+        )
+        XCTAssertEqual(
+            buckets.filter { $0.scope.hasPrefix("copilot:\(siblingSessionID):shutdown:") }.count,
+            1,
+            "SQL LIKE wildcard escaping must protect sibling sessions from accidental deletion"
+        )
+
+        let summary = store.usageSummary(query: UsageQuery(sources: [.copilot]))
+        XCTAssertEqual(summary.input, 3000 + 1200 + 2000)
+        XCTAssertEqual(summary.output, 500 + 250 + 300)
+    }
+
+    func testGooseDelayedModelAndMidSessionModelSwitchDoNotDoubleCount() throws {
+        let root = try makeTempDir("TokSpeedGooseModelSwitchAnti2x")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sessionsDir = root.appendingPathComponent("sessions")
+        let dbURL = sessionsDir.appendingPathComponent("sessions.db")
+        let db = try openReadWriteSQLite(at: dbURL)
+        defer { sqlite3_close_v2(db) }
+
+        try execSQL(db, """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                working_dir TEXT,
+                model_config_json TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                accumulated_input_tokens INTEGER,
+                accumulated_output_tokens INTEGER
+            );
+            INSERT INTO sessions VALUES (
+                'g-switch',
+                '/Users/demo/dev/goose-switch',
+                NULL,
+                '2026-06-11 08:00:00',
+                '2026-06-11 08:01:00',
+                1000, 200
+            );
+            """)
+
+        let store = HistoryStore(path: root.appendingPathComponent("history.sqlite").path)
+        let collector = GooseUsageCollector(sessionsDirectory: sessionsDir.path)
+        let now = Date()
+
+        // Pass 1: initial row with NULL model_config_json -> model == ""
+        let r1 = collector.collectWithReport(store: store, now: now)
+        XCTAssertEqual(r1.usagePhase, .ok)
+        XCTAssertEqual(r1.usageRecordsWritten, 1)
+        var buckets = store.usageBuckets(query: UsageQuery(sources: [.goose]))
+        XCTAssertEqual(buckets.count, 1)
+        XCTAssertEqual(buckets[0].model, "")
+        XCTAssertEqual(buckets[0].input, 1000)
+        XCTAssertEqual(buckets[0].output, 200)
+
+        // Pass 2: real model_config_json appears later -> replaces model="" row without 2x counting.
+        try execSQL(db, """
+            UPDATE sessions
+            SET model_config_json = '{"model_name":"claude-sonnet-4-5"}',
+                accumulated_input_tokens = 3500,
+                accumulated_output_tokens = 700,
+                updated_at = '2026-06-11 08:05:00'
+            WHERE id = 'g-switch';
+            """)
+        let r2 = collector.collectWithReport(store: store, now: now.addingTimeInterval(30))
+        XCTAssertEqual(r2.usagePhase, .ok)
+        XCTAssertEqual(r2.usageRecordsWritten, 1)
+        buckets = store.usageBuckets(query: UsageQuery(sources: [.goose]))
+        XCTAssertEqual(buckets.count, 1, "Filling real model name must clean old empty-model summary row")
+        XCTAssertEqual(buckets[0].model, "claude-sonnet-4-5")
+        XCTAssertEqual(buckets[0].input, 3500)
+        XCTAssertEqual(buckets[0].output, 700)
+
+        // Pass 3: user switches model mid-session to gpt-5 -> replaces previous model row without 2x counting.
+        try execSQL(db, """
+            UPDATE sessions
+            SET model_config_json = '{"model_name":"gpt-5"}',
+                accumulated_input_tokens = 8200,
+                accumulated_output_tokens = 1650,
+                updated_at = '2026-06-11 08:15:00'
+            WHERE id = 'g-switch';
+            """)
+        let r3 = collector.collectWithReport(store: store, now: now.addingTimeInterval(60))
+        XCTAssertEqual(r3.usagePhase, .ok)
+        XCTAssertEqual(r3.usageRecordsWritten, 1)
+        buckets = store.usageBuckets(query: UsageQuery(sources: [.goose]))
+        XCTAssertEqual(buckets.count, 1, "Mid-session model switch must replace prior model summary row without 2x counting")
+        XCTAssertEqual(buckets[0].model, "gpt-5")
+        XCTAssertEqual(buckets[0].input, 8200)
+        XCTAssertEqual(buckets[0].output, 1650)
+
+        let summary = store.usageSummary(query: UsageQuery(sources: [.goose]))
+        XCTAssertEqual(summary.input, 8200)
+        XCTAssertEqual(summary.output, 1650)
     }
 }

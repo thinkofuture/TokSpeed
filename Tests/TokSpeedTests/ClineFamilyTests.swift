@@ -634,6 +634,39 @@ final class ClineFamilyTests: XCTestCase {
 
         try write(".trae/extensions/kilocode.kilo-code-4.3.1/package.json")
         XCTAssertEqual(detect(), [.cline, .roocode, .kilocode])
+
+        // Verify .positron/extensions and .trae-cn/extensions are also detected cleanly.
+        let positronRoot = try makeTempDir("TokSpeedClinePositronInstall")
+        defer { try? fm.removeItem(at: positronRoot) }
+        let positronPkg = positronRoot.appendingPathComponent(".positron/extensions/saoudrizwan.claude-dev-3.20.0/package.json")
+        try fm.createDirectory(at: positronPkg.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: positronPkg)
+        XCTAssertEqual(
+            InstalledTools.detect(
+                environment: ["PATH": ""],
+                home: positronRoot.path,
+                systemBinDirectories: [],
+                applicationDirectories: [positronRoot.appendingPathComponent("Applications").path],
+                applicationURL: { _ in nil }
+            ),
+            [.cline]
+        )
+
+        let traeCNRoot = try makeTempDir("TokSpeedClineTraeCNInstall")
+        defer { try? fm.removeItem(at: traeCNRoot) }
+        let traeCNPkg = traeCNRoot.appendingPathComponent(".trae-cn/extensions/rooveterinaryinc.roo-cline-3.21.0/package.json")
+        try fm.createDirectory(at: traeCNPkg.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: traeCNPkg)
+        XCTAssertEqual(
+            InstalledTools.detect(
+                environment: ["PATH": ""],
+                home: traeCNRoot.path,
+                systemBinDirectories: [],
+                applicationDirectories: [traeCNRoot.appendingPathComponent("Applications").path],
+                applicationURL: { _ in nil }
+            ),
+            [.roocode]
+        )
     }
 
     // MARK: - 7. Env Var Roots, Symlink Deduplication, Retry Upgrade & Oversized Conversation Fallback
@@ -733,5 +766,80 @@ final class ClineFamilyTests: XCTestCase {
         bucket = try XCTUnwrap(allBuckets.first)
         XCTAssertTrue(bucket.complete)
         XCTAssertEqual(bucket.output, 310)
+    }
+
+    // MARK: - 8. Anti-2x Delayed Model Metadata Backfill & UsageBucket.isValid Alignment
+
+    func testDelayedTaskMetadataModelBackfillDoesNotDoubleCountAndCacheOnlyRowIgnored() throws {
+        let root = try makeTempDir("TokSpeedClineDelayedModel")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let appSupport = root.appendingPathComponent("AppSupport", isDirectory: true)
+        let store = HistoryStore(path: root.appendingPathComponent("history.sqlite").path)
+        let task = taskDir(appSupport: appSupport, editorFolder: "Code", config: .cline, taskID: "delayed-meta-1")
+        let ts1: Int64 = 1_745_600_000_000
+        let ts2: Int64 = 1_745_600_005_000
+
+        // Pass 1: ui_messages.json lands before task_metadata.json exists.
+        // Also include a cache-only row (tokensIn == 0, tokensOut == 0, cacheReads > 0),
+        // which must be skipped to align with UsageBucket.isValid.
+        try writeJSON([
+            [
+                "ts": ts1,
+                "type": "say",
+                "say": "api_req_started",
+                "text": try jsonString([
+                    "tokensIn": 650,
+                    "tokensOut": 180,
+                    "cacheReads": 400,
+                    "cost": 0.009
+                ])
+            ],
+            [
+                "ts": ts2,
+                "type": "say",
+                "say": "api_req_started",
+                "text": try jsonString([
+                    "tokensIn": 0,
+                    "tokensOut": 0,
+                    "cacheReads": 900
+                ])
+            ]
+        ], to: task.appendingPathComponent("ui_messages.json"))
+
+        let reader = ClineFamilyReader(config: .cline, appSupportRoot: appSupport.path)
+        reader.poll(forceScan: true, now: Date())
+        XCTAssertEqual(reader.latestUsageCallCount, 1, "Cache-only row with 0 input & 0 output must not count as a valid call")
+
+        let collector = ClineFamilyUsageCollector(config: .cline, appSupportRoot: appSupport.path)
+        let r1 = collector.collectWithReport(store: store, now: Date())
+        XCTAssertEqual(r1.usagePhase, .ok)
+        XCTAssertEqual(r1.usageRecordsWritten, 1)
+
+        let pass1Buckets = store.usageBuckets(query: UsageQuery(sources: [.cline]))
+        XCTAssertEqual(pass1Buckets.count, 1)
+        XCTAssertEqual(pass1Buckets[0].model, "")
+        XCTAssertEqual(pass1Buckets[0].input, 650)
+        XCTAssertEqual(pass1Buckets[0].output, 180)
+
+        // Pass 2: task_metadata.json lands later with real model_id -> old model="" row must be replaced, never 2x counted.
+        try writeJSON([
+            "model_usage": [
+                ["ts": ts1, "model_id": "claude-sonnet-4-5"]
+            ]
+        ], to: task.appendingPathComponent("task_metadata.json"))
+
+        let r2 = collector.collectWithReport(store: store, now: Date().addingTimeInterval(5))
+        XCTAssertEqual(r2.usagePhase, .ok)
+        XCTAssertEqual(r2.usageRecordsWritten, 1)
+
+        let pass2Buckets = store.usageBuckets(query: UsageQuery(sources: [.cline]))
+        XCTAssertEqual(pass2Buckets.count, 1, "Delayed task_metadata.json model enrichment must replace empty-model row without 2x double counting")
+        XCTAssertEqual(pass2Buckets[0].model, "claude-sonnet-4-5")
+        XCTAssertEqual(pass2Buckets[0].input, 650)
+        XCTAssertEqual(pass2Buckets[0].output, 180)
+        let summary = store.usageSummary(query: UsageQuery(sources: [.cline]))
+        XCTAssertEqual(summary.input, 650)
+        XCTAssertEqual(summary.output, 180)
     }
 }

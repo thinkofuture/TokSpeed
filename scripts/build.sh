@@ -16,6 +16,9 @@ APP="$BUILD_DIR/TokSpeed.app"
 RESOURCES="$APP/Contents/Resources"
 HELPERS="$APP/Contents/Helpers"
 ICONSET="$BUILD_DIR/AppIcon.iconset"
+# Rebuild the .app bundle from scratch to prevent stale stapled CodeTickets or
+# removed resources from surviving incremental builds (preserves $BUILD_DIR/SwiftPM cache).
+rm -rf "$APP" "$ICONSET"
 mkdir -p "$APP/Contents/MacOS" "$HELPERS" "$RESOURCES/Logos" "$ICONSET"
 
 # Build all standard and Retina icon sizes from the checked-in source image.
