@@ -72,3 +72,10 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Pi and Qwen Code
+
+Files: `pi.svg`, `qwen.svg`
+Original minimalist monochrome geometric marks created for TokSpeed template icon rendering (using pure SVG `<path>` primitives compatible with `ProviderLogo.parsePath`).
+Brand names and marks remain the property of their respective owners.
+These icons identify supported tools only; no affiliation or endorsement is implied.

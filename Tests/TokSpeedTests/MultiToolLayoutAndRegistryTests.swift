@@ -57,7 +57,14 @@ final class MultiToolLayoutAndRegistryTests: XCTestCase {
     }
 
     func testDynamicSQLAccountingExpressionsFromRegistry() throws {
-        XCTAssertEqual(Set(SourceRegistry.separateCacheSourceRawValues), Set(["claude", "opencode", "antigravity"]))
+        let expectedSeparateCache = Set(
+            SourceRegistry.orderedDescriptors
+                .filter { $0.cacheAccounting == .separateFromInput }
+                .map(\.source.rawValue)
+        )
+        XCTAssertEqual(Set(SourceRegistry.separateCacheSourceRawValues), expectedSeparateCache)
+        XCTAssertTrue(Set(["claude", "opencode", "antigravity", "pi"]).isSubset(of: expectedSeparateCache))
+        XCTAssertFalse(expectedSeparateCache.contains("qwen"))
         XCTAssertEqual(Set(SourceRegistry.separateReasoningSourceRawValues), Set(["opencode", "antigravity"]))
 
         let cacheSQL = HistoryStore.cacheDenominatorExprSQL
@@ -181,7 +188,8 @@ final class MultiToolLayoutAndRegistryTests: XCTestCase {
         XCTAssertEqual(singleRowPanel.frame.height, SpeedPanelView.height, accuracy: 0.001)
         XCTAssertEqual(singleRowPanel.chart.frame.minY, SpeedPanelView.chartY, accuracy: 0.001)
 
-        let twoRowPanel = SpeedPanelView(sources: ToolOrder.popular, layout: .chart)
+        let sixTools = Array(ToolOrder.popular.prefix(6))
+        let twoRowPanel = SpeedPanelView(sources: sixTools, layout: .chart)
         let expectedTwoRowDelta = SpeedPanelView.legendHeight + CardGridLayout.rowSpacing
         XCTAssertEqual(twoRowPanel.frame.height, SpeedPanelView.height + expectedTwoRowDelta, accuracy: 0.001)
         XCTAssertEqual(twoRowPanel.chart.frame.minY, SpeedPanelView.chartY + expectedTwoRowDelta, accuracy: 0.001)
@@ -207,7 +215,7 @@ final class MultiToolLayoutAndRegistryTests: XCTestCase {
 
         let delegate = AppDelegate(
             defaults: defaults,
-            detectInstalledTools: { Set(ToolOrder.popular) },
+            detectInstalledTools: { Set(sixTools) },
             historyStore: store,
             usageCollector: collector
         )

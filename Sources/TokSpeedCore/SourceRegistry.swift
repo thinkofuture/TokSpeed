@@ -230,6 +230,46 @@ enum SourceRegistry {
             makeReader: { CursorReader() },
             makeUsageCollector: { CursorUsageCollector() },
             makeSpeedBackfiller: { CursorSpeedBackfiller() }
+        ),
+        SourceDescriptor(
+            source: .pi,
+            label: "Pi",
+            fallbackSymbol: "function",
+            logoName: "pi",
+            palette: SourceColorPalette(
+                dark: SourceRGB(red: 0.45, green: 0.82, blue: 0.40),
+                light: SourceRGB(red: 0.16, green: 0.56, blue: 0.14)
+            ),
+            pollCadence: .medium2s,
+            cacheAccounting: .separateFromInput,
+            reasoningAccounting: .includedInOutput,
+            usesRecordedLiveCaption: false,
+            installRule: InstallDetectionRule(
+                cliNames: ["pi"]
+            ),
+            makeReader: { PiReader() },
+            makeUsageCollector: { PiUsageCollector() },
+            makeSpeedBackfiller: { PiSpeedBackfiller() }
+        ),
+        SourceDescriptor(
+            source: .qwen,
+            label: "Qwen Code",
+            fallbackSymbol: "wand.and.stars",
+            logoName: "qwen",
+            palette: SourceColorPalette(
+                dark: SourceRGB(red: 0.88, green: 0.49, blue: 0.94),
+                light: SourceRGB(red: 0.66, green: 0.20, blue: 0.72)
+            ),
+            pollCadence: .medium2s,
+            cacheAccounting: .includedInInput,
+            reasoningAccounting: .includedInOutput,
+            usesRecordedLiveCaption: false,
+            installRule: InstallDetectionRule(
+                cliNames: ["qwen"]
+            ),
+            makeReader: { QwenReader() },
+            makeUsageCollector: { QwenUsageCollector() },
+            makeSpeedBackfiller: { QwenSpeedBackfiller() }
         )
     ]
 
