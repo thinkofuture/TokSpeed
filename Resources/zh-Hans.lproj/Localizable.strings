@@ -257,3 +257,7 @@
 "Copy Markdown Summary" = "复制 Markdown 摘要";
 "Redact project paths (repo name only)" = "脱敏项目路径（仅保留仓库名）";
 "Export failed" = "导出失败";
+
+/* M4.1 Copilot & Goose */
+"Copilot CLI logs only record cumulative session API duration, not per-call generation speed. Token usage is tracked in History." = "Copilot CLI 日志仅记录会话累计 API 耗时，不含单次生成速度，仅在历史记录中统计 Token 用量。";
+"Goose sessions record cumulative token usage only, without per-call response timing. Token usage is tracked in History." = "Goose 会话仅记录累计 Token 用量，不含单次响应耗时，仅在历史记录中统计 Token 用量。";

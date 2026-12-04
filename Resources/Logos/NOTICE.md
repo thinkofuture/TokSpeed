@@ -86,3 +86,10 @@ Files: `pi.svg`, `qwen.svg`
 Original minimalist monochrome geometric marks created for TokSpeed template icon rendering (using pure SVG `<path>` primitives compatible with `ProviderLogo.parsePath`).
 Brand names and marks remain the property of their respective owners.
 These icons identify supported tools only; no affiliation or endorsement is implied.
+
+## Copilot CLI and Goose
+
+Files: `copilot.svg`, `goose.svg`
+Original minimalist monochrome geometric template marks authored for TokSpeed (`viewBox="0 0 100 100"`, single-path `fill="white"` with `fill-rule="evenodd"`, compatible with `ProviderLogo.parsePath`).
+Brand names and marks remain the property of their respective owners (GitHub, Inc. for GitHub Copilot CLI; Block, Inc. for Goose).
+These icons identify supported tools only; no affiliation, endorsement, or trademark rights are implied.
