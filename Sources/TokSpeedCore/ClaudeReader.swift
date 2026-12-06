@@ -37,10 +37,16 @@ final class ClaudeReader: SpeedSourceReader {
         var samples: [Sample] { entries.map(\.sample) }
         var sampleIDs: [String] { entries.map(\.id) }
         var turnStarted = false
+        var turnStart: Date?
         var turnOutput: Int64 = 0
         var turnGenSeconds = 0.0
+        var firstEventAt: Date?
         var lastEventAt = Date.distantPast
+        var awaitingToolResult = false
+        var lastToolUseAt: Date?
 
+        private static let requestTimeoutSeconds: TimeInterval = 5 * 60
+        private static let toolGraceSeconds: TimeInterval = 120
         private let tailBytes: UInt64 = 8 * 1024 * 1024
         private let fullReadLimit: UInt64 = 16 * 1024 * 1024
         private let headerBytes = 64 * 1024
@@ -107,11 +113,38 @@ final class ClaudeReader: SpeedSourceReader {
             !customTitle.isEmpty ? customTitle : (!agentName.isEmpty ? agentName : firstUser)
         }
 
-        func inFlightStart(at now: Date) -> Date? {
-            activeRequests.values.filter {
+        func activityState(at now: Date) -> SessionActivityState {
+            let hasInFlightRequest = activeRequests.values.contains {
                 let age = now.timeIntervalSince($0)
-                return age >= -2 && age < 900
+                return age >= -2 && age < Self.requestTimeoutSeconds
+            }
+            if hasInFlightRequest { return .generating }
+            if awaitingToolResult, let toolAt = lastToolUseAt {
+                let age = now.timeIntervalSince(toolAt)
+                if age >= -2 && age < Self.toolGraceSeconds {
+                    return .runningTool
+                }
+            }
+            return .idle
+        }
+
+        func inFlightStart(at now: Date) -> Date? {
+            let generatingStart = activeRequests.values.filter {
+                let age = now.timeIntervalSince($0)
+                return age >= -2 && age < Self.requestTimeoutSeconds
             }.max()
+            if let generatingStart { return generatingStart }
+            if awaitingToolResult, let toolAt = lastToolUseAt {
+                let age = now.timeIntervalSince(toolAt)
+                if age >= -2 && age < Self.toolGraceSeconds {
+                    return turnStart ?? toolAt
+                }
+            }
+            return nil
+        }
+
+        var sessionStartedAt: Date? {
+            turnStart ?? firstEventAt ?? entries.first?.sample.startedAt
         }
 
         func liveTPS(at now: Date) -> Double? {
@@ -167,9 +200,13 @@ final class ClaudeReader: SpeedSourceReader {
             seenOrder.removeAll()
             entries.removeAll()
             turnStarted = false
+            turnStart = nil
             turnOutput = 0
             turnGenSeconds = 0
+            firstEventAt = nil
             lastEventAt = .distantPast
+            awaitingToolResult = false
+            lastToolUseAt = nil
         }
 
         private func readHeaderMetadata(handle: FileHandle, limit: Int) {
@@ -269,6 +306,7 @@ final class ClaudeReader: SpeedSourceReader {
             }
             guard let text = row["timestamp"] as? String,
                   let ts = ISO8601DateParser.parse(text) else { return nil }
+            if firstEventAt == nil { firstEventAt = ts }
             if ts > lastEventAt { lastEventAt = ts }
             if row["isSidechain"] as? Bool == true { return nil }
 
@@ -278,6 +316,7 @@ final class ClaudeReader: SpeedSourceReader {
                 } else {
                     activeRequests.removeAll()
                 }
+                awaitingToolResult = false
                 return nil
             }
 
@@ -287,7 +326,9 @@ final class ClaudeReader: SpeedSourceReader {
                 let content = message["content"]
                 let blocks = content as? [[String: Any]]
                 let toolResult = blocks?.contains { ($0["type"] as? String) == "tool_result" } ?? false
-                if !toolResult && (content is String || blocks != nil), row["isMeta"] as? Bool != true {
+                if toolResult {
+                    if awaitingToolResult { lastToolUseAt = ts }
+                } else if (content is String || blocks != nil), row["isMeta"] as? Bool != true {
                     if firstUser.isEmpty {
                         if let text = content as? String {
                             firstUser = text
@@ -297,29 +338,44 @@ final class ClaudeReader: SpeedSourceReader {
                         }
                     }
                     turnStarted = true
+                    turnStart = ts
                     turnOutput = 0
                     turnGenSeconds = 0
                     activeRequests.removeAll()
+                    awaitingToolResult = false
+                    lastToolUseAt = nil
                 }
             case "system":
                 if let subtype = row["subtype"] as? String,
                    ["turn_duration", "api_error", "stop_hook_summary"].contains(subtype) {
                     activeRequests.removeAll()
+                    awaitingToolResult = false
+                    lastToolUseAt = nil
                 }
             case "api-request":
                 if let request = row["id"] as? String {
                     recordStart(request, at: ts)
+                    awaitingToolResult = false
                 }
             case "assistant":
                 let ref = row["requestRef"] as? String
                 if row["error"] != nil {
                     if let ref { activeRequests.removeValue(forKey: ref) }
+                    awaitingToolResult = false
                     return nil
                 }
                 guard let message = row["message"] as? [String: Any],
                       let messageID = message["id"] as? String else { return nil }
-                if let ref, message["stop_reason"] != nil {
+                let stopReason = message["stop_reason"] as? String
+                if let ref, stopReason != nil {
                     activeRequests.removeValue(forKey: ref)
+                }
+                if stopReason == "tool_use" {
+                    awaitingToolResult = true
+                    lastToolUseAt = ts
+                } else if stopReason != nil {
+                    awaitingToolResult = false
+                    lastToolUseAt = nil
                 }
                 guard !seen.contains(messageID),
                       let ref, let start = starts[ref],
@@ -399,7 +455,8 @@ final class ClaudeReader: SpeedSourceReader {
             clear()
             return
         }
-        let cutoff = now.addingTimeInterval(-SpeedSummary.multiSessionWindow)
+        let historyCutoff = now.addingTimeInterval(-SpeedSummary.aggregationHistoryWindow)
+        let sessionCutoff = now.addingTimeInterval(-SpeedSummary.multiSessionWindow)
         var newest: (path: String, date: Date, stamp: String, inode: UInt64, size: UInt64)?
         var recent: [(path: String, date: Date, stamp: String, inode: UInt64, size: UInt64)] = []
         while let rel = enumerator.nextObject() as? String {
@@ -415,10 +472,10 @@ final class ClaudeReader: SpeedSourceReader {
             let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
             let stamp = "\(inode):\(size):\(date.timeIntervalSince1970)"
             if newest == nil || date > newest!.date { newest = (file, date, stamp, inode, size) }
-            if date >= cutoff { recent.append((file, date, stamp, inode, size)) }
+            if date >= historyCutoff { recent.append((file, date, stamp, inode, size)) }
         }
         recent.sort { $0.date > $1.date }
-        var candidates = Array(recent.prefix(8))
+        var candidates = Array(recent.prefix(24))
         if let newest, !candidates.contains(where: { $0.path == newest.path }) {
             candidates.insert(newest, at: 0)
         }
@@ -454,12 +511,13 @@ final class ClaudeReader: SpeedSourceReader {
         sessions = parsed.compactMap { entry -> SessionSummary? in
             let sid = entry.sessionID.isEmpty ? ((entry.path as NSString).lastPathComponent as NSString).deletingPathExtension : entry.sessionID
             guard seen.insert(sid).inserted else { return nil }
+            let state = entry.activityState(at: now)
             let activeStart = entry.inFlightStart(at: now)
-            let isActive = activeStart != nil
+            let isActive = state.isRunning
             let lastSample = entry.entries.last?.sample
             let activityAt = max(isActive ? max(activeStart ?? .distantPast, entry.lastEventAt) : .distantPast,
                                  lastSample?.completedAt ?? .distantPast)
-            guard isActive || (lastSample != nil && activityAt >= cutoff) else { return nil }
+            guard isActive || (lastSample != nil && activityAt >= sessionCutoff) else { return nil }
             return SessionSummary(
                 id: sid,
                 title: SessionSummary.cleanTitle(entry.title, fallback: sid),
@@ -467,7 +525,9 @@ final class ClaudeReader: SpeedSourceReader {
                 live: entry.liveTPS(at: now),
                 last: lastSample?.effectiveTPS,
                 activityAt: activityAt,
-                inFlightStart: activeStart
+                inFlightStart: activeStart,
+                state: state,
+                startedAt: entry.sessionStartedAt
             )
         }
     }
@@ -512,14 +572,41 @@ final class ClaudeReader: SpeedSourceReader {
             inFlightStart: inFlightStart,
             liveSpeed: live,
             hasData: !samples.isEmpty || active,
-            diagnostic: SourceDiagnostic(source: source, path: diagPath, status: status, sampleCount: samples.count)
+            diagnostic: SourceDiagnostic(source: source, path: diagPath, status: status, sampleCount: samples.count),
+            callIntervals: collectCallIntervals()
         )
     }
 
-    func completedSpeedSamples(now: Date = Date()) -> [SpeedHistorySample] {
-        zip(samples, sampleIDs).compactMap { sample, id in
-            SessionFileState.historySample(sample: sample, id: id)
+    private func collectCallIntervals() -> [CallInterval] {
+        var seen = Set<String>()
+        var result: [CallInterval] = []
+        for state in fileStates.values {
+            let sid = state.sessionID.isEmpty ? ((state.path as NSString).lastPathComponent as NSString).deletingPathExtension : state.sessionID
+            for entry in state.entries {
+                guard seen.insert(entry.id).inserted else { continue }
+                let interval = CallInterval(
+                    sessionID: sid,
+                    startedAt: entry.sample.startedAt,
+                    completedAt: entry.sample.completedAt,
+                    output: entry.sample.output
+                )
+                if interval.isValid { result.append(interval) }
+            }
         }
+        return result
+    }
+
+    func completedSpeedSamples(now: Date = Date()) -> [SpeedHistorySample] {
+        var seen = Set<String>()
+        var result: [SpeedHistorySample] = []
+        for state in fileStates.values {
+            for entry in state.entries {
+                guard seen.insert(entry.id).inserted,
+                      let history = SessionFileState.historySample(sample: entry.sample, id: entry.id) else { continue }
+                result.append(history)
+            }
+        }
+        return result
     }
 
     func onceLines(now: Date = Date()) -> [String] {

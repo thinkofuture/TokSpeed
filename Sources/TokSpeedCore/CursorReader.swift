@@ -11,7 +11,7 @@ final class CursorReader: SpeedSourceReader {
 
     private(set) var samples: [Sample] = []
     private(set) var sampleIDs: [String] = []
-    private var entries: [(sample: Sample, id: String)] = []
+    private var entries: [(sample: Sample, id: String, conversation: String)] = []
     private(set) var sessionID = ""
     private(set) var readable = false
     private(set) var inFlightStart: Date?
@@ -128,7 +128,7 @@ final class CursorReader: SpeedSourceReader {
     private var remainder = Data()
     private let maxLineBytes = 1024 * 1024
     private let maxSamples = 200
-    private let pendingLifetime: TimeInterval = 60 * 60
+    private let pendingLifetime: TimeInterval = 15 * 60
 
     static func logPath(environment: [String: String] = ProcessInfo.processInfo.environment,
                         home: String = NSHomeDirectory()) -> String {
@@ -230,7 +230,7 @@ final class CursorReader: SpeedSourceReader {
 
     private func ingest(_ line: Data) {
         guard let produced = parser.ingest(line) else { return }
-        entries.append((produced.sample, produced.id))
+        entries.append((produced.sample, produced.id, produced.conversation))
         entries.sort { $0.sample.completedAt < $1.sample.completedAt }
         if entries.count > maxSamples {
             entries.removeFirst(entries.count - maxSamples)
@@ -271,7 +271,9 @@ final class CursorReader: SpeedSourceReader {
                 live: nil,
                 last: lastSample?.effectiveTPS,
                 activityAt: activityAt,
-                inFlightStart: activePending?.start
+                inFlightStart: activePending?.start,
+                state: isActive ? .generating : .idle,
+                startedAt: activePending?.start ?? lastSample?.startedAt
             )
         }
     }
@@ -391,7 +393,16 @@ final class CursorReader: SpeedSourceReader {
             inFlightStart: inFlightStart,
             liveSpeed: nil,
             hasData: !samples.isEmpty || active,
-            diagnostic: SourceDiagnostic(source: source, path: path, status: status, sampleCount: samples.count)
+            diagnostic: SourceDiagnostic(source: source, path: path, status: status, sampleCount: samples.count),
+            callIntervals: entries.compactMap { entry in
+                let interval = CallInterval(
+                    sessionID: entry.conversation,
+                    startedAt: entry.sample.startedAt,
+                    completedAt: entry.sample.completedAt,
+                    output: entry.sample.output
+                )
+                return interval.isValid ? interval : nil
+            }
         )
     }
 

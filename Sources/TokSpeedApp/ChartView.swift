@@ -20,6 +20,13 @@ enum PanelStyle {
     private static let activeColor = ink(alpha: 1)
     private static let idleColor = ink(alpha: 0.52)
 
+    static let runningToolColor: NSColor = NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0.96, green: 0.62, blue: 0.04, alpha: 1)
+            : NSColor(srgbRed: 0.85, green: 0.47, blue: 0.02, alpha: 1)
+    }
+
     static func color(active: Bool) -> NSColor { active ? activeColor : idleColor }
 
     static func traceColor(for source: SourceMode) -> NSColor {
@@ -301,14 +308,15 @@ final class CallHistoryView: NSView {
 
     static func withoutIsolatedSpikes(_ samples: [CallHistoryPoint]) -> [CallHistoryPoint] {
         // Require nearby observations on both sides. Keep unconfirmed endpoints,
-        // ordinary variation, and consecutive high readings rather than cap TPS.
+        // ordinary variation, legitimate multi-session concurrency surges, and consecutive high readings.
         samples.enumerated().compactMap { index, sample in
             guard index > 0 && index < samples.count - 1 else { return sample }
             let previous = samples[index - 1], next = samples[index + 1]
             let before = sample.completedAt.timeIntervalSince(previous.completedAt)
             let after = next.completedAt.timeIntervalSince(sample.completedAt)
+            let normalizedSpeed = sample.speed / Double(max(1, sample.concurrency))
             guard before > 0 && before <= maximumGap && after > 0 && after <= maximumGap,
-                  sample.speed / 4 >= max(previous.speed, next.speed) else { return sample }
+                  normalizedSpeed / 4 >= max(previous.speed, next.speed) else { return sample }
             return nil
         }
     }

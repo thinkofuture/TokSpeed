@@ -38,13 +38,23 @@ final class OpenCodeReader: SpeedSourceReader {
         let turnOutput: Int64
         let turnGenSeconds: Double
 
+        private static let requestTimeoutSeconds: TimeInterval = 5 * 60
+
         func activeStart(at now: Date) -> Date? {
             guard let start = rawInFlightStart else { return nil }
             let age = now.timeIntervalSince(start)
-            guard age >= -2 && age < 900,
+            guard age >= -2 && age < Self.requestTimeoutSeconds,
                   start >= lastUserBoundary,
                   !samples.contains(where: { $0.createdAt > start }) else { return nil }
             return start
+        }
+
+        func activityState(at now: Date) -> SessionActivityState {
+            activeStart(at: now) != nil ? .generating : .idle
+        }
+
+        var sessionStartedAt: Date? {
+            turnStart ?? rawInFlightStart ?? samples.first?.createdAt
         }
 
         func liveTPS(at now: Date) -> Double? {
@@ -64,6 +74,7 @@ final class OpenCodeReader: SpeedSourceReader {
     private(set) var turnOutput: Int64 = 0
     private(set) var turnGenSeconds: Double = 0
     private(set) var sessions: [SessionSummary] = []
+    private var loadedSessions: [LoadedSession] = []
     private var isV2 = false
 
     /// This turn uses the same per-call durations as history, without gaps between calls.
@@ -97,6 +108,7 @@ final class OpenCodeReader: SpeedSourceReader {
             clear()
             return
         }
+        loadedSessions = loaded
 
         let primary = loaded.filter { $0.activeStart(at: now) != nil }.max(by: { $0.candidate.updated < $1.candidate.updated })
             ?? loaded.max(by: { $0.candidate.updated < $1.candidate.updated })!
@@ -111,8 +123,9 @@ final class OpenCodeReader: SpeedSourceReader {
 
         let cutoff = now.addingTimeInterval(-SpeedSummary.multiSessionWindow)
         sessions = loaded.compactMap { entry -> SessionSummary? in
+            let state = entry.activityState(at: now)
             let activeStart = entry.activeStart(at: now)
-            let isActive = activeStart != nil
+            let isActive = state.isRunning
             let lastCompleted = entry.samples.last?.completedAt
             let updatedAt = Date(timeIntervalSince1970: Double(entry.candidate.updated) / 1000)
             let activityAt = max(isActive ? max(activeStart ?? .distantPast, updatedAt) : .distantPast,
@@ -127,7 +140,9 @@ final class OpenCodeReader: SpeedSourceReader {
                 live: entry.liveTPS(at: now),
                 last: entry.samples.last?.effectiveTPS,
                 activityAt: activityAt,
-                inFlightStart: activeStart
+                inFlightStart: activeStart,
+                state: state,
+                startedAt: entry.sessionStartedAt
             )
         }
     }
@@ -141,6 +156,7 @@ final class OpenCodeReader: SpeedSourceReader {
         turnOutput = 0
         turnGenSeconds = 0
         sessions = []
+        loadedSessions = []
     }
 
     private func loadAllSessions(path: String, now: Date) -> [LoadedSession]? {
@@ -230,9 +246,9 @@ final class OpenCodeReader: SpeedSourceReader {
         var seen = Set<String>()
         let unique = all.filter { seen.insert($0.id).inserted }
         guard let newest = unique.first else { return [] }
-        let cutoffMs = Int64((now.timeIntervalSince1970 - SpeedSummary.multiSessionWindow) * 1000)
+        let cutoffMs = Int64((now.timeIntervalSince1970 - SpeedSummary.aggregationHistoryWindow) * 1000)
         var selected: [SessionCandidate] = [newest]
-        for candidate in unique.dropFirst() where candidate.updated >= cutoffMs && selected.count < SpeedSummary.maxVisibleSessions {
+        for candidate in unique.dropFirst() where candidate.updated >= cutoffMs && selected.count < 8 {
             selected.append(candidate)
         }
         return selected
@@ -484,12 +500,46 @@ final class OpenCodeReader: SpeedSourceReader {
             inFlightStart: inFlightStart,
             liveSpeed: liveTPS(),
             hasData: !samples.isEmpty || inFlightStart != nil,
-            diagnostic: SourceDiagnostic(source: source, path: databasePath, status: status, sampleCount: samples.count)
+            diagnostic: SourceDiagnostic(source: source, path: databasePath, status: status, sampleCount: samples.count),
+            callIntervals: collectCallIntervals()
         )
     }
 
+    private func collectCallIntervals() -> [CallInterval] {
+        var seen = Set<String>()
+        var result: [CallInterval] = []
+        for session in loadedSessions {
+            for sample in session.samples {
+                guard seen.insert(sample.messageID).inserted else { continue }
+                let span = max(sample.elapsed, sample.measurementSeconds)
+                guard span > 0 else { continue }
+                let start = sample.createdAt < sample.completedAt
+                    ? sample.createdAt
+                    : sample.completedAt.addingTimeInterval(-span)
+                let interval = CallInterval(
+                    sessionID: session.candidate.id,
+                    startedAt: start,
+                    completedAt: sample.completedAt,
+                    output: sample.output,
+                    rate: sample.effectiveTPS
+                )
+                if interval.isValid { result.append(interval) }
+            }
+        }
+        return result
+    }
+
     func completedSpeedSamples(now: Date = Date()) -> [SpeedHistorySample] {
-        samples.compactMap(Self.historySample(from:))
+        var seen = Set<String>()
+        var result: [SpeedHistorySample] = []
+        for session in loadedSessions {
+            for sample in session.samples {
+                guard seen.insert(sample.messageID).inserted,
+                      let history = Self.historySample(from: sample) else { continue }
+                result.append(history)
+            }
+        }
+        return result
     }
 
     func onceLines(now: Date = Date()) -> [String] { onceLines }

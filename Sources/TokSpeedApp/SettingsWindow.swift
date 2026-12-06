@@ -18,6 +18,7 @@ struct SettingsState: Equatable {
     var source: SourceMode
     var display: StatusDisplay
     var layout: PanelLayout = .chart
+    var aggregationMode: SpeedAggregationMode = .aggregate
     var launchAtLogin: Bool = false
     var launchAtLoginAvailable: Bool = false
     var cursorInstalled: Bool = false
@@ -37,6 +38,7 @@ struct SettingsState: Equatable {
          source: SourceMode,
          display: StatusDisplay,
          layout: PanelLayout = .chart,
+         aggregationMode: SpeedAggregationMode = .aggregate,
          launchAtLogin: Bool = false,
          launchAtLoginAvailable: Bool = false,
          cursorInstalled: Bool = false,
@@ -55,6 +57,7 @@ struct SettingsState: Equatable {
         self.source = source
         self.display = display
         self.layout = layout
+        self.aggregationMode = aggregationMode
         self.launchAtLogin = launchAtLogin
         self.launchAtLoginAvailable = launchAtLoginAvailable
         self.cursorInstalled = cursorInstalled
@@ -74,6 +77,7 @@ final class SettingsWindowController: NSWindowController {
     let sourcePopup = NSPopUpButton()
     let displayPopup = NSPopUpButton()
     let layoutPopup = NSPopUpButton()
+    let aggregationPopup = NSPopUpButton()
     let launchAtLoginCheckbox = NSButton(checkboxWithTitle: L10n.text("Launch at login"), target: nil, action: nil)
     let idleTodayTokensCheckbox = NSButton(checkboxWithTitle: L10n.text("Show today’s tokens when idle"), target: nil, action: nil)
     let concurrentActiveCheckbox = NSButton(checkboxWithTitle: L10n.text("Show indicator for multiple active tools"), target: nil, action: nil)
@@ -105,6 +109,7 @@ final class SettingsWindowController: NSWindowController {
     var onSource: ((SourceMode) -> Void)?
     var onDisplay: ((StatusDisplay) -> Void)?
     var onLayout: ((PanelLayout) -> Void)?
+    var onAggregationMode: ((SpeedAggregationMode) -> Void)?
     var onLaunchAtLogin: ((Bool) -> Void)?
     var onShowIdleTodayTokens: ((Bool) -> Void)?
     var onShowConcurrentActiveCount: ((Bool) -> Void)?
@@ -121,9 +126,15 @@ final class SettingsWindowController: NSWindowController {
         let sourceLabel = NSTextField(labelWithString: L10n.text("Source") + ":")
         let displayLabel = NSTextField(labelWithString: L10n.text("Display") + ":")
         let layoutLabel = NSTextField(labelWithString: L10n.text("Panel view") + ":")
-        generalGrid = NSGridView(views: [[sourceLabel, sourcePopup], [displayLabel, displayPopup], [layoutLabel, layoutPopup]])
+        let aggregationLabel = NSTextField(labelWithString: L10n.text("Speed mode") + ":")
+        generalGrid = NSGridView(views: [
+            [sourceLabel, sourcePopup],
+            [displayLabel, displayPopup],
+            [layoutLabel, layoutPopup],
+            [aggregationLabel, aggregationPopup]
+        ])
 
-        let window = SettingsWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 280),
+        let window = SettingsWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 310),
             styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
         window.title = L10n.text("Settings")
         window.isReleasedWhenClosed = false
@@ -139,16 +150,23 @@ final class SettingsWindowController: NSWindowController {
         layoutPopup.target = self
         layoutPopup.action = #selector(changeLayout(_:))
         layoutPopup.setAccessibilityLabel(L10n.text("Panel view"))
+        aggregationPopup.target = self
+        aggregationPopup.action = #selector(changeAggregationMode(_:))
+        aggregationPopup.setAccessibilityLabel(L10n.text("Speed mode"))
 
+        let labelWidth = [sourceLabel, displayLabel, layoutLabel, aggregationLabel]
+            .map(\.intrinsicContentSize.width)
+            .max() ?? 92
         generalGrid.rowSpacing = 12
         generalGrid.columnSpacing = 14
         generalGrid.column(at: 0).xPlacement = .trailing
-        generalGrid.column(at: 0).width = max(92, layoutLabel.intrinsicContentSize.width)
+        generalGrid.column(at: 0).width = max(92, labelWidth)
         generalGrid.column(at: 1).xPlacement = .fill
         generalGrid.rowAlignment = .firstBaseline
         sourceLabel.setContentHuggingPriority(.required, for: .horizontal)
         displayLabel.setContentHuggingPriority(.required, for: .horizontal)
         layoutLabel.setContentHuggingPriority(.required, for: .horizontal)
+        aggregationLabel.setContentHuggingPriority(.required, for: .horizontal)
 
         launchAtLoginCheckbox.target = self
         launchAtLoginCheckbox.action = #selector(toggleLaunchAtLogin(_:))
@@ -327,6 +345,10 @@ final class SettingsWindowController: NSWindowController {
         layoutPopup.addItems(withTitles: PanelLayout.allCases.map(\.label))
         layoutPopup.selectItem(at: PanelLayout.allCases.firstIndex(of: next.layout) ?? 0)
 
+        aggregationPopup.removeAllItems()
+        aggregationPopup.addItems(withTitles: SpeedAggregationMode.allCases.map(\.label))
+        aggregationPopup.selectItem(at: SpeedAggregationMode.allCases.firstIndex(of: next.aggregationMode) ?? 0)
+
         launchAtLoginCheckbox.state = next.launchAtLogin ? .on : .off
         launchAtLoginCheckbox.isEnabled = next.launchAtLoginAvailable
         launchAtLoginCheckbox.toolTip = next.launchAtLoginAvailable
@@ -488,6 +510,11 @@ final class SettingsWindowController: NSWindowController {
     @objc private func changeLayout(_ sender: NSPopUpButton) {
         guard PanelLayout.allCases.indices.contains(sender.indexOfSelectedItem) else { return }
         onLayout?(PanelLayout.allCases[sender.indexOfSelectedItem])
+    }
+
+    @objc private func changeAggregationMode(_ sender: NSPopUpButton) {
+        guard SpeedAggregationMode.allCases.indices.contains(sender.indexOfSelectedItem) else { return }
+        onAggregationMode?(SpeedAggregationMode.allCases[sender.indexOfSelectedItem])
     }
 
     @objc private func toggleLaunchAtLogin(_ sender: NSButton) {

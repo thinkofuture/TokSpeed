@@ -669,7 +669,8 @@ final class PiReader: SpeedSourceReader {
             return
         }
 
-        let cutoff = now.addingTimeInterval(-SpeedSummary.multiSessionWindow)
+        let historyCutoff = now.addingTimeInterval(-SpeedSummary.aggregationHistoryWindow)
+        let sessionCutoff = now.addingTimeInterval(-SpeedSummary.multiSessionWindow)
         var newest: (path: String, date: Date, stamp: String, inode: UInt64, size: UInt64)?
         var recent: [(path: String, date: Date, stamp: String, inode: UInt64, size: UInt64)] = []
         for file in allFiles {
@@ -679,10 +680,10 @@ final class PiReader: SpeedSourceReader {
             let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
             let stamp = "\(inode):\(size):\(date.timeIntervalSince1970)"
             if newest == nil || date > newest!.date { newest = (file, date, stamp, inode, size) }
-            if date >= cutoff { recent.append((file, date, stamp, inode, size)) }
+            if date >= historyCutoff { recent.append((file, date, stamp, inode, size)) }
         }
         recent.sort { $0.date > $1.date }
-        var candidates = Array(recent.prefix(8))
+        var candidates = Array(recent.prefix(24))
         if let newest, !candidates.contains(where: { $0.path == newest.path }) {
             candidates.insert(newest, at: 0)
         }
@@ -723,9 +724,10 @@ final class PiReader: SpeedSourceReader {
             let activeStart = state.inFlightStart(at: now)
             let isActive = activeStart != nil
             let lastEntry = state.entries.last
+            let firstEntry = state.entries.first
             let activityAt = max(isActive ? max(activeStart ?? .distantPast, state.lastEventAt) : .distantPast,
                                  lastEntry?.completedAt ?? .distantPast)
-            guard isActive || (lastEntry != nil && activityAt >= cutoff) else { return nil }
+            guard isActive || (lastEntry != nil && activityAt >= sessionCutoff) else { return nil }
             return SessionSummary(
                 id: sid,
                 title: SessionSummary.cleanTitle(state.parser.title, fallback: sid),
@@ -733,7 +735,9 @@ final class PiReader: SpeedSourceReader {
                 live: state.liveTPS(at: now),
                 last: lastEntry?.speed,
                 activityAt: activityAt,
-                inFlightStart: activeStart
+                inFlightStart: activeStart,
+                state: isActive ? .generating : .idle,
+                startedAt: firstEntry.map { $0.completedAt.addingTimeInterval(-$0.duration) } ?? activeStart
             )
         }
     }
@@ -785,8 +789,28 @@ final class PiReader: SpeedSourceReader {
             inFlightStart: inFlightStart,
             liveSpeed: live,
             hasData: !entries.isEmpty || active,
-            diagnostic: SourceDiagnostic(source: source, path: diagPath, status: status, sampleCount: entries.count)
+            diagnostic: SourceDiagnostic(source: source, path: diagPath, status: status, sampleCount: entries.count),
+            callIntervals: collectCallIntervals()
         )
+    }
+
+    private func collectCallIntervals() -> [CallInterval] {
+        var seen = Set<String>()
+        var result: [CallInterval] = []
+        for state in fileStates.values {
+            let sid = state.parser.effectiveSessionID
+            for entry in state.entries {
+                guard seen.insert(entry.sampleID).inserted else { continue }
+                let interval = CallInterval(
+                    sessionID: sid,
+                    startedAt: entry.completedAt.addingTimeInterval(-entry.duration),
+                    completedAt: entry.completedAt,
+                    output: entry.output
+                )
+                if interval.isValid { result.append(interval) }
+            }
+        }
+        return result
     }
 
     func completedSpeedSamples(now: Date = Date()) -> [SpeedHistorySample] {

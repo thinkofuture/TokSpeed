@@ -152,7 +152,8 @@ func testAntigravityReader() throws {
     reader.poll(now: now)
     precondition(reader.summary.value == "125" && reader.databaseReadCount == sameSizeReads + 1)
     for speed: Double? in [nil, 0, -1, .nan, .infinity] {
-        precondition(StatusDisplay.numbersOnly.title(active: true, speed: speed, elapsed: 8) == L10n.text("%d s", 8))
+        precondition(StatusDisplay.numbersOnly.title(active: true, speed: speed, elapsed: 8) == "")
+        precondition(StatusDisplay.numbersOnly.showsActivitySpinner(active: true, speed: speed))
     }
 
     // CLI and desktop use separate roots. A real current model step in a

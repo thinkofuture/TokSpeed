@@ -23,11 +23,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let source: SourceMode
         let speed: Double?
         let elapsed: Double
+        let activeSessions: Int
+        let liveConcurrency: Int
+        let isAggregated: Bool
+
+        init(source: SourceMode,
+             speed: Double?,
+             elapsed: Double,
+             activeSessions: Int = 1,
+             liveConcurrency: Int = 1,
+             isAggregated: Bool = false) {
+            self.source = source
+            self.speed = speed
+            self.elapsed = elapsed
+            self.activeSessions = max(1, activeSessions)
+            self.liveConcurrency = max(1, liveConcurrency)
+            self.isAggregated = isAggregated
+        }
     }
 
     private struct StatusRenderKey: Equatable {
         let source: SourceMode
         let active: Bool
+        let showsSpinner: Bool
         let display: StatusDisplay
         let title: String
         let toolTip: String
@@ -50,6 +68,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private(set) var latestSnapshot: AppSnapshot
     private var installedSources: Set<SourceMode>
     private var timer: Timer?
+    private var statusSpinnerTimer: Timer?
+    private var statusSpinnerFrame = 0
+    private var statusSpinnerSource: SourceMode?
     private var statusItem: NSStatusItem!
     private var sleepObservers: [NSObjectProtocol] = []
     private var isPolling = false
@@ -76,6 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var notificationAuthRequestGeneration = 0
     private var persistedSampleKeys: Set<String>
     private var launchAtLoginOverride: Bool?
+    private var sessionDisplayModes: [SourceMode: SessionListDisplayMode] = [:]
     private(set) var todayUsageTotal: TodayUsageTotal?
     private var lastTodayUsageRefresh = Date.distantPast
     private var isRefreshingTodayUsage = false
@@ -90,6 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             source: effectiveMode,
             display: display,
             layout: panelLayout,
+            aggregationMode: speedAggregationMode,
             launchAtLogin: launchAtLoginOverride ?? LaunchAtLogin.isEnabled,
             launchAtLoginAvailable: LaunchAtLogin.isAvailable,
             cursorInstalled: installedSources.contains(.cursor),
@@ -136,6 +159,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     deinit {
         timer?.invalidate()
+        statusSpinnerTimer?.invalidate()
         let center = NSWorkspace.shared.notificationCenter
         for observer in sleepObservers { center.removeObserver(observer) }
     }
@@ -153,6 +177,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var panelLayout: PanelLayout {
         get { PanelLayout(rawValue: defaults.string(forKey: "panelLayout") ?? "") ?? .chart }
         set { defaults.set(newValue.rawValue, forKey: "panelLayout") }
+    }
+
+    var speedAggregationMode: SpeedAggregationMode {
+        get { SpeedAggregationMode(rawValue: defaults.string(forKey: "speedAggregationMode") ?? "") ?? .aggregate }
+        set { defaults.set(newValue.rawValue, forKey: "speedAggregationMode") }
     }
 
     var showIdleTodayTokens: Bool {
@@ -232,14 +261,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func otherActiveEntries(excluding primary: SourceMode, now: Date) -> [ActiveStatusEntry] {
-        toolOrder.compactMap { source in
+        let mode = speedAggregationMode
+        return toolOrder.compactMap { source in
             guard source != primary,
                   let snap = latestSnapshot.snapshots[source],
                   let start = snap.inFlightStart else { return nil }
+            let resolved = snap.resolvedSummary(mode: mode, now: now)
             return ActiveStatusEntry(
                 source: source,
-                speed: snap.liveSpeed,
-                elapsed: max(0, now.timeIntervalSince(start))
+                speed: resolved.current,
+                elapsed: max(0, now.timeIntervalSince(start)),
+                activeSessions: resolved.activeSessionCount,
+                liveConcurrency: resolved.liveConcurrency,
+                isAggregated: resolved.isAggregated
             )
         }
     }
@@ -301,6 +335,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         isSleeping = true
         timer?.invalidate()
         timer = nil
+        stopStatusSpinner()
         turnNotificationTracker.reset()
     }
 
@@ -309,6 +344,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startTimer()
         scheduleRefresh(forceScan: true)
         refreshTodayUsage(force: true)
+        updateTitle()
+    }
+
+    private func startStatusSpinner(for source: SourceMode) {
+        statusSpinnerSource = source
+        guard !isSleeping else { return }
+        if statusSpinnerTimer != nil { return }
+        let scheduled = Timer.scheduledTimer(withTimeInterval: 0.075, repeats: true) { [weak self] _ in
+            self?.advanceStatusSpinner()
+        }
+        scheduled.tolerance = 0.015
+        RunLoop.main.add(scheduled, forMode: .common)
+        statusSpinnerTimer = scheduled
+    }
+
+    private func stopStatusSpinner() {
+        statusSpinnerTimer?.invalidate()
+        statusSpinnerTimer = nil
+        statusSpinnerSource = nil
+        statusSpinnerFrame = 0
+    }
+
+    private func advanceStatusSpinner() {
+        guard !isSleeping,
+              let source = statusSpinnerSource,
+              let button = statusItem?.button else {
+            stopStatusSpinner()
+            return
+        }
+        statusSpinnerFrame = (statusSpinnerFrame + 1) % ProviderLogo.statusSpinnerFrameCount
+        button.image = ProviderLogo.statusImageWithSpinner(for: source, frame: statusSpinnerFrame)
+        button.image?.isTemplate = true
     }
 
     private func tick() {
@@ -483,9 +550,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return latestSnapshot.snapshots[activeSource]?.inFlightStart != nil
     }
 
-    private func liveSpeed() -> Double? {
-        guard activeSource != .auto else { return nil }
-        return latestSnapshot.snapshots[activeSource]?.liveSpeed
+    private func resolvedPrimarySummary(now: Date = Date()) -> SpeedSummary? {
+        guard activeSource != .auto,
+              let snap = latestSnapshot.snapshots[activeSource] else { return nil }
+        return snap.resolvedSummary(mode: speedAggregationMode, now: now)
+    }
+
+    private func liveSpeed(now: Date = Date()) -> Double? {
+        resolvedPrimarySummary(now: now)?.current
     }
 
     private func turnElapsed(now: Date = Date()) -> Double? {
@@ -494,11 +566,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return now.timeIntervalSince(start)
     }
 
-    private static func activeTooltipLine(source: SourceMode, speed: Double?, elapsed: Double) -> String {
-        if SourceRegistry.descriptor(for: source)?.usesRecordedLiveCaption == true,
-           let valid = StatusDisplay.validSpeed(speed) {
-            return L10n.text("%@: latest recorded model call, %@ tok/s", source.label, Fmt.tps(valid))
-        } else if let valid = StatusDisplay.validSpeed(speed) {
+    private static func activeTooltipLine(
+        source: SourceMode,
+        speed: Double?,
+        elapsed: Double,
+        activeSessions: Int = 1,
+        liveConcurrency: Int = 1,
+        isAggregated: Bool = false
+    ) -> String {
+        if let valid = StatusDisplay.validSpeed(speed) {
+            if isAggregated && activeSessions >= 2 {
+                return L10n.text("%@: %@ tok/s combined (%d active sessions · %d s elapsed)",
+                    source.label, Fmt.tps(valid), activeSessions, Int(elapsed))
+            }
+            if isAggregated && liveConcurrency >= 2 {
+                return L10n.text("%@: %@ tok/s combined (×%d · %d s elapsed)",
+                    source.label, Fmt.tps(valid), liveConcurrency, Int(elapsed))
+            }
+            if SourceRegistry.descriptor(for: source)?.usesRecordedLiveCaption == true {
+                return L10n.text("%@: latest recorded model call, %@ tok/s", source.label, Fmt.tps(valid))
+            }
             return L10n.text("%@: %@ tok/s this turn (%d s elapsed)", source.label, Fmt.tps(valid), Int(elapsed))
         } else {
             return L10n.text("%@ is generating (%d s elapsed)", source.label, Int(elapsed))
@@ -507,12 +594,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func updateTitle(now: Date = Date()) {
         let primary = activeSource
+        let resolved = resolvedPrimarySummary(now: now)
         renderStatus(
             source: primary,
             active: generating,
-            speed: liveSpeed(),
+            speed: resolved?.current,
             elapsed: max(0, turnElapsed(now: now) ?? 0),
-            otherActive: otherActiveEntries(excluding: primary, now: now)
+            otherActive: otherActiveEntries(excluding: primary, now: now),
+            activeSessions: resolved?.activeSessionCount ?? 1,
+            liveConcurrency: resolved?.liveConcurrency ?? 1,
+            isAggregated: resolved?.isAggregated ?? false
         )
     }
 
@@ -520,9 +611,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                       active: Bool,
                       speed: Double?,
                       elapsed: Double,
-                      otherActive: [ActiveStatusEntry] = []) {
+                      otherActive: [ActiveStatusEntry] = [],
+                      activeSessions: Int = 1,
+                      liveConcurrency: Int = 1,
+                      isAggregated: Bool = false) {
         guard let button = statusItem?.button else { return }
         let baseTitle = display.title(active: active, speed: speed, elapsed: elapsed)
+        let showsSpinner = display.showsActivitySpinner(active: active, speed: speed)
         let titleText: String
         if !active {
             if showIdleTodayTokens, display != .iconOnly, let usage = todayUsageTotal, usage.total > 0 {
@@ -530,8 +625,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 titleText = ""
             }
-        } else if showConcurrentActiveCount, display != .iconOnly, !baseTitle.isEmpty, !otherActive.isEmpty {
-            titleText = "\(baseTitle) +\(otherActive.count)"
+        } else if showConcurrentActiveCount, display != .iconOnly, !otherActive.isEmpty {
+            titleText = baseTitle.isEmpty ? "+\(otherActive.count)" : "\(baseTitle) +\(otherActive.count)"
         } else {
             titleText = baseTitle
         }
@@ -548,22 +643,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if !active {
             var lines = [L10n.text("%@ is idle. Open the menu for speed history.", source.label)]
             for entry in otherActive {
-                lines.append(Self.activeTooltipLine(source: entry.source, speed: entry.speed, elapsed: entry.elapsed))
+                lines.append(Self.activeTooltipLine(
+                    source: entry.source,
+                    speed: entry.speed,
+                    elapsed: entry.elapsed,
+                    activeSessions: entry.activeSessions,
+                    liveConcurrency: entry.liveConcurrency,
+                    isAggregated: entry.isAggregated
+                ))
             }
             if let usage = todayUsageTotal, usage.total > 0 {
                 lines.append(L10n.text("Today’s tokens: %@", Fmt.int(usage.total)))
             }
             toolTipText = lines.joined(separator: "\n")
         } else {
-            var lines = [Self.activeTooltipLine(source: source, speed: speed, elapsed: elapsed)]
+            var lines = [Self.activeTooltipLine(
+                source: source,
+                speed: speed,
+                elapsed: elapsed,
+                activeSessions: activeSessions,
+                liveConcurrency: liveConcurrency,
+                isAggregated: isAggregated
+            )]
             for entry in otherActive {
-                lines.append(Self.activeTooltipLine(source: entry.source, speed: entry.speed, elapsed: entry.elapsed))
+                lines.append(Self.activeTooltipLine(
+                    source: entry.source,
+                    speed: entry.speed,
+                    elapsed: entry.elapsed,
+                    activeSessions: entry.activeSessions,
+                    liveConcurrency: entry.liveConcurrency,
+                    isAggregated: entry.isAggregated
+                ))
             }
             toolTipText = lines.joined(separator: "\n")
         }
 
-        let key = StatusRenderKey(source: source, active: active, display: display, title: titleText, toolTip: toolTipText)
-        guard key != lastStatusKey else { return }
+        let key = StatusRenderKey(
+            source: source,
+            active: active,
+            showsSpinner: showsSpinner,
+            display: display,
+            title: titleText,
+            toolTip: toolTipText
+        )
+        if key == lastStatusKey {
+            if showsSpinner && !isSleeping && statusSpinnerTimer == nil {
+                startStatusSpinner(for: source)
+            }
+            return
+        }
         if titleText != lastStatusKey?.title {
             button.attributedTitle = Fmt.statusTitle(titleText)
         }
@@ -573,16 +701,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         lastStatusKey = key
 
-        let lightning = display.usesLightning(active: active)
-        currentSymbol = lightning ? "bolt.fill" : "logo-\(source.rawValue)"
+        let useAppLogo = display.usesAppLogo(active: active)
+        let appLogo = useAppLogo ? ProviderLogo.appLogo() : nil
+        if useAppLogo {
+            currentSymbol = appLogo != nil ? "logo-tokspeed" : "bolt.fill"
+        } else if showsSpinner {
+            currentSymbol = "spinner-\(source.rawValue)"
+        } else {
+            currentSymbol = "logo-\(source.rawValue)"
+        }
+
         if currentSymbol != lastStatusSymbol {
             lastStatusSymbol = currentSymbol
-            button.image = lightning
-                ? NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: "TokSpeed")
-                : ProviderLogo.image(source) ?? NSImage(systemSymbolName: source.symbol, accessibilityDescription: source.label)
+            if useAppLogo {
+                stopStatusSpinner()
+                button.image = appLogo ?? NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: "TokSpeed")
+            } else if showsSpinner {
+                button.image = ProviderLogo.statusImageWithSpinner(for: source, frame: statusSpinnerFrame)
+                startStatusSpinner(for: source)
+            } else {
+                stopStatusSpinner()
+                button.image = ProviderLogo.image(source) ?? NSImage(systemSymbolName: source.symbol, accessibilityDescription: source.label)
+            }
             button.image?.isTemplate = true
             button.imagePosition = .imageLeading
             button.imageHugsTitle = false
+        } else if showsSpinner {
+            startStatusSpinner(for: source)
+        } else {
+            stopStatusSpinner()
         }
     }
 
@@ -602,6 +749,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         speedPanel?.clearHover()
     }
 
+    private func makeSpeedPanel(for menu: NSMenu, item: NSMenuItem) -> SpeedPanelView {
+        let panel = SpeedPanelView(sources: toolOrder, layout: panelLayout)
+        panel.sessionDisplayModes = sessionDisplayModes
+        panel.onSessionDisplayModeChange = { [weak self] source, mode in
+            self?.sessionDisplayModes[source] = mode
+        }
+        panel.onHeightChange = { [weak menu, weak item] in
+            guard let menu, let item else { return }
+            menu.itemChanged(item)
+        }
+        return panel
+    }
+
     private func syncOpenMenuForVisibleToolsChange(in menu: NSMenu) {
         let hasEmptyNotice = menu.items.contains {
             $0.title == L10n.text("No tools installed") || $0.title == L10n.text("All tools hidden")
@@ -610,11 +770,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
            !hasEmptyNotice,
            let pItem = panelMenuItem,
            menu.items.contains(pItem) {
-            let panel = SpeedPanelView(sources: toolOrder, layout: panelLayout)
-            panel.onHeightChange = { [weak menu, weak pItem] in
-                guard let menu, let pItem else { return }
-                menu.itemChanged(pItem)
-            }
+            let panel = makeSpeedPanel(for: menu, item: pItem)
             pItem.view = panel
             speedPanel = panel
             configureReordering(in: menu)
@@ -629,11 +785,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.removeAllItems()
         menu.autoenablesItems = false
         let item = header(L10n.text("Recent completed calls"))
-        let panel = SpeedPanelView(sources: toolOrder, layout: panelLayout)
-        panel.onHeightChange = { [weak menu, weak item] in
-            guard let menu, let item else { return }
-            menu.itemChanged(item)
-        }
+        let panel = makeSpeedPanel(for: menu, item: item)
         item.view = panel
         menu.addItem(item)
         menu.itemChanged(item)
@@ -686,11 +838,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func applyPanelLayoutChange(in menu: NSMenu? = nil) {
         let targetMenu = menu ?? (isMenuOpen ? (activeMenu ?? statusItem?.menu) : nil)
         if let targetMenu, let pItem = panelMenuItem, targetMenu.items.contains(pItem) {
-            let panel = SpeedPanelView(sources: toolOrder, layout: panelLayout)
-            panel.onHeightChange = { [weak targetMenu, weak pItem] in
-                guard let targetMenu, let pItem else { return }
-                targetMenu.itemChanged(pItem)
-            }
+            let panel = makeSpeedPanel(for: targetMenu, item: pItem)
             pItem.view = panel
             speedPanel = panel
             configureReordering(in: targetMenu)
@@ -721,6 +869,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         controller.onLayout = { [weak self] layout in
             self?.panelLayout = layout
             self?.applyPanelLayoutChange()
+        }
+        controller.onAggregationMode = { [weak self] mode in
+            self?.speedAggregationMode = mode
+            self?.settingsChanged()
         }
         controller.onLaunchAtLogin = { [weak self] enabled in
             self?.setLaunchAtLogin(enabled)
@@ -1152,16 +1304,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func renderPanel(_ panel: SpeedPanelView) {
         guard !panel.cards.isEmpty else { return }
+        let now = Date()
+        let aggMode = speedAggregationMode
         var summaries: [SourceMode: SpeedSummary] = [:]
         for source in ToolOrder.popular {
             if let snap = latestSnapshot.snapshots[source] {
-                summaries[source] = snap.summary
+                summaries[source] = snap.resolvedSummary(mode: aggMode, now: now)
             } else {
                 summaries[source] = SpeedSummary(name: source.label, active: false, live: nil, last: nil,
                     completedAt: nil, history: [], model: "", measurement: "")
             }
         }
-        panel.update(summaries, pinnedSource: effectiveMode == .auto ? nil : effectiveMode)
+        panel.update(summaries, pinnedSource: effectiveMode == .auto ? nil : effectiveMode, now: now)
     }
 
     private func header(_ title: String) -> NSMenuItem {
@@ -1172,6 +1326,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // Testing hooks for deterministic unit verification without file system races.
     func setStatusItemForTesting(_ item: NSStatusItem) {
+        stopStatusSpinner()
         statusItem = item
         lastStatusKey = nil
         lastStatusSymbol = nil
@@ -1185,4 +1340,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var testHistoryController: HistoryWindowController? { historyController }
     var testDiagnosticsController: DiagnosticsWindowController? { diagnosticsController }
     var testTimerIsActive: Bool { timer != nil && !isSleeping }
+    var testStatusSpinnerIsActive: Bool { statusSpinnerTimer != nil && !isSleeping }
 }

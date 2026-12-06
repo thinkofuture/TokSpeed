@@ -264,3 +264,22 @@
 
 /* M4.1 Cline Family */
 "%@ logs do not include response timing. Token usage is tracked in History." = "%@ のログには応答時間が含まれないため、トークン使用量のみ履歴で記録します。";
+
+/* Multi-session Combined Throughput */
+"Speed mode" = "速度モード";
+"Combined throughput" = "合計スループット";
+"Primary session" = "メインセッション";
+"Live · ×%d" = "リアルタイム · ×%d";
+"Subagent" = "サブエージェント";
+"%d active sessions" = "%d 件のアクティブセッション";
+"%@ · %@ · %@ tok/s (×%d)" = "%@ · %@ · %@ tok/s (×%d)";
+"%@: %@ tok/s combined (%d active sessions · %d s elapsed)" = "%@: 合計 %@ tok/s（%d 件アクティブ · %d 秒経過）";
+"%@: %@ tok/s combined (×%d · %d s elapsed)" = "%@: 合計 %@ tok/s（×%d · %d 秒経過）";
+"Combined throughput: active sessions' live speeds summed together; history aggregates overlapping sessions." = "合計スループット：アクティブなセッションの現在速度の合計。履歴グラフは並列呼び出し期間ごとに統合して表示します。";
+"Generating" = "生成中";
+"Running tool" = "ツール実行中";
+"%@ is running tool (%d s elapsed)" = "%@ · ツール実行中 · %d 秒";
+"Show %d more" = "ほか %d 件を表示";
+"Show less" = "折りたたむ";
+"Collapse sessions" = "セッション一覧を折りたたむ";
+"Expand sessions" = "セッション一覧を展開";

@@ -264,3 +264,22 @@
 
 /* M4.1 Cline Family */
 "%@ logs do not include response timing. Token usage is tracked in History." = "%@ 日誌不包含回應耗時，僅在歷史記錄中統計 Token 用量。";
+
+/* Multi-session Combined Throughput */
+"Speed mode" = "速度口徑";
+"Combined throughput" = "多工作階段總吞吐";
+"Primary session" = "主工作階段速度";
+"Live · ×%d" = "即時 · ×%d";
+"Subagent" = "子代理";
+"%d active sessions" = "%d 個進行中工作階段";
+"%@ · %@ · %@ tok/s (×%d)" = "%@ · %@ · %@ tok/s (×%d)";
+"%@: %@ tok/s combined (%d active sessions · %d s elapsed)" = "%@：%@ tok/s 總吞吐（%d 個進行中工作階段 · 已耗時 %d 秒）";
+"%@: %@ tok/s combined (×%d · %d s elapsed)" = "%@：%@ tok/s 總吞吐（×%d · 已耗時 %d 秒）";
+"Combined throughput: active sessions' live speeds summed together; history aggregates overlapping sessions." = "多工作階段總吞吐：進行中工作階段的即時速度總和；歷史曲線依並行呼叫時間彙總多工作階段總速度。";
+"Generating" = "生成中";
+"Running tool" = "工具執行中";
+"%@ is running tool (%d s elapsed)" = "%@ · 工具執行中 · %d 秒";
+"Show %d more" = "展開其餘 %d 個";
+"Show less" = "收合";
+"Collapse sessions" = "收合工作階段列表";
+"Expand sessions" = "展開工作階段列表";

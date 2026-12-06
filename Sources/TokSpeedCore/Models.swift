@@ -18,24 +18,88 @@ struct Sample {
     var metrics: CallMetrics { .init(input: input, output: output, firstToken: ttft) }
 }
 
+enum SessionActivityState: Int, Equatable, Comparable {
+    case idle = 0
+    case runningTool = 1
+    case generating = 2
+
+    var isRunning: Bool { self != .idle }
+
+    var localizedLabel: String {
+        switch self {
+        case .generating: return L10n.text("Generating")
+        case .runningTool: return L10n.text("Running tool")
+        case .idle: return L10n.text("Idle")
+        }
+    }
+
+    static func < (lhs: SessionActivityState, rhs: SessionActivityState) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
 struct SessionSummary: Equatable {
     let id: String
     let title: String
     let active: Bool
+    let state: SessionActivityState
     let live: Double?
     let last: Double?
     let activityAt: Date
     let inFlightStart: Date?
+    let startedAt: Date?
+    let isSubagent: Bool
+
+    init(id: String,
+         title: String,
+         active: Bool,
+         live: Double?,
+         last: Double?,
+         activityAt: Date,
+         inFlightStart: Date?,
+         state: SessionActivityState? = nil,
+         startedAt: Date? = nil,
+         isSubagent: Bool = false) {
+        self.id = id
+        self.title = title
+        let resolvedState = state ?? (active ? .generating : .idle)
+        self.state = resolvedState
+        self.active = active || resolvedState.isRunning
+        self.live = live
+        self.last = last
+        self.activityAt = activityAt
+        self.inFlightStart = inFlightStart
+        self.startedAt = startedAt
+        self.isSubagent = isSubagent
+    }
 
     var current: Double? { active ? StatusDisplay.validSpeed(live) : nil }
-    var speed: Double? { current ?? StatusDisplay.validSpeed(last) }
+    var speed: Double? { active ? current : StatusDisplay.validSpeed(last) }
+    var isWaitingForSpeed: Bool { active && current == nil }
 
     func speedText(now: Date = Date()) -> String {
         if let speed { return Fmt.tps(speed) }
-        if active, let start = inFlightStart {
-            return L10n.text("%d s", Int(max(0, now.timeIntervalSince(start))))
-        }
         return "—"
+    }
+
+    func statusToolTip(now: Date = Date()) -> String {
+        let displayTitle = isSubagent ? "\(title) (\(L10n.text("Subagent")))" : title
+        if let speed {
+            return L10n.text("%@ · %@ · %@ tok/s", displayTitle, state.localizedLabel, Fmt.tps(speed))
+        }
+        if state == .runningTool, let start = inFlightStart {
+            return L10n.text("%@ is running tool (%d s elapsed)", displayTitle, Int(max(0, now.timeIntervalSince(start))))
+        }
+        if state == .runningTool {
+            return L10n.text("%@ · %@", displayTitle, L10n.text("Running tool"))
+        }
+        if active, let start = inFlightStart {
+            return L10n.text("%@ is generating (%d s elapsed)", displayTitle, Int(max(0, now.timeIntervalSince(start))))
+        }
+        if active {
+            return L10n.text("%@ · %@", displayTitle, L10n.text("Waiting for data"))
+        }
+        return displayTitle
     }
 
     static func cleanTitle(_ raw: String?, fallback: String) -> String {
@@ -112,14 +176,18 @@ enum StatusDisplay: String, CaseIterable {
         if let speed = Self.validSpeed(speed) {
             return Fmt.tps(speed) + (self == .speedAndUnit ? " tok/s" : "")
         }
-        return L10n.text("%d s", Int(max(0, elapsed)))
+        return ""
+    }
+
+    func showsActivitySpinner(active: Bool, speed: Double?) -> Bool {
+        active && self != .iconOnly && Self.validSpeed(speed) == nil
     }
 
     static func validSpeed(_ value: Double?) -> Double? {
         value.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
     }
 
-    func usesLightning(active: Bool) -> Bool { !active || self == .iconOnly }
+    func usesAppLogo(active: Bool) -> Bool { !active || self == .iconOnly }
 }
 
 enum PanelLayout: String, CaseIterable {
@@ -133,9 +201,27 @@ enum PanelLayout: String, CaseIterable {
     }
 }
 
+enum SpeedAggregationMode: String, CaseIterable {
+    case aggregate, singleSession
+
+    var label: String {
+        switch self {
+        case .aggregate: return L10n.text("Combined throughput")
+        case .singleSession: return L10n.text("Primary session")
+        }
+    }
+}
+
 struct CallHistoryPoint: Equatable {
     let completedAt: Date
     let speed: Double
+    let concurrency: Int
+
+    init(completedAt: Date, speed: Double, concurrency: Int = 1) {
+        self.completedAt = completedAt
+        self.speed = speed
+        self.concurrency = max(1, concurrency)
+    }
 
     var isValid: Bool { completedAt.timeIntervalSinceReferenceDate.isFinite && speed.isFinite && speed > 0 }
 }
@@ -149,8 +235,15 @@ struct CallMetrics: Equatable {
 
 struct SpeedSummary: Equatable {
     static let historyLimit = 60
+    /// Discovery window for multi-session readers to keep concurrent session history intact.
     static let multiSessionWindow: TimeInterval = 5 * 60
-    static let maxVisibleSessions = 6
+    /// Longer retention window so recent concurrent sessions stay represented in the aggregated chart.
+    static let aggregationHistoryWindow: TimeInterval = 30 * 60
+    /// Brief cooldown window to keep just-finished sessions visible (dimmed) in the session list before hiding.
+    static let sessionCooldownWindow: TimeInterval = 60
+    /// Default number of sub-sessions shown before offering an inline expand toggle.
+    static let defaultCollapsedSessionLimit = 6
+    static let maxVisibleSessions = defaultCollapsedSessionLimit
     let name: String
     let active: Bool
     let live: Double?
@@ -161,10 +254,14 @@ struct SpeedSummary: Equatable {
     let measurement: String
     let sessions: [SessionSummary]
     let metrics: CallMetrics?
+    let isAggregated: Bool
+    let activeSessionCount: Int
+    let liveConcurrency: Int
 
     init(name: String, active: Bool, live: Double?, last: Double?, completedAt: Date?,
          history: [CallHistoryPoint], model: String, measurement: String,
-         sessions: [SessionSummary] = [], metrics: CallMetrics? = nil) {
+         sessions: [SessionSummary] = [], metrics: CallMetrics? = nil,
+         isAggregated: Bool = false, activeSessionCount: Int? = nil, liveConcurrency: Int = 1) {
         self.name = name
         self.active = active
         self.live = live
@@ -175,6 +272,10 @@ struct SpeedSummary: Equatable {
         self.measurement = measurement
         self.sessions = sessions
         self.metrics = metrics
+        self.isAggregated = isAggregated
+        let runningSessions = sessions.filter(\.state.isRunning).count
+        self.activeSessionCount = activeSessionCount ?? max(runningSessions, active ? 1 : 0)
+        self.liveConcurrency = max(1, liveConcurrency)
     }
 
     var current: Double? { active ? StatusDisplay.validSpeed(live) : nil }
@@ -183,21 +284,43 @@ struct SpeedSummary: Equatable {
         Array(history.filter(\.isValid).sorted { $0.completedAt < $1.completedAt }.suffix(Self.historyLimit))
     }
 
-    func visibleSessions(now: Date = Date()) -> [SessionSummary] {
-        let cutoff = now.addingTimeInterval(-Self.multiSessionWindow)
+    func visibleSessions(now: Date = Date(), limit: Int? = nil) -> [SessionSummary] {
+        let cutoff = now.addingTimeInterval(-Self.sessionCooldownWindow)
         let eligible = sessions.filter { session in
-            (session.active || session.activityAt >= cutoff) && (session.active || session.speed != nil)
+            (session.state.isRunning || session.activityAt >= cutoff) && (session.state.isRunning || session.speed != nil)
         }
         guard eligible.count >= 2 else { return [] }
-        return Array(eligible.sorted { lhs, rhs in
-            if lhs.active != rhs.active { return lhs.active }
+        let sorted = eligible.sorted { lhs, rhs in
+            if lhs.state.isRunning != rhs.state.isRunning { return lhs.state.isRunning }
+            if lhs.state.isRunning {
+                // Keep active rows stable without jumping on every log append.
+                if lhs.isSubagent != rhs.isSubagent { return !lhs.isSubagent }
+                if let lhsStart = lhs.startedAt, let rhsStart = rhs.startedAt, lhsStart != rhsStart {
+                    return lhsStart > rhsStart
+                }
+                if lhs.startedAt != nil || rhs.startedAt != nil {
+                    if lhs.startedAt != nil { return true }
+                    return false
+                }
+                if lhs.activityAt != rhs.activityAt { return lhs.activityAt > rhs.activityAt }
+                return lhs.id < rhs.id
+            }
             if lhs.activityAt != rhs.activityAt { return lhs.activityAt > rhs.activityAt }
             return lhs.id < rhs.id
-        }.prefix(Self.maxVisibleSessions))
+        }
+        if let limit {
+            return Array(sorted.prefix(max(0, limit)))
+        }
+        return sorted
     }
 
     func caption(now: Date = Date()) -> String {
-        if current != nil { return L10n.text("This turn") }
+        if current != nil {
+            if isAggregated && liveConcurrency >= 2 {
+                return L10n.text("Live · ×%d", liveConcurrency)
+            }
+            return L10n.text("This turn")
+        }
         guard StatusDisplay.validSpeed(last) != nil else { return active ? L10n.text("Waiting for data") : L10n.text("No data") }
         guard let date = completedAt else { return L10n.text("Last call") }
         let age = max(0, now.timeIntervalSince(date))
@@ -213,6 +336,9 @@ struct SpeedSummary: Equatable {
     var measurementDetails: String? {
         guard !measurement.isEmpty else { return nil }
         var lines: [String] = []
+        if isAggregated && activeSessionCount >= 2 {
+            lines.append(L10n.text("%d active sessions", activeSessionCount))
+        }
         if let input = metrics?.input { lines.append(L10n.text("Input: %@ tokens", Fmt.int(input))) }
         if let output = metrics?.output { lines.append(L10n.text("Output: %@ tokens", Fmt.int(output))) }
         if let wait = metrics?.firstToken { lines.append(L10n.text("First token: %@", Fmt.secs(wait))) }
@@ -248,6 +374,34 @@ struct SourceSnapshot {
     let liveSpeed: Double?
     let hasData: Bool
     let diagnostic: SourceDiagnostic
+    let callIntervals: [CallInterval]
+
+    init(source: SourceMode,
+         summary: SpeedSummary,
+         activityDate: Date,
+         inFlightStart: Date?,
+         liveSpeed: Double?,
+         hasData: Bool,
+         diagnostic: SourceDiagnostic,
+         callIntervals: [CallInterval] = []) {
+        self.source = source
+        self.summary = summary
+        self.activityDate = activityDate
+        self.inFlightStart = inFlightStart
+        self.liveSpeed = liveSpeed
+        self.hasData = hasData
+        self.diagnostic = diagnostic
+        self.callIntervals = callIntervals
+    }
+
+    func resolvedSummary(mode: SpeedAggregationMode, now: Date = Date()) -> SpeedSummary {
+        SpeedAggregator.resolveSummary(for: self, mode: mode, now: now)
+    }
+
+    func resolvedLiveSpeed(mode: SpeedAggregationMode, now: Date = Date()) -> Double? {
+        guard mode == .aggregate else { return liveSpeed }
+        return resolvedSummary(mode: .aggregate, now: now).current
+    }
 }
 
 enum Fmt {

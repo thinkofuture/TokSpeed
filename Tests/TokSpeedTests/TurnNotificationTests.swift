@@ -142,7 +142,7 @@ final class TurnNotificationTests: XCTestCase {
 
         let settings = delegate.prepareSettings()
         defer { settings.window?.close() }
-        XCTAssertEqual(settings.generalGrid.numberOfRows, 3)
+        XCTAssertEqual(settings.generalGrid.numberOfRows, 4)
         XCTAssertEqual(settings.longTurnNotificationCheckbox.state, .off)
         XCTAssertTrue(settings.longTurnNotificationCheckbox.isEnabled)
         XCTAssertFalse(settings.longTurnThresholdPopup.isEnabled)
@@ -554,7 +554,7 @@ final class TurnNotificationTests: XCTestCase {
         let settings = delegate.prepareSettings()
         defer { settings.window?.close() }
 
-        XCTAssertEqual(settings.generalGrid.numberOfRows, 3)
+        XCTAssertEqual(settings.generalGrid.numberOfRows, 4)
         XCTAssertEqual(settings.longTurnNotificationCheckbox.state, .off)
         XCTAssertFalse(settings.longTurnThresholdPopup.isEnabled)
         XCTAssertEqual(settings.longTurnThresholdPopup.numberOfItems, 4)

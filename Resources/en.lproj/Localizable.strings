@@ -264,3 +264,22 @@
 
 /* M4.1 Cline Family */
 "%@ logs do not include response timing. Token usage is tracked in History." = "%@ logs do not include response timing. Token usage is tracked in History.";
+
+/* Multi-session Combined Throughput */
+"Speed mode" = "Speed mode";
+"Combined throughput" = "Combined throughput";
+"Primary session" = "Primary session";
+"Live · ×%d" = "Live · ×%d";
+"Subagent" = "Subagent";
+"%d active sessions" = "%d active sessions";
+"%@ · %@ · %@ tok/s (×%d)" = "%@ · %@ · %@ tok/s (×%d)";
+"%@: %@ tok/s combined (%d active sessions · %d s elapsed)" = "%@: %@ tok/s combined (%d active sessions · %d s elapsed)";
+"%@: %@ tok/s combined (×%d · %d s elapsed)" = "%@: %@ tok/s combined (×%d · %d s elapsed)";
+"Combined throughput: active sessions' live speeds summed together; history aggregates overlapping sessions." = "Combined throughput: active sessions' live speeds summed together; history aggregates overlapping sessions.";
+"Generating" = "Generating";
+"Running tool" = "Running tool";
+"%@ is running tool (%d s elapsed)" = "%@ · Running tool · %d s";
+"Show %d more" = "Show %d more";
+"Show less" = "Show less";
+"Collapse sessions" = "Collapse sessions";
+"Expand sessions" = "Expand sessions";

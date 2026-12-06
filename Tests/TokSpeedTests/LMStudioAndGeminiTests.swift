@@ -612,16 +612,16 @@ final class LMStudioAndGeminiTests: XCTestCase {
         // Second recent conversation within 5-minute multi-session window.
         let convRecent: [String: Any] = [
             "name": "Second Recent Chat",
-            "createdAt": Int64((now.timeIntervalSince1970 - 120) * 1000),
-            "userLastMessagedAt": Int64((now.timeIntervalSince1970 - 110) * 1000),
-            "assistantLastMessagedAt": Int64((now.timeIntervalSince1970 - 100) * 1000),
+            "createdAt": Int64((now.timeIntervalSince1970 - 60) * 1000),
+            "userLastMessagedAt": Int64((now.timeIntervalSince1970 - 50) * 1000),
+            "assistantLastMessagedAt": Int64((now.timeIntervalSince1970 - 40) * 1000),
             "messages": [[
                 "versions": [[
                     "role": "assistant",
                     "type": "multiStep",
                     "steps": [[
                         "type": "contentBlock",
-                        "stepIdentifier": "\(Int64((now.timeIntervalSince1970 - 100) * 1000))-0.1",
+                        "stepIdentifier": "\(Int64((now.timeIntervalSince1970 - 40) * 1000))-0.1",
                         "genInfo": [
                             "identifier": "llama-3.1-8b",
                             "stats": [

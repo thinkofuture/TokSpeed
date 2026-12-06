@@ -264,3 +264,22 @@
 
 /* M4.1 Cline Family */
 "%@ logs do not include response timing. Token usage is tracked in History." = "%@ 로그에는 응답 시간이 없어 기록에서 토큰 사용량만 추적합니다.";
+
+/* Multi-session Combined Throughput */
+"Speed mode" = "속도 기준";
+"Combined throughput" = "통합 처리량";
+"Primary session" = "주 세션 속도";
+"Live · ×%d" = "실시간 · ×%d";
+"Subagent" = "서브에이전트";
+"%d active sessions" = "활성 세션 %d개";
+"%@ · %@ · %@ tok/s (×%d)" = "%@ · %@ · %@ tok/s (×%d)";
+"%@: %@ tok/s combined (%d active sessions · %d s elapsed)" = "%@: 통합 %@ tok/s (활성 세션 %d개 · %d초 경과)";
+"%@: %@ tok/s combined (×%d · %d s elapsed)" = "%@: 통합 %@ tok/s (×%d · %d초 경과)";
+"Combined throughput: active sessions' live speeds summed together; history aggregates overlapping sessions." = "통합 처리량: 활성 세션들의 실시간 속도 합계이며, 히스토리 그래프는 동시 호출 구간을 합산해 표시합니다.";
+"Generating" = "생성 중";
+"Running tool" = "도구 실행 중";
+"%@ is running tool (%d s elapsed)" = "%@ · 도구 실행 중 · %d초";
+"Show %d more" = "%d개 더 보기";
+"Show less" = "접기";
+"Collapse sessions" = "세션 목록 접기";
+"Expand sessions" = "세션 목록 펼치기";

@@ -264,3 +264,22 @@
 
 /* M4.1 Cline Family */
 "%@ logs do not include response timing. Token usage is tracked in History." = "%@ 日志不包含响应耗时，仅在历史记录中统计 Token 用量。";
+
+/* Multi-session Combined Throughput */
+"Speed mode" = "速度口径";
+"Combined throughput" = "多会话总吞吐";
+"Primary session" = "主会话速度";
+"Live · ×%d" = "实时 · ×%d";
+"Subagent" = "子代理";
+"%d active sessions" = "%d 个活跃会话";
+"%@ · %@ · %@ tok/s (×%d)" = "%@ · %@ · %@ tok/s (×%d)";
+"%@: %@ tok/s combined (%d active sessions · %d s elapsed)" = "%@：%@ tok/s 总吞吐（%d 个活跃会话 · 已耗时 %d 秒）";
+"%@: %@ tok/s combined (×%d · %d s elapsed)" = "%@：%@ tok/s 总吞吐（×%d · 已耗时 %d 秒）";
+"Combined throughput: active sessions' live speeds summed together; history aggregates overlapping sessions." = "多会话总吞吐：活跃会话的当前速度之和；历史曲线按并行调用时间聚合多会话总速度。";
+"Generating" = "生成中";
+"Running tool" = "工具执行中";
+"%@ is running tool (%d s elapsed)" = "%@ · 工具执行中 · %d 秒";
+"Show %d more" = "展开其余 %d 个";
+"Show less" = "收起";
+"Collapse sessions" = "折叠会话列表";
+"Expand sessions" = "展开会话列表";

@@ -109,6 +109,10 @@ final class AntigravityReader: SpeedSourceReader {
     private var inFlightActivity: Date?
     private(set) var databaseReadCount = 0
     private(set) var sessions: [SessionSummary] = []
+    private var cachedCallIntervals: [CallInterval] = []
+    private var cachedCompletedSamples: [SpeedHistorySample] = []
+    private static let pendingActiveTimeoutSeconds: TimeInterval = 5 * 60
+    private static let idleRunningTimeoutSeconds: TimeInterval = 2 * 60
     var available: Bool { !samples.isEmpty }
     var activityDate: Date { inFlightActivity ?? samples.last?.completedAt ?? .distantPast }
     var currentTPS: Double? { inFlightMeasurement?.measurement.tps }
@@ -165,7 +169,10 @@ final class AntigravityReader: SpeedSourceReader {
     }
 
     func completedSpeedSamples(now: Date = Date()) -> [SpeedHistorySample] {
-        samples.compactMap(Self.historySample(from:))
+        if !cachedCompletedSamples.isEmpty {
+            return cachedCompletedSamples
+        }
+        return samples.compactMap(Self.historySample(from:))
     }
 
     var summary: SpeedSummary {
@@ -208,7 +215,8 @@ final class AntigravityReader: SpeedSourceReader {
             inFlightStart: inFlightStart,
             liveSpeed: currentTPS,
             hasData: available || inFlightStart != nil,
-            diagnostic: SourceDiagnostic(source: source, path: path, status: status, sampleCount: samples.count)
+            diagnostic: SourceDiagnostic(source: source, path: path, status: status, sampleCount: samples.count),
+            callIntervals: cachedCallIntervals
         )
     }
 
@@ -276,9 +284,17 @@ final class AntigravityReader: SpeedSourceReader {
         var hasCompleted = Set<String>()
         var readFailed = false
         var collectedSessions: [String: SessionSummary] = [:]
-        func recent(_ date: Date) -> Bool {
+        var collectedIntervals: [CallInterval] = []
+        var seenIntervalIDs = Set<String>()
+        var collectedHistory: [SpeedHistorySample] = []
+        var seenHistoryIDs = Set<String>()
+        func recent(_ date: Date, limit: TimeInterval) -> Bool {
             let age = now.timeIntervalSince(date)
-            return age >= -2 && age < 900
+            return age >= -2 && age < limit
+        }
+        func recentFile(_ date: Date) -> Bool {
+            let age = now.timeIntervalSince(date)
+            return age >= -2 && age < SpeedSummary.aggregationHistoryWindow
         }
         let roots = rootsProvider()
         for root in roots {
@@ -295,7 +311,7 @@ final class AntigravityReader: SpeedSourceReader {
                 guard name.hasSuffix(".db") else { return nil }
                 let id = String(name.dropLast(3))
                 guard UUID(uuidString: id) != nil,
-                      let stamp = SQLiteDatabaseStamp("\(directory)/\(name)"), recent(stamp.lastWrite) else { return nil }
+                      let stamp = SQLiteDatabaseStamp("\(directory)/\(name)"), recentFile(stamp.lastWrite) else { return nil }
                 return id
             })
             func inspect(_ id: String, running: Bool, title: String) -> Bool {
@@ -306,18 +322,86 @@ final class AntigravityReader: SpeedSourceReader {
                     if path == selectedPath || SQLiteDatabaseStamp(path) != nil { readFailed = true }
                     return false
                 }
-                let isActive = conversation.latestStep.map { recent($0) && (running || conversation.pendingStep != nil) } ?? false
+                let isActive: Bool
+                if let latest = conversation.latestStep {
+                    if conversation.pendingStep != nil {
+                        isActive = recent(latest, limit: Self.pendingActiveTimeoutSeconds)
+                    } else if running {
+                        isActive = recent(latest, limit: Self.idleRunningTimeoutSeconds)
+                    } else {
+                        isActive = false
+                    }
+                } else {
+                    isActive = false
+                }
+                let state: SessionActivityState
+                if !isActive {
+                    state = .idle
+                } else if let pending = conversation.pendingStep {
+                    state = pending.type == StepType.model ? .generating : .runningTool
+                } else {
+                    state = .generating
+                }
                 let start = isActive ? min(now, conversation.userStep?.start ?? conversation.pendingStep?.start ?? conversation.latestStep!) : nil
                 if isActive, let latest = conversation.latestStep,
                    latest > (active?.conversation.latestStep ?? .distantPast) {
                     active = Selection(id: id, path: path, conversation: conversation, start: start)
                 }
                 let lastCompleted = conversation.generations.last(where: { !$0.pending })
-                let currentSample: AntigravitySample?
+                let currentGeneration: Generation?
                 if isActive, let boundary = conversation.userStep?.index ?? conversation.pendingStep?.index {
-                    currentSample = conversation.generations.last { $0.stepIndex >= boundary }?.sample
+                    currentGeneration = conversation.generations.last { $0.stepIndex >= boundary }
                 } else {
-                    currentSample = nil
+                    currentGeneration = nil
+                }
+                let currentSample = currentGeneration?.sample
+                for gen in conversation.generations where !gen.pending {
+                    if let completed = gen.sample.recordedCompletion {
+                        if seenHistoryIDs.insert(gen.sample.sampleID).inserted,
+                           let historySample = Self.historySample(from: gen.sample) {
+                            collectedHistory.append(historySample)
+                        }
+                        if seenIntervalIDs.insert(gen.sample.sampleID).inserted {
+                            let measured = gen.sample.measurement
+                            let wallSpan = max(gen.sample.elapsed, measured.basis == .stream ? gen.sample.stream : gen.sample.elapsed)
+                            let interval = CallInterval(
+                                sessionID: id,
+                                startedAt: completed.addingTimeInterval(-wallSpan),
+                                completedAt: completed,
+                                output: gen.sample.output,
+                                rate: measured.tps,
+                                isPending: false
+                            )
+                            if interval.isValid { collectedIntervals.append(interval) }
+                        }
+                    }
+                }
+                if isActive, let pendingGen = currentGeneration, pendingGen.pending {
+                    let sample = pendingGen.sample
+                    let key = "pending:" + sample.sampleID
+                    if seenIntervalIDs.insert(key).inserted {
+                        let measured = sample.measurement
+                        let wallSpan = max(sample.elapsed, measured.basis == .stream ? sample.stream : sample.elapsed)
+                        let intervalEnd: Date
+                        let intervalStart: Date
+                        if let end = sample.recordedCompletion {
+                            // WAL updates step.end continuously; anchor backwards and never project into the future.
+                            intervalEnd = min(now, end)
+                            intervalStart = intervalEnd.addingTimeInterval(-wallSpan)
+                        } else {
+                            intervalStart = min(now, sample.completedAt)
+                            intervalEnd = min(now, intervalStart.addingTimeInterval(wallSpan))
+                        }
+                        let interval = CallInterval(
+                            sessionID: id,
+                            startedAt: intervalStart,
+                            completedAt: intervalEnd,
+                            output: sample.output,
+                            rate: measured.tps,
+                            isPending: true
+                        )
+                        if interval.isValid { collectedIntervals.append(interval) }
+                    }
                 }
                 let activityAt = max(isActive ? (conversation.latestStep ?? .distantPast) : .distantPast,
                                      lastCompleted?.sample.completedAt ?? .distantPast)
@@ -329,7 +413,9 @@ final class AntigravityReader: SpeedSourceReader {
                         live: currentSample?.measurement.tps,
                         last: lastCompleted?.sample.measurement.tps,
                         activityAt: activityAt,
-                        inFlightStart: start
+                        inFlightStart: start,
+                        state: state,
+                        startedAt: conversation.userStep?.start ?? conversation.pendingStep?.start ?? conversation.generations.first?.sample.completedAt
                     )
                     if let existing = collectedSessions[id] {
                         if (entry.active && !existing.active) || entry.activityAt > existing.activityAt {
@@ -369,6 +455,8 @@ final class AntigravityReader: SpeedSourceReader {
         summaryCaches = summaryCaches.filter { activeRoots.contains($0.key) }
         conversationCaches = conversationCaches.filter { visited.contains($0.key) }
         sessions = Array(collectedSessions.values)
+        cachedCallIntervals = collectedIntervals
+        cachedCompletedSamples = collectedHistory
         if let active {
             inFlightStart = active.start
             inFlightActivity = active.conversation.latestStep
@@ -390,6 +478,8 @@ final class AntigravityReader: SpeedSourceReader {
             selectedPath = nil
             samples = []
             sessions = []
+            cachedCallIntervals = []
+            cachedCompletedSamples = []
         }
     }
 

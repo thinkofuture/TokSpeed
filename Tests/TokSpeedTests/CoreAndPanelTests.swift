@@ -340,11 +340,13 @@ func testMenuPreferences(delegate: AppDelegate, defaults: UserDefaults) {
     controller.displayPopup.selectItem(at: 2)
     send(controller.displayPopup)
     precondition(delegate.display == .iconOnly)
-    precondition(statusItem.button?.title == "" && delegate.currentSymbol == "bolt.fill")
+    precondition(statusItem.button?.title == "" && delegate.currentSymbol == "logo-tokspeed")
+    precondition(statusItem.button?.image?.isTemplate == true)
     controller.sourcePopup.selectItem(at: ([SourceMode.auto] + delegate.toolOrder).firstIndex(of: .opencode)!)
     send(controller.sourcePopup)
     precondition(delegate.mode == .opencode)
-    precondition(controller.generalGrid.numberOfRows == 3)
+    precondition(controller.generalGrid.numberOfRows == 4)
+    precondition(controller.aggregationPopup.numberOfItems == SpeedAggregationMode.allCases.count)
     precondition(controller.toolCheckboxes.count == ToolOrder.popular.count)
 
     // Toggle tool visibility & reset order from Settings.
@@ -419,21 +421,28 @@ func testMenuPreferences(delegate: AppDelegate, defaults: UserDefaults) {
     for (index, choice) in StatusDisplay.allCases.enumerated() {
         controller.displayPopup.selectItem(at: index)
         send(controller.displayPopup)
-        precondition(delegate.currentSymbol == "bolt.fill" && statusItem.button?.title == "", "Idle must always show only lightning")
+        precondition(delegate.currentSymbol == "logo-tokspeed" && statusItem.button?.title == "", "Idle must always show only TokSpeed logo")
         delegate.renderStatus(source: .opencode, active: true, speed: 46.1, elapsed: 8)
         let expected = choice.title(active: true, speed: 46.1, elapsed: 8)
         precondition(statusItem.button?.attributedTitle.string == (expected.isEmpty ? "" : " " + expected))
-        precondition(delegate.currentSymbol == (choice == .iconOnly ? "bolt.fill" : "logo-opencode"))
+        precondition(delegate.currentSymbol == (choice == .iconOnly ? "logo-tokspeed" : "logo-opencode"))
         precondition(statusItem.button?.image?.isTemplate == true)
         delegate.renderStatus(source: .opencode, active: true, speed: nil, elapsed: 8)
-        let waiting = choice == .iconOnly ? "" : L10n.text("%d s", 8)
-        precondition(statusItem.button?.attributedTitle.string == (waiting.isEmpty ? "" : " " + waiting))
+        precondition(statusItem.button?.attributedTitle.string == "")
+        precondition(delegate.currentSymbol == (choice == .iconOnly ? "logo-tokspeed" : "spinner-opencode"))
+        precondition(delegate.testStatusSpinnerIsActive == (choice != .iconOnly))
+        if choice != .iconOnly {
+            precondition((statusItem.button?.image?.size.width ?? 0) > 18)
+            precondition(statusItem.button?.image?.isTemplate == true)
+            precondition(statusItem.button?.toolTip == L10n.text("%@ is generating (%d s elapsed)", SourceMode.opencode.label, 8))
+        }
         delegate.renderStatus(source: .antigravity, active: true, speed: 200, elapsed: 8)
+        precondition(!delegate.testStatusSpinnerIsActive)
         let recorded = choice.title(active: true, speed: 200, elapsed: 8)
         precondition(statusItem.button?.attributedTitle.string == (recorded.isEmpty ? "" : " " + recorded))
         precondition(statusItem.button?.toolTip == L10n.text("%@: latest recorded model call, %@ tok/s", SourceMode.antigravity.label, "200"))
         delegate.renderStatus(source: .opencode, active: false, speed: nil, elapsed: 0)
-        precondition(statusItem.button?.title == "" && delegate.currentSymbol == "bolt.fill")
+        precondition(statusItem.button?.title == "" && delegate.currentSymbol == "logo-tokspeed" && !delegate.testStatusSpinnerIsActive)
     }
     precondition(delegate.panelLayout == .chart && controller.layoutPopup.indexOfSelectedItem == 0)
     controller.layoutPopup.selectItem(at: 1)
@@ -486,7 +495,7 @@ func testInstalledVisibility(delegate: AppDelegate, defaults: UserDefaults, setI
         precondition(cards.allSatisfy { ($0.onDrag != nil) == (available.count > 1) })
         precondition(delegate.mode == .claude, "Temporarily missing apps must not erase a pinned preference")
         if available.isEmpty {
-            precondition(delegate.activeSource == .auto && delegate.currentSymbol == "bolt.fill" && statusItem.button?.title == "")
+            precondition(delegate.activeSource == .auto && delegate.currentSymbol == "logo-tokspeed" && statusItem.button?.title == "")
             precondition(menu.items.contains { $0.title == L10n.text("No tools installed") })
         } else {
             precondition(available.contains(delegate.activeSource))
@@ -509,8 +518,11 @@ func testPanel(previewDirectory: String?) throws {
         precondition(appBundle.object(forInfoDictionaryKey: "CFBundleIconFile") as? String == "AppIcon")
         let icon = appBundle.url(forResource: "AppIcon", withExtension: "icns").flatMap { NSImage(contentsOf: $0) }
         precondition(icon?.isValid == true, "Missing or invalid bundled app icon")
-        print("app icon tests: passed (bundle declaration and ICNS loading)")
+        precondition(appBundle.url(forResource: "tokspeed", withExtension: "svg", subdirectory: "Logos") != nil,
+            "Missing bundled TokSpeed status bar logo")
+        print("app icon tests: passed (bundle declaration, ICNS, and status bar logo)")
     }
+    precondition(ProviderLogo.appLogo()?.isTemplate == true, "Missing template TokSpeed app logo")
     let now = Date()
     func point(_ secondsAgo: TimeInterval, _ speed: Double) -> CallHistoryPoint {
         CallHistoryPoint(completedAt: now.addingTimeInterval(-secondsAgo), speed: speed)
@@ -570,7 +582,11 @@ func testPanel(previewDirectory: String?) throws {
             logo.frame.midX == card.bounds.midX && logo.frame.minY > speed.frame.maxY,
             "The logo and number must share a centered column without overlapping")
         precondition(logo.contentTintColor == PanelStyle.color(active: true) && speed.textColor == logo.contentTintColor)
+        card.update(summary(active: true, live: nil, last: nil))
+        precondition(card.valueSpinner.isSpinning && !card.valueSpinner.isHidden && speed.isHidden,
+            "Active card without speed must display spinner instead of dash")
         card.update(summary(active: false))
+        precondition(!card.valueSpinner.isSpinning && card.valueSpinner.isHidden && !speed.isHidden)
         precondition(logo.contentTintColor == PanelStyle.color(active: false) && speed.textColor == logo.contentTintColor)
     }
     precondition(summary().caption(now: now) == L10n.text("This turn"))
@@ -773,7 +789,11 @@ func testPanel(previewDirectory: String?) throws {
     let codexCard = classicPanel.cards[1]
     precondition(codexCard.sessionRows.count == 3, "Expected 3 active/recent sub-rows, ignoring stale session")
     precondition(codexCard.sessionRows.map { $0.titleLabel.stringValue } == ["Fix payment retry", "Refactor SQLite cache", "Write release notes"])
-    precondition(codexCard.sessionRows.map { $0.speedLabel.stringValue } == ["88", L10n.text("%d s", 9), "42"])
+    precondition(codexCard.sessionRows.map { $0.speedLabel.stringValue } == ["88", "—", "42"])
+    precondition(codexCard.sessionRows.map { $0.speedLabel.isHidden } == [false, true, false])
+    precondition(codexCard.sessionRows.map { $0.spinner.isSpinning } == [false, true, false])
+    precondition(codexCard.sessionRows.map { $0.spinner.isHidden } == [true, false, true])
+    precondition(codexCard.sessionRows[1].toolTip == L10n.text("%@ is generating (%d s elapsed)", "Refactor SQLite cache", 9))
     precondition(codexCard.sessionRows.allSatisfy { $0.titleLabel.frame.minX > ClassicSessionRowView.indentX })
     let expectedGrowth = 3 * ClassicSessionRowView.height + SummaryMenuView.sessionsBottomPadding
     precondition(codexCard.frame.height == SpeedPanelView.legendHeight + expectedGrowth)
@@ -838,11 +858,27 @@ func testPanel(previewDirectory: String?) throws {
         let sampleSummaries = Dictionary(uniqueKeysWithValues: examples.map { entry -> (SourceMode, SpeedSummary) in
             let (source, active, live, readings) = entry
             let history = readings.map { point($0.0 * 60, $0.1) }
-            let extraSessions: [SessionSummary] = source == .codex ? [
-                SessionSummary(id: "c1", title: "多会话展示与 CLI 数据识别", active: true, live: 58, last: 49, activityAt: now.addingTimeInterval(-3), inFlightStart: now.addingTimeInterval(-18)),
-                SessionSummary(id: "c2", title: "Optimize SQLite WAL cache", active: true, live: 41, last: 38, activityAt: now.addingTimeInterval(-12), inFlightStart: now.addingTimeInterval(-25)),
-                SessionSummary(id: "c3", title: "Release checklist", active: false, live: nil, last: 32, activityAt: now.addingTimeInterval(-90), inFlightStart: nil)
-            ] : []
+            let extraSessions: [SessionSummary]
+            if source == .codex {
+                extraSessions = [
+                    SessionSummary(id: "c1", title: "多会话展示与 CLI 数据识别", active: true, live: 58, last: 49, activityAt: now.addingTimeInterval(-3), inFlightStart: now.addingTimeInterval(-18), state: .generating),
+                    SessionSummary(id: "c2", title: "Optimize SQLite WAL cache", active: true, live: 41, last: 38, activityAt: now.addingTimeInterval(-12), inFlightStart: now.addingTimeInterval(-25), state: .runningTool),
+                    SessionSummary(id: "c3", title: "Release checklist", active: false, live: nil, last: 32, activityAt: now.addingTimeInterval(-35), inFlightStart: nil, state: .idle)
+                ]
+            } else if source == .antigravity {
+                extraSessions = [
+                    SessionSummary(id: "a1", title: "重构多会话聚合模型", active: true, live: 185, last: 185, activityAt: now.addingTimeInterval(-1), inFlightStart: now.addingTimeInterval(-30), state: .generating, startedAt: now.addingTimeInterval(-10)),
+                    SessionSummary(id: "a2", title: "实现经典列表呼吸点样式", active: true, live: 162, last: 162, activityAt: now.addingTimeInterval(-2), inFlightStart: now.addingTimeInterval(-40), state: .generating, startedAt: now.addingTimeInterval(-20)),
+                    SessionSummary(id: "a3", title: "运行 swift test 全量回归", active: true, live: 140, last: 140, activityAt: now.addingTimeInterval(-4), inFlightStart: now.addingTimeInterval(-50), state: .runningTool, startedAt: now.addingTimeInterval(-30)),
+                    SessionSummary(id: "a4", title: "核对 Codex tool_call 状态流转", active: true, live: 128, last: 128, activityAt: now.addingTimeInterval(-6), inFlightStart: now.addingTimeInterval(-60), state: .generating, startedAt: now.addingTimeInterval(-40)),
+                    SessionSummary(id: "a5", title: "同步 8 语种本地化文案", active: true, live: 112, last: 112, activityAt: now.addingTimeInterval(-8), inFlightStart: now.addingTimeInterval(-70), state: .runningTool, startedAt: now.addingTimeInterval(-50)),
+                    SessionSummary(id: "a6", title: "子代理 · 文档与变更核查", active: true, live: 96, last: 96, activityAt: now.addingTimeInterval(-10), inFlightStart: now.addingTimeInterval(-80), state: .generating, startedAt: now.addingTimeInterval(-60), isSubagent: true),
+                    SessionSummary(id: "a7", title: "子代理 · 性能基准测试", active: true, live: 88, last: 88, activityAt: now.addingTimeInterval(-12), inFlightStart: now.addingTimeInterval(-90), state: .generating, startedAt: now.addingTimeInterval(-70), isSubagent: true),
+                    SessionSummary(id: "a8", title: "清理临时构建缓存", active: false, live: nil, last: 74, activityAt: now.addingTimeInterval(-25), inFlightStart: nil, state: .idle, startedAt: now.addingTimeInterval(-120))
+                ]
+            } else {
+                extraSessions = []
+            }
             return (source, SpeedSummary(name: source.label, active: active, live: live, last: history.last?.speed,
                 completedAt: history.last?.completedAt, history: history, model: "test", measurement: "test", sessions: extraSessions))
         })
@@ -1182,9 +1218,11 @@ func testPresentationPreferences() {
     for active in [false, true] {
         for display in StatusDisplay.allCases {
             let hidden = !active || display == .iconOnly
-            precondition(display.usesLightning(active: active) == hidden)
+            precondition(display.usesAppLogo(active: active) == hidden)
             precondition(display.title(active: active, speed: 46.1, elapsed: 8) == (hidden ? "" : display == .speedAndUnit ? "46 tok/s" : "46"))
-            precondition(display.title(active: active, speed: nil, elapsed: 8) == (hidden ? "" : L10n.text("%d s", 8)))
+            precondition(display.title(active: active, speed: nil, elapsed: 8) == "")
+            precondition(display.showsActivitySpinner(active: active, speed: nil) == !hidden)
+            precondition(!display.showsActivitySpinner(active: active, speed: 46.1))
         }
     }
     let now = Date()

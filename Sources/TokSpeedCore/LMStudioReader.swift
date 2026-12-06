@@ -510,6 +510,7 @@ final class LMStudioReader: SpeedSourceReader {
     private(set) var latestRecord: LMStudioParser.Record?
     private(set) var sessions: [SessionSummary] = []
     private var allCachedSpeedSamples: [SpeedHistorySample] = []
+    private var allCachedCallIntervals: [CallInterval] = []
 
     init(directories: [String]? = nil) {
         if let directories {
@@ -623,13 +624,25 @@ final class LMStudioReader: SpeedSourceReader {
 
         var seenSampleIDs = Set<String>()
         var allSamples: [SpeedHistorySample] = []
+        var allIntervals: [CallInterval] = []
         for item in validLoaded {
+            let sid = item.cached.conversation?.convID ?? item.path
             for entry in item.cached.speedEntries where seenSampleIDs.insert(entry.sample.sampleID).inserted {
                 allSamples.append(entry.sample)
+                let span = max(entry.record.totalTimeSec ?? 0, entry.sample.duration)
+                let interval = CallInterval(
+                    sessionID: sid,
+                    startedAt: entry.sample.completedAt.addingTimeInterval(-span),
+                    completedAt: entry.sample.completedAt,
+                    output: entry.sample.output,
+                    rate: entry.sample.speed
+                )
+                if interval.isValid { allIntervals.append(interval) }
             }
         }
         allSamples.sort { $0.completedAt < $1.completedAt }
         allCachedSpeedSamples = allSamples
+        allCachedCallIntervals = allIntervals
 
         let cutoff = now.addingTimeInterval(-SpeedSummary.multiSessionWindow)
         var seenSessions = Set<String>()
@@ -638,6 +651,7 @@ final class LMStudioReader: SpeedSourceReader {
             guard seenSessions.insert(conv.convID).inserted else { return nil }
             let active = activeStart(for: item.cached)
             let lastSample = item.cached.speedEntries.last?.sample
+            let firstSample = item.cached.speedEntries.first?.sample
             let activityAt = max(active ?? .distantPast, lastSample?.completedAt ?? .distantPast)
             guard active != nil || (lastSample != nil && activityAt >= cutoff) else { return nil }
             return SessionSummary(
@@ -647,7 +661,9 @@ final class LMStudioReader: SpeedSourceReader {
                 live: nil,
                 last: lastSample?.speed,
                 activityAt: activityAt,
-                inFlightStart: active
+                inFlightStart: active,
+                state: active != nil ? .generating : .idle,
+                startedAt: active ?? firstSample.map { $0.completedAt.addingTimeInterval(-$0.duration) }
             )
         }
     }
@@ -665,6 +681,7 @@ final class LMStudioReader: SpeedSourceReader {
         latestRecord = nil
         sessions = []
         allCachedSpeedSamples = []
+        allCachedCallIntervals = []
     }
 
     func completedSpeedSamples(now: Date = Date()) -> [SpeedHistorySample] {
@@ -716,7 +733,8 @@ final class LMStudioReader: SpeedSourceReader {
                 path: diagPath,
                 status: status,
                 sampleCount: samples.count
-            )
+            ),
+            callIntervals: allCachedCallIntervals
         )
     }
 

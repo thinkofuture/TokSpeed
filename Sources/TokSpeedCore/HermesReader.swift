@@ -277,7 +277,8 @@ final class HermesReader: SpeedSourceReader {
         })
         eligible.formUnion(pending.keys)
         sessions = eligible.map { key in
-            let sample = completedBySession[key]?.last?.sample
+            let sessionEntries = completedBySession[key]
+            let sample = sessionEntries?.last?.sample
             let start = pending[key]
             let id = key.isEmpty ? "hermes" : key
             return SessionSummary(
@@ -287,7 +288,9 @@ final class HermesReader: SpeedSourceReader {
                 live: nil,
                 last: sample.map(Self.speed),
                 activityAt: max(start ?? .distantPast, sample?.completedAt ?? .distantPast),
-                inFlightStart: start
+                inFlightStart: start,
+                state: start != nil ? .generating : .idle,
+                startedAt: start ?? sessionEntries?.first?.sample.startedAt
             )
         }
     }
@@ -407,8 +410,29 @@ final class HermesReader: SpeedSourceReader {
             inFlightStart: inFlightStart,
             liveSpeed: nil,
             hasData: hasOnceData,
-            diagnostic: SourceDiagnostic(source: source, path: diagPath, status: status, sampleCount: samples.count)
+            diagnostic: SourceDiagnostic(source: source, path: diagPath, status: status, sampleCount: samples.count),
+            callIntervals: collectCallIntervals()
         )
+    }
+
+    private func collectCallIntervals() -> [CallInterval] {
+        var seen = Set<String>()
+        var result: [CallInterval] = []
+        for entries in completedBySession.values {
+            for entry in entries {
+                guard seen.insert(entry.key).inserted else { continue }
+                let sid = entry.session.isEmpty ? "hermes" : entry.session
+                let interval = CallInterval(
+                    sessionID: sid,
+                    startedAt: entry.sample.startedAt,
+                    completedAt: entry.sample.completedAt,
+                    output: entry.sample.output,
+                    rate: Self.speed(entry.sample)
+                )
+                if interval.isValid { result.append(interval) }
+            }
+        }
+        return result
     }
 
     func onceLines(now: Date = Date()) -> [String] {

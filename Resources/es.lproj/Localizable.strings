@@ -264,3 +264,22 @@
 
 /* M4.1 Cline Family */
 "%@ logs do not include response timing. Token usage is tracked in History." = "Los registros de %@ no incluyen tiempos de respuesta. El uso de tokens se registra en el historial.";
+
+/* Multi-session Combined Throughput */
+"Speed mode" = "Modo de velocidad";
+"Combined throughput" = "Rendimiento combinado";
+"Primary session" = "Sesión principal";
+"Live · ×%d" = "En vivo · ×%d";
+"Subagent" = "Subagente";
+"%d active sessions" = "%d sesiones activas";
+"%@ · %@ · %@ tok/s (×%d)" = "%@ · %@ · %@ tok/s (×%d)";
+"%@: %@ tok/s combined (%d active sessions · %d s elapsed)" = "%@: %@ tok/s combinados (%d sesiones activas · %d s transcurridos)";
+"%@: %@ tok/s combined (×%d · %d s elapsed)" = "%@: %@ tok/s combinados (×%d · %d s transcurridos)";
+"Combined throughput: active sessions' live speeds summed together; history aggregates overlapping sessions." = "Rendimiento combinado: suma de las velocidades activas de las sesiones en curso; el historial agrega llamadas simultáneas.";
+"Generating" = "Generando";
+"Running tool" = "Ejecutando herramienta";
+"%@ is running tool (%d s elapsed)" = "%@ · Ejecutando herramienta · %d s";
+"Show %d more" = "Mostrar %d más";
+"Show less" = "Mostrar menos";
+"Collapse sessions" = "Contraer sesiones";
+"Expand sessions" = "Expandir sesiones";

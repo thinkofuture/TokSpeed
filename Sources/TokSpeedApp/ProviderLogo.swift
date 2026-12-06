@@ -1,11 +1,90 @@
 import AppKit
 
 enum ProviderLogo {
+    static let statusSpinnerFrameCount = 12
+    private struct SpinnerCacheKey: Hashable {
+        let source: SourceMode
+        let frame: Int
+    }
+
     private static var cache: [SourceMode: NSImage] = [:]
+    private static var appLogoCache: NSImage?
+    private static var statusSpinnerCache: [SpinnerCacheKey: NSImage] = [:]
 
     static func image(_ source: SourceMode) -> NSImage? {
         if source == .auto { return nil }
         if let image = cache[source] { return image }
+        let logoName = SourceRegistry.descriptor(for: source)?.logoName ?? source.rawValue
+        guard let image = renderSVG(named: logoName, contentSize: 16, accessibilityDescription: source.label) else {
+            return nil
+        }
+        cache[source] = image
+        return image
+    }
+
+    static func appLogo() -> NSImage? {
+        if let image = appLogoCache { return image }
+        guard let image = renderSVG(named: "tokspeed", contentSize: 17.5, accessibilityDescription: "TokSpeed") else {
+            return nil
+        }
+        appLogoCache = image
+        return image
+    }
+
+    static func statusImageWithSpinner(for source: SourceMode, frame: Int) -> NSImage {
+        let normalizedFrame = ((frame % statusSpinnerFrameCount) + statusSpinnerFrameCount) % statusSpinnerFrameCount
+        let key = SpinnerCacheKey(source: source, frame: normalizedFrame)
+        if let cached = statusSpinnerCache[key] { return cached }
+
+        let baseIcon = image(source) ?? NSImage(systemSymbolName: source.symbol, accessibilityDescription: source.label)
+        let spinnerDiameter: CGFloat = 11.5
+        let gap: CGFloat = 3.5
+        let totalWidth: CGFloat = 18 + gap + spinnerDiameter + 1
+        let startDegrees = 90.0 - Double(normalizedFrame) * (360.0 / Double(statusSpinnerFrameCount))
+        let sweepDegrees = 240.0
+
+        let composed = NSImage(size: NSSize(width: totalWidth, height: 18), flipped: false) { _ in
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
+
+            if let baseIcon {
+                baseIcon.draw(in: NSRect(x: 0, y: 0, width: 18, height: 18), from: .zero, operation: .sourceOver, fraction: 1)
+            }
+
+            let center = NSPoint(x: 18 + gap + spinnerDiameter / 2, y: 9)
+            let radius = spinnerDiameter / 2 - 1.0
+            let lineWidth: CGFloat = 1.6
+
+            let track = NSBezierPath()
+            track.appendArc(withCenter: center, radius: radius, startAngle: 0, endAngle: 360, clockwise: false)
+            track.lineWidth = lineWidth
+            NSColor.black.withAlphaComponent(0.22).setStroke()
+            track.stroke()
+
+            let arc = NSBezierPath()
+            arc.appendArc(
+                withCenter: center,
+                radius: radius,
+                startAngle: CGFloat(startDegrees),
+                endAngle: CGFloat(startDegrees - sweepDegrees),
+                clockwise: true
+            )
+            arc.lineWidth = lineWidth
+            arc.lineCapStyle = .round
+            NSColor.black.withAlphaComponent(0.95).setStroke()
+            arc.stroke()
+
+            return true
+        }
+        composed.isTemplate = true
+        composed.accessibilityDescription = source.label
+        statusSpinnerCache[key] = composed
+        return composed
+    }
+
+    private static func renderSVG(named logoName: String,
+                                  contentSize: CGFloat,
+                                  accessibilityDescription: String?) -> NSImage? {
         var roots = [Bundle.main.resourceURL].compactMap { $0 }
         #if DEBUG
         let development = URL(fileURLWithPath: #filePath)
@@ -15,13 +94,12 @@ enum ProviderLogo {
             .appendingPathComponent("Resources")
         roots.append(development)
         #endif
-        let logoName = SourceRegistry.descriptor(for: source)?.logoName ?? source.rawValue
         let urls = roots.map { $0.appendingPathComponent("Logos/\(logoName).svg") }
         guard let svg = urls.compactMap({ try? String(contentsOf: $0, encoding: .utf8) }).first,
               let path = parsePath(svg) else { return nil }
         let bounds = path.bounds
         guard bounds.width > 0, bounds.height > 0 else { return nil }
-        let scale = 16 / max(bounds.width, bounds.height)
+        let scale = contentSize / max(bounds.width, bounds.height)
         let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
             NSGraphicsContext.saveGraphicsState()
             defer { NSGraphicsContext.restoreGraphicsState() }
@@ -36,7 +114,7 @@ enum ProviderLogo {
             return true
         }
         image.isTemplate = true
-        cache[source] = image
+        image.accessibilityDescription = accessibilityDescription
         return image
     }
 

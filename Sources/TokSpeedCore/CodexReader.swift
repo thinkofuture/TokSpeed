@@ -13,7 +13,7 @@ enum CodexHome {
 
     static func recentRollouts(in rootPath: String = CodexHome.path,
                                 within window: TimeInterval = SpeedSummary.multiSessionWindow,
-                                now: Date = Date(), limit: Int = 8,
+                                now: Date = Date(), limit: Int = 24,
                                 recentPartitionsOnly: Bool = false, keeping tracked: [URL] = []) -> [URL] {
         let fm = FileManager.default
         let cutoff = window > 0 ? now.addingTimeInterval(-window) : Date.distantFuture
@@ -194,7 +194,7 @@ final class CodexMultiReader: SpeedSourceReader {
         if fullScan || now.timeIntervalSince(lastScan) >= 5 {
             lastScan = now
             if fullScan { lastFullScan = now }
-            let urls = CodexHome.recentRollouts(in: home, now: now,
+            let urls = CodexHome.recentRollouts(in: home, within: SpeedSummary.aggregationHistoryWindow, now: now,
                 recentPartitionsOnly: !fullScan, keeping: trackedURLs)
             trackedURLs = urls
             let keep = Set(urls.map(\.path))
@@ -225,7 +225,8 @@ final class CodexMultiReader: SpeedSourceReader {
         for reader in all {
             let sid = reader.sessionID.isEmpty ? (CodexHome.sessionID(fromRolloutPath: reader.path) ?? reader.path) : reader.sessionID
             guard seen.insert(sid).inserted else { continue }
-            let active = reader.isActive(at: now)
+            let state = reader.activityState(at: now)
+            let active = state.isRunning
             let lastSample = reader.samples.last
             let activityAt = max(active ? reader.lastActivityAt : .distantPast, lastSample?.completedAt ?? .distantPast)
             guard active || (lastSample != nil && now.timeIntervalSince(activityAt) <= SpeedSummary.multiSessionWindow) else { continue }
@@ -237,7 +238,10 @@ final class CodexMultiReader: SpeedSourceReader {
                 live: reader.liveTPS(now: now),
                 last: lastSample?.effectiveTPS,
                 activityAt: activityAt,
-                inFlightStart: active ? (reader.turnStart ?? reader.inFlightStart) : nil
+                inFlightStart: active ? (reader.turnStart ?? reader.inFlightStart) : nil,
+                state: state,
+                startedAt: reader.sessionStartedAt,
+                isSubagent: reader.isChildOrFork
             ))
         }
         sessions = built
@@ -262,8 +266,28 @@ final class CodexMultiReader: SpeedSourceReader {
             inFlightStart: active ? (turnStart ?? primary?.inFlightStart) : nil,
             liveSpeed: live,
             hasData: !samples.isEmpty || active,
-            diagnostic: SourceDiagnostic(source: source, path: diagPath, status: status, sampleCount: samples.count)
+            diagnostic: SourceDiagnostic(source: source, path: diagPath, status: status, sampleCount: samples.count),
+            callIntervals: collectCallIntervals()
         )
+    }
+
+    private func collectCallIntervals() -> [CallInterval] {
+        var seen = Set<String>()
+        var result: [CallInterval] = []
+        for reader in readers.values {
+            let sid = reader.sessionID.isEmpty ? (CodexHome.sessionID(fromRolloutPath: reader.path) ?? reader.path) : reader.sessionID
+            for (sample, id) in zip(reader.samples, reader.sampleIDs) {
+                guard seen.insert(id).inserted else { continue }
+                let interval = CallInterval(
+                    sessionID: sid,
+                    startedAt: sample.startedAt,
+                    completedAt: sample.completedAt,
+                    output: sample.output
+                )
+                if interval.isValid { result.append(interval) }
+            }
+        }
+        return result
     }
 
     func completedSpeedSamples(now: Date = Date()) -> [SpeedHistorySample] {
@@ -322,6 +346,7 @@ final class RolloutLineMachine {
 
     private(set) var inFlightStart: Date?
     private(set) var turnOpen = false
+    private(set) var firstEventAt: Date?
     private(set) var lastEventAt: Date?
     private(set) var turnStart: Date?
     private(set) var turnOutput: Int64 = 0
@@ -332,11 +357,17 @@ final class RolloutLineMachine {
     private var generatedEnd: Date?
 
     private var sawFirstSessionMeta = false
-    private var isChildOrFork = false
+    private(set) var isChildOrFork = false
     private var childStartTimestamp: Double?
     private var sawParentReplayMeta = false
     private var sawChildActivityAfterMeta = false
     private var prevCumulative: Int64?
+    private var pendingToolCallIDs: Set<String> = []
+    private var awaitingAnonymousToolCall = false
+
+    var isRunningTool: Bool {
+        turnOpen && (!pendingToolCallIDs.isEmpty || awaitingAnonymousToolCall)
+    }
 
     init(sessionID: String = "", startedMidFile: Bool = false) {
         self.sessionID = sessionID
@@ -350,6 +381,7 @@ final class RolloutLineMachine {
         firstUserMessage = ""
         inFlightStart = nil
         turnOpen = false
+        firstEventAt = nil
         lastEventAt = nil
         turnStart = nil
         turnOutput = 0
@@ -363,6 +395,8 @@ final class RolloutLineMachine {
         sawParentReplayMeta = false
         sawChildActivityAfterMeta = false
         prevCumulative = nil
+        pendingToolCallIDs.removeAll()
+        awaitingAnonymousToolCall = false
     }
 
     func restoreState(_ encoded: String) {
@@ -429,6 +463,7 @@ final class RolloutLineMachine {
                 if let tsText = row["timestamp"] as? String,
                    let ts = ISO8601DateParser.parse(tsText) {
                     childStartTimestamp = ts.timeIntervalSince1970
+                    if firstEventAt == nil { firstEventAt = ts }
                 }
                 isChildOrFork = Self.isChildOrForkMeta(payload)
             }
@@ -455,6 +490,7 @@ final class RolloutLineMachine {
         let payloadType = (payload["type"] as? String) ?? ""
 
         if type == "session_meta" {
+            if firstEventAt == nil { firstEventAt = ts }
             lastEventAt = ts
             if !sawFirstSessionMeta {
                 sawFirstSessionMeta = true
@@ -508,6 +544,7 @@ final class RolloutLineMachine {
             return nil
         }
 
+        if firstEventAt == nil { firstEventAt = ts }
         lastEventAt = ts
         var produced: (sample: Sample, sampleID: String)?
 
@@ -526,12 +563,15 @@ final class RolloutLineMachine {
                 let cleaned = msg.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cleaned.isEmpty { firstUserMessage = cleaned }
             }
+            clearPendingTools()
             if generatedEnd == nil { samplingStart = ts }
             if !turnOpen { beginTurn(at: ts) }
         case ("event_msg", "task_complete"), ("event_msg", "turn_aborted"):
             turnOpen = false
             inFlightStart = nil
+            clearPendingTools()
         case ("response_item", _):
+            trackToolCallState(payload)
             if isGenerated(payload) {
                 if firstGeneratedAt == nil { firstGeneratedAt = ts }
                 generatedEnd = ts
@@ -645,6 +685,41 @@ final class RolloutLineMachine {
         turnStart = ts
         turnOutput = 0
         turnGenSeconds = 0
+        clearPendingTools()
+    }
+
+    private func clearPendingTools() {
+        pendingToolCallIDs.removeAll()
+        awaitingAnonymousToolCall = false
+    }
+
+    private func trackToolCallState(_ payload: [String: Any]) {
+        let type = (payload["type"] as? String) ?? ""
+        let role = (payload["role"] as? String) ?? ""
+        if type.hasSuffix("_call") {
+            // Server-side web search calls complete inline without a paired *_call_output item.
+            guard type != "web_search_call" else { return }
+            if let callID = payload["call_id"] as? String, !callID.isEmpty {
+                pendingToolCallIDs.insert(callID)
+            } else {
+                awaitingAnonymousToolCall = true
+            }
+            return
+        }
+        if type.hasSuffix("_call_output") {
+            if let callID = payload["call_id"] as? String, !callID.isEmpty {
+                pendingToolCallIDs.remove(callID)
+            } else {
+                awaitingAnonymousToolCall = false
+            }
+            if pendingToolCallIDs.isEmpty {
+                awaitingAnonymousToolCall = false
+            }
+            return
+        }
+        if type == "reasoning" || (type == "message" && (role == "assistant" || role == "user")) {
+            clearPendingTools()
+        }
     }
 
     private func isGenerated(_ payload: [String: Any]) -> Bool {
@@ -704,14 +779,22 @@ final class RolloutReader {
     private(set) var path = ""
     private var machine = RolloutLineMachine()
 
+    private static let activeTimeoutSeconds: TimeInterval = 5 * 60
+
     var model: String { machine.model }
     var sessionID: String { machine.sessionID }
     var firstUserMessage: String { machine.firstUserMessage }
     var inFlightStart: Date? { machine.inFlightStart }
+    var isChildOrFork: Bool { machine.isChildOrFork }
+    var sessionStartedAt: Date? { machine.turnStart ?? machine.firstEventAt ?? samples.first?.startedAt }
     var lastActivityAt: Date { max(samples.last?.completedAt ?? .distantPast, machine.lastEventAt ?? .distantPast) }
+    func activityState(at now: Date) -> SessionActivityState {
+        guard machine.turnOpen, let lastEventAt = machine.lastEventAt else { return .idle }
+        guard abs(now.timeIntervalSince(lastEventAt)) < Self.activeTimeoutSeconds else { return .idle }
+        return machine.isRunningTool ? .runningTool : .generating
+    }
     func isActive(at now: Date) -> Bool {
-        guard machine.turnOpen, let lastEventAt = machine.lastEventAt else { return false }
-        return abs(now.timeIntervalSince(lastEventAt)) < 15 * 60
+        activityState(at: now).isRunning
     }
     var turnActive: Bool { isActive(at: Date()) }
     var turnStart: Date? { machine.turnStart }

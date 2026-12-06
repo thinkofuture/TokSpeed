@@ -412,7 +412,7 @@ final class MenuAndDiagnosticsTests: XCTestCase {
 
         let settings = delegate.prepareSettings()
         defer { settings.window?.close() }
-        XCTAssertEqual(settings.generalGrid.numberOfRows, 3)
+        XCTAssertEqual(settings.generalGrid.numberOfRows, 4)
         XCTAssertEqual(settings.idleTodayTokensCheckbox.state, .off)
         XCTAssertEqual(settings.concurrentActiveCheckbox.state, .off)
 
@@ -428,9 +428,11 @@ final class MenuAndDiagnosticsTests: XCTestCase {
         )
         delegate.setTodayUsageForTesting(today)
 
-        // Default: idle stays lightning-only with empty title, while tooltip includes today's tokens.
+        // Default: idle stays TokSpeed-logo-only with empty title, while tooltip includes today's tokens.
         delegate.applySnapshot(.empty(installedSources: [.claude, .codex, .opencode]))
-        XCTAssertEqual(delegate.currentSymbol, "bolt.fill")
+        XCTAssertEqual(delegate.currentSymbol, "logo-tokspeed")
+        XCTAssertEqual(statusItem.button?.image?.isTemplate, true)
+        XCTAssertEqual(statusItem.button?.image?.size, NSSize(width: 18, height: 18))
         XCTAssertEqual(statusItem.button?.attributedTitle.string, "")
         XCTAssertTrue(statusItem.button?.toolTip?.contains(Fmt.int(1_240_000)) == true)
 
@@ -439,7 +441,7 @@ final class MenuAndDiagnosticsTests: XCTestCase {
         send(settings.idleTodayTokensCheckbox)
         XCTAssertTrue(delegate.showIdleTodayTokens)
         XCTAssertTrue(defaults.bool(forKey: "showIdleTodayTokens"))
-        XCTAssertEqual(delegate.currentSymbol, "bolt.fill")
+        XCTAssertEqual(delegate.currentSymbol, "logo-tokspeed")
         XCTAssertEqual(statusItem.button?.attributedTitle.string, " " + Fmt.compact(Int64(1_240_000)))
 
         // Zero today total stays quiet even when the idle toggle is enabled.
@@ -455,7 +457,7 @@ final class MenuAndDiagnosticsTests: XCTestCase {
         delegate.display = .iconOnly
         delegate.updateTitle(now: now)
         XCTAssertEqual(statusItem.button?.attributedTitle.string, "")
-        XCTAssertEqual(delegate.currentSymbol, "bolt.fill")
+        XCTAssertEqual(delegate.currentSymbol, "logo-tokspeed")
         delegate.display = .speedAndUnit
         delegate.updateTitle(now: now)
         XCTAssertEqual(statusItem.button?.attributedTitle.string, " " + Fmt.compact(Int64(1_240_000)))
@@ -504,9 +506,30 @@ final class MenuAndDiagnosticsTests: XCTestCase {
         delegate.display = .iconOnly
         delegate.updateTitle(now: now)
         XCTAssertEqual(statusItem.button?.attributedTitle.string, "")
-        XCTAssertEqual(delegate.currentSymbol, "bolt.fill")
+        XCTAssertEqual(delegate.currentSymbol, "logo-tokspeed")
 
-        // Single active tool never shows "+0".
+        // Primary waiting for first speed with another active tool: spinner replaces "6 s", concurrent "+1" still shown.
+        let waitingPrimary = makeActiveSnapshot(source: .opencode, speed: nil, elapsed: 6, now: now.addingTimeInterval(1))
+        delegate.display = .speedAndUnit
+        delegate.applySnapshot(AppSnapshot(
+            installedSources: [.claude, .codex, .opencode],
+            snapshots: [.opencode: waitingPrimary, .claude: claudeSnap],
+            cursorHookStatus: .notInstalled,
+            hermesPluginStatus: .notInstalled,
+            capturedAt: now.addingTimeInterval(1)
+        ))
+        XCTAssertEqual(delegate.currentSymbol, "spinner-opencode")
+        XCTAssertTrue(delegate.testStatusSpinnerIsActive)
+        XCTAssertEqual(statusItem.button?.attributedTitle.string, " +1")
+        XCTAssertTrue(statusItem.button?.toolTip?.contains("OpenCode") == true)
+
+        // Sleep stops the spinner timer; wake restores it while still waiting.
+        delegate.handleSleep()
+        XCTAssertFalse(delegate.testStatusSpinnerIsActive)
+        delegate.handleWake()
+        XCTAssertTrue(delegate.testStatusSpinnerIsActive)
+
+        // Single active tool never shows "+0" and stops spinner once speed arrives.
         delegate.display = .speedAndUnit
         delegate.applySnapshot(AppSnapshot(
             installedSources: [.claude, .codex, .opencode],
@@ -515,6 +538,8 @@ final class MenuAndDiagnosticsTests: XCTestCase {
             hermesPluginStatus: .notInstalled,
             capturedAt: now
         ))
+        XCTAssertFalse(delegate.testStatusSpinnerIsActive)
+        XCTAssertEqual(delegate.currentSymbol, "logo-claude")
         XCTAssertEqual(statusItem.button?.attributedTitle.string, " 113 tok/s")
     }
 

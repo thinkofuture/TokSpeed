@@ -583,4 +583,79 @@ final class MultiToolLayoutAndRegistryTests: XCTestCase {
             XCTAssertFalse(lmstudioPath.contains(barPoint), "LM Studio inner pill cutout at \(barPoint) must remain hollow")
         }
     }
+
+    func testTokSpeedAppStatusLogoParseAndRenderGeometry() throws {
+        let logosRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Resources/Logos")
+
+        let svg = try String(contentsOf: logosRoot.appendingPathComponent("tokspeed.svg"), encoding: .utf8)
+        XCTAssertTrue(svg.contains(#"fill="white""#), "tokspeed.svg must specify fill=\"white\"")
+        XCTAssertTrue(svg.contains(#"fill-rule="evenodd""#), "tokspeed.svg must use evenodd winding rule")
+        XCTAssertTrue(svg.contains("viewBox=\""), "tokspeed.svg must specify viewBox")
+        let lowered = svg.lowercased()
+        for token in ["<rect", "<circle", "<ellipse", "<polygon", "<polyline", "<line", "<style", "<defs", "transform", "stroke"] {
+            XCTAssertFalse(lowered.contains(token), "tokspeed.svg must not contain \(token)")
+        }
+        let dRegex = try NSRegularExpression(pattern: #"\bd="([^"]+)""#)
+        let matches = dRegex.matches(in: svg, range: NSRange(svg.startIndex..., in: svg))
+        XCTAssertEqual(matches.count, 1)
+        let d = String(svg[Range(matches[0].range(at: 1), in: svg)!])
+        XCTAssertFalse(d.contains("A") || d.contains("a"), "tokspeed.svg must not contain arc commands A/a")
+
+        let parsed = try XCTUnwrap(ProviderLogo.parsePath(svg), "tokspeed.svg failed ProviderLogo.parsePath")
+        XCTAssertEqual(parsed.windingRule, .evenOdd)
+        let bounds = parsed.bounds
+        XCTAssertGreaterThan(bounds.width, 0)
+        XCTAssertGreaterThan(bounds.height, 0)
+        let aspect = bounds.width / bounds.height
+        XCTAssertGreaterThanOrEqual(aspect, 0.7)
+        XCTAssertLessThanOrEqual(aspect, 1.1)
+
+        // Geometry sanity: both eyes filled, face & brick interiors hollow.
+        XCTAssertTrue(parsed.contains(NSPoint(x: 35.2, y: 24.0)), "TokSpeed mascot left eye must be filled")
+        XCTAssertTrue(parsed.contains(NSPoint(x: 49.6, y: 21.1)), "TokSpeed mascot right eye must be filled")
+        XCTAssertFalse(parsed.contains(NSPoint(x: 40.0, y: 38.0)), "TokSpeed mascot head interior must remain hollow")
+        XCTAssertFalse(parsed.contains(NSPoint(x: 67.0, y: 57.5)), "TokSpeed middle brick face must remain hollow")
+        XCTAssertFalse(parsed.contains(NSPoint(x: 66.0, y: 67.5)), "TokSpeed bottom brick face must remain hollow")
+
+        let image = try XCTUnwrap(ProviderLogo.appLogo(), "ProviderLogo.appLogo() must not be nil")
+        XCTAssertTrue(image.isTemplate)
+        XCTAssertEqual(image.size, NSSize(width: 18, height: 18))
+        XCTAssertEqual(image.accessibilityDescription, "TokSpeed")
+
+        let dim = 36
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: dim,
+            pixelsHigh: dim,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        )!
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSColor.clear.setFill()
+        NSRect(x: 0, y: 0, width: dim, height: dim).fill(using: .copy)
+        image.draw(in: NSRect(x: 0, y: 0, width: dim, height: dim))
+        NSGraphicsContext.restoreGraphicsState()
+
+        var inked = 0
+        for y in 0..<dim {
+            for x in 0..<dim {
+                if let color = rep.colorAt(x: x, y: y), color.alphaComponent > 0.25 {
+                    inked += 1
+                }
+            }
+        }
+        let coverage = Double(inked) / Double(dim * dim)
+        XCTAssertGreaterThan(coverage, 0.15, "tokspeed.svg rendered too sparse (coverage=\(coverage))")
+        XCTAssertLessThan(coverage, 0.75, "tokspeed.svg rendered too dense (coverage=\(coverage))")
+    }
 }
