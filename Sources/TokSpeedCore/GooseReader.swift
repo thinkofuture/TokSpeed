@@ -1082,7 +1082,7 @@ final class GooseUsageCollector: UsageSourceCollector {
             if let cp = savedCheckpoints[dbInfo.path],
                cp.parserVersion == Self.parserVersion,
                cp.complete,
-               cp.progress == dbInfo.stamp.fingerprint {
+               dbInfo.stamp.matches(savedFingerprint: cp.progress) {
                 skippedUnchangedDBs.append(dbInfo)
                 continue
             }
@@ -1147,7 +1147,7 @@ final class GooseUsageCollector: UsageSourceCollector {
                   cp.complete else {
                 return true
             }
-            return cp.progress != file.stamp.fingerprint
+            return !file.stamp.matches(savedFingerprint: cp.progress)
         }.sorted { lhs, rhs in
             if lhs.modifiedAt != rhs.modifiedAt { return lhs.modifiedAt > rhs.modifiedAt }
             return lhs.path < rhs.path

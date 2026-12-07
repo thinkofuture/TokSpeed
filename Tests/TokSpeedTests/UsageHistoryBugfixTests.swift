@@ -915,4 +915,347 @@ final class UsageHistoryBugfixTests: XCTestCase {
         XCTAssertEqual(buckets.first?.output, 22)
         XCTAssertEqual(store.checkpoint(source: "antigravity", location: convPath)?.complete, true)
     }
+
+    // Performance regression: HistoryStore must reuse persistent read/write SQLite connections
+    // and support single-transaction batch commits instead of open/close WAL checkpoint storms.
+    func testHistoryStorePersistentConnectionsAndBatchCommits() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TokSpeedPersistentConn-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let store = HistoryStore(path: root.appendingPathComponent("history.sqlite").path)
+        XCTAssertEqual(store.connectionOpenCount, 1, "init should open only the persistent write connection")
+
+        let now = Date(timeIntervalSince1970: 1_775_000_000)
+        // Perform 20 individual usage commits and 20 reads — connections must stay reused (<= 2 total).
+        for i in 0..<20 {
+            let bucket = UsageBucket(
+                source: .antigravity,
+                scope: "call:reuse-\(i)",
+                model: "gemini-test",
+                kind: .call,
+                start: now.addingTimeInterval(Double(i)),
+                input: 100,
+                inputReported: true,
+                cachedInput: 10,
+                output: 20,
+                reasoning: 0,
+                total: nil,
+                complete: true
+            )
+            let cp = IngestCheckpoint(
+                source: "antigravity",
+                location: "/tmp/conv-\(i).db",
+                progress: "\(i);stamp-\(i)",
+                parserVersion: "3",
+                complete: true,
+                updatedAt: now
+            )
+            XCTAssertTrue(store.saveUsageCommit([bucket], checkpoint: cp))
+            _ = store.checkpoint(source: "antigravity", location: "/tmp/conv-\(i).db")
+            _ = store.todayUsageTotal(now: now)
+        }
+        XCTAssertEqual(store.connectionOpenCount, 2,
+                       "Repeated reads and writes must reuse persistent write + read SQLite connections")
+        XCTAssertEqual(store.commitCount, 20)
+
+        // Batch usage commit writes multiple conversations + checkpoints in ONE transaction.
+        let commitsBeforeBatch = store.commitCount
+        let usageBatches: [(buckets: [UsageBucket], checkpoint: IngestCheckpoint)] = (0..<5).map { idx in
+            let bucket = UsageBucket(
+                source: .antigravity,
+                scope: "call:batch-\(idx)",
+                model: "gemini-test",
+                kind: .call,
+                start: now.addingTimeInterval(Double(100 + idx)),
+                input: 50,
+                inputReported: true,
+                cachedInput: nil,
+                output: 15,
+                reasoning: 0,
+                total: nil,
+                complete: true
+            )
+            let cp = IngestCheckpoint(
+                source: "antigravity",
+                location: "/tmp/batch-\(idx).db",
+                progress: "1;batch-\(idx)",
+                parserVersion: "3",
+                complete: true,
+                updatedAt: now
+            )
+            return ([bucket], cp)
+        }
+        let usageResult = store.saveUsageBatches(usageBatches)
+        XCTAssertTrue(usageResult.committed)
+        XCTAssertEqual(usageResult.written, 5)
+        XCTAssertEqual(store.commitCount, commitsBeforeBatch + 1, "saveUsageBatches must commit in a single transaction")
+        XCTAssertEqual(store.checkpoints(source: "antigravity").count, 25)
+
+        // Batch speed commit writes multiple speed samples + checkpoints in ONE transaction.
+        let commitsBeforeSpeed = store.commitCount
+        let speedBatches: [(samples: [SpeedHistorySample], checkpoint: IngestCheckpoint)] = (0..<4).map { idx in
+            let sample = SpeedHistorySample(
+                source: .antigravity,
+                sampleID: "speed-batch-\(idx)",
+                completedAt: now.addingTimeInterval(Double(200 + idx)),
+                output: 120,
+                duration: 2.0,
+                speed: 60.0,
+                basis: .stream,
+                model: "gemini-test",
+                firstToken: 0.4
+            )
+            let cp = IngestCheckpoint(
+                source: "antigravity:speed",
+                location: "/tmp/speed-\(idx).db",
+                progress: "k;\(idx);s-\(idx)",
+                parserVersion: "1",
+                complete: true,
+                updatedAt: now
+            )
+            return ([sample], cp)
+        }
+        let speedResult = store.saveSpeedBatches(speedBatches)
+        XCTAssertTrue(speedResult.committed)
+        XCTAssertEqual(speedResult.inserted, 4)
+        XCTAssertEqual(store.commitCount, commitsBeforeSpeed + 1, "saveSpeedBatches must commit in a single transaction")
+        XCTAssertEqual(store.speedSamples(query: .init(sources: [.antigravity])).count, 4)
+        XCTAssertEqual(store.connectionOpenCount, 2)
+
+        // Explicit close followed by read lazily reopens cleanly.
+        store.close()
+        XCTAssertEqual(store.usageBuckets(query: .init(sources: [.antigravity])).count, 25)
+        XCTAssertEqual(store.connectionOpenCount, 3)
+    }
+
+    // Performance regression: empty WAL creation/touch and metadata-only ctime changes must not
+    // invalidate SQLiteDatabaseStamp, and legacy 5-field / 0-byte-WAL checkpoints must match.
+    func testSQLiteDatabaseStampIgnoresEmptyWALAndCtimeAndMatchesLegacy() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TokSpeedStamp-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let dbPath = root.appendingPathComponent("conv.db").path
+        let walPath = dbPath + "-wal"
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbPath, &db), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, "PRAGMA journal_mode=WAL; CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);", nil, nil, nil), SQLITE_OK)
+        sqlite3_close_v2(db)
+        db = nil
+
+        // Clean close removes -wal; stamp should have no active WAL.
+        let stampNoWAL = try XCTUnwrap(SQLiteDatabaseStamp(dbPath))
+        XCTAssertTrue(stampNoWAL.fingerprint.hasSuffix("|-"))
+
+        // Opening read-only or creating an empty 0-byte WAL must NOT change the stamp.
+        FileManager.default.createFile(atPath: walPath, contents: Data())
+        let stampEmptyWAL = try XCTUnwrap(SQLiteDatabaseStamp(dbPath))
+        XCTAssertEqual(stampNoWAL, stampEmptyWAL, "0-byte WAL must be treated as absent")
+        XCTAssertEqual(stampNoWAL.fingerprint, stampEmptyWAL.fingerprint)
+
+        // Metadata-only chmod (changes ctime, preserves mtime/size) must NOT change the stamp.
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dbPath)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: dbPath)
+        let stampAfterChmod = try XCTUnwrap(SQLiteDatabaseStamp(dbPath))
+        XCTAssertEqual(stampNoWAL, stampAfterChmod, "ctime-only metadata changes must not invalidate stamp")
+
+        // Legacy 5-field (with ctime) + legacy 0-byte WAL fingerprint must match current stamp.
+        let dbFileStamp = try XCTUnwrap(LocalFileStamp(dbPath))
+        let legacyWithEmptyWAL = "\(dbFileStamp.fingerprint):1796000000.123456|16777234:999999:0:1796600000.1:1796600100.2"
+        XCTAssertTrue(stampAfterChmod.matches(savedFingerprint: legacyWithEmptyWAL),
+                      "Legacy ctime + 0-byte WAL checkpoints must match to prevent upgrade rescan storms")
+
+        // Legacy fingerprint with a non-empty WAL (>32 bytes) must NOT match an empty-WAL DB.
+        let legacyWithNonEmptyWAL = "\(dbFileStamp.fingerprint):1796000000.123456|16777234:999999:4152:1796600000.1:1796600100.2"
+        XCTAssertFalse(stampAfterChmod.matches(savedFingerprint: legacyWithNonEmptyWAL),
+                       "Disappearance of a non-empty WAL must still invalidate the stamp")
+
+        // Real WAL write (>32 bytes) MUST change the stamp and fail to match old fingerprint.
+        var writer: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbPath, &writer), SQLITE_OK)
+        defer { sqlite3_close_v2(writer) }
+        XCTAssertEqual(sqlite3_exec(writer, "INSERT INTO t VALUES (2);", nil, nil, nil), SQLITE_OK)
+        let stampWithWALFrames = try XCTUnwrap(SQLiteDatabaseStamp(dbPath))
+        XCTAssertNotEqual(stampWithWALFrames, stampNoWAL)
+        XCTAssertFalse(stampWithWALFrames.matches(savedFingerprint: stampNoWAL.fingerprint))
+        XCTAssertFalse(stampWithWALFrames.matches(savedFingerprint: legacyWithEmptyWAL))
+    }
+
+    // Performance regression: AntigravityUsageCollector & AntigravitySpeedBackfiller batch writes
+    // into single transactions, respect batchLimit newest-first, stay complete on clean-closed WAL DBs,
+    // and perform zero DB reads/commits on idle passes (including after ctime-only changes).
+    func testAntigravityCollectorsBatchingEmptyWALAndIdleZeroCommits() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TokSpeedAgBatch-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let convDir = root.appendingPathComponent("conversations", isDirectory: true)
+        try FileManager.default.createDirectory(at: convDir, withIntermediateDirectories: true)
+
+        func exec(_ db: OpaquePointer?, _ sql: String) throws {
+            guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+                throw NSError(domain: "AntigravityBatchFixture", code: 1)
+            }
+        }
+        func varint(_ input: UInt64) -> Data {
+            var value = input
+            var bytes = Data()
+            while value >= 128 {
+                bytes.append(UInt8(value & 0x7f) | 0x80)
+                value >>= 7
+            }
+            bytes.append(UInt8(value))
+            return bytes
+        }
+        func fieldInt(_ number: UInt64, _ value: UInt64) -> Data { varint(number << 3) + varint(value) }
+        func fieldBytes(_ number: UInt64, _ data: Data) -> Data {
+            varint((number << 3) | 2) + varint(UInt64(data.count)) + data
+        }
+        func hex(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
+        func stepBlob(endSec: UInt64, input: UInt64, output: UInt64, responseID: String) -> String {
+            let startDuration = fieldBytes(1, fieldInt(1, endSec - 2))
+            let endDuration = fieldBytes(7, fieldInt(1, endSec))
+            let usage = fieldInt(2, input) + fieldInt(3, output) + fieldBytes(11, Data(responseID.utf8))
+            let modelInfo = fieldBytes(24, fieldBytes(12, Data("gemini-batch".utf8)))
+            return "X'\(hex(startDuration + endDuration + fieldBytes(9, usage) + modelInfo))'"
+        }
+        func genBlob(output: UInt64, responseID: String) -> String {
+            let usage = fieldInt(3, output) + fieldBytes(11, Data(responseID.utf8))
+            let ttft = fieldBytes(11, fieldInt(1, 1))
+            let stream = fieldBytes(12, fieldInt(1, 1))
+            let model = fieldBytes(21, Data("gemini-batch".utf8))
+            let chat = fieldBytes(4, usage) + ttft + stream + model
+            return "X'\(hex(fieldBytes(1, chat) + fieldBytes(2, varint(0))))'"
+        }
+
+        let ids = [
+            "10000000-0000-4000-8000-000000000001",
+            "10000000-0000-4000-8000-000000000002",
+            "10000000-0000-4000-8000-000000000003",
+            "10000000-0000-4000-8000-000000000004",
+            "10000000-0000-4000-8000-000000000005"
+        ]
+        let summaryPath = root.appendingPathComponent("conversation_summaries.db").path
+        var summaryDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(summaryPath, &summaryDB), SQLITE_OK)
+        try exec(summaryDB, "PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries (conversation_id TEXT);")
+        for (i, id) in ids.enumerated() {
+            try exec(summaryDB, "INSERT INTO conversation_summaries VALUES ('\(id)');")
+            let convPath = convDir.appendingPathComponent("\(id).db").path
+            var convDB: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(convPath, &convDB), SQLITE_OK)
+            try exec(convDB, """
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB, step_type INTEGER, status INTEGER);
+                CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+                INSERT INTO steps VALUES (0, \(stepBlob(endSec: 1_776_000_000 + UInt64(i * 10), input: 100, output: 40, responseID: "r-\(i)")), 15, 3);
+                INSERT INTO gen_metadata VALUES (0, \(genBlob(output: 40, responseID: "r-\(i)")));
+                """)
+            // Clean close so no -wal file exists on disk initially!
+            sqlite3_close_v2(convDB)
+            let mtime = Date(timeIntervalSince1970: 1_776_000_000 + Double(i * 60))
+            try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: convPath)
+        }
+        sqlite3_close_v2(summaryDB)
+
+        let store = HistoryStore(path: root.appendingPathComponent("history.sqlite").path)
+        let usageCollector = AntigravityUsageCollector(roots: { [root.path] }, batchLimit: 3)
+        let now = Date(timeIntervalSince1970: 1_776_001_000)
+
+        // Pass 1: scans 3 newest conversations and commits all 3 in ONE transaction.
+        let report1 = usageCollector.collectWithReport(store: store, now: now)
+        XCTAssertEqual(report1.usagePhase, .ok)
+        XCTAssertEqual(report1.usageRecordsWritten, 3)
+        XCTAssertNotNil(report1.detail)
+        XCTAssertEqual(store.commitCount, 1, "3 conversations must be committed in 1 batched transaction")
+        let cps1 = store.checkpoints(source: "antigravity")
+        XCTAssertEqual(cps1.count, 3)
+        XCTAssertTrue(cps1.values.allSatisfy(\.complete),
+                      "Clean-closed WAL DBs must land complete=true on the very first pass")
+
+        // Pass 2: drains remaining 2 conversations in ONE transaction.
+        let report2 = usageCollector.collectWithReport(store: store, now: now.addingTimeInterval(60))
+        XCTAssertEqual(report2.usagePhase, .ok)
+        XCTAssertEqual(report2.usageRecordsWritten, 2)
+        XCTAssertNil(report2.detail)
+        XCTAssertEqual(store.commitCount, 2, "Remaining 2 conversations must be committed in 1 batched transaction")
+
+        // Pass 3 (idle) + metadata-only chmod: ZERO DB opens and ZERO commits.
+        let readsBeforeIdle = usageCollector.databaseReadCount
+        let commitsBeforeIdle = store.commitCount
+        let firstConvPath = convDir.appendingPathComponent("\(ids[0]).db").path
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: firstConvPath)
+        let report3 = usageCollector.collectWithReport(store: store, now: now.addingTimeInterval(120))
+        XCTAssertEqual(report3.usagePhase, .ok)
+        XCTAssertEqual(report3.usageRecordsWritten, 0)
+        XCTAssertEqual(usageCollector.databaseReadCount, readsBeforeIdle, "Idle pass must not reopen any conversation DB")
+        XCTAssertEqual(store.commitCount, commitsBeforeIdle, "Idle pass must perform zero SQLite commits")
+
+        // AntigravitySpeedBackfiller: all 5 conversations commit in ONE transaction, idle pass = 0 reads & 0 commits.
+        let speedBackfiller = AntigravitySpeedBackfiller(roots: { [root.path] }, batchLimit: 60)
+        let commitsBeforeSpeed = store.commitCount
+        let speedReport1 = speedBackfiller.backfill(store: store, now: now)
+        XCTAssertEqual(speedReport1.speedBackfillPhase, .ok)
+        XCTAssertEqual(speedReport1.speedSamplesWritten, 5)
+        XCTAssertEqual(store.commitCount, commitsBeforeSpeed + 1,
+                       "All 5 Antigravity speed backfill conversations must commit in 1 batched transaction")
+
+        let speedReadsBeforeIdle = speedBackfiller.databaseReadCount
+        let speedCommitsBeforeIdle = store.commitCount
+        let speedReport2 = speedBackfiller.backfill(store: store, now: now.addingTimeInterval(60))
+        XCTAssertEqual(speedReport2.speedBackfillPhase, .ok)
+        XCTAssertEqual(speedReport2.speedSamplesWritten, 0)
+        XCTAssertEqual(speedBackfiller.databaseReadCount, speedReadsBeforeIdle)
+        XCTAssertEqual(store.commitCount, speedCommitsBeforeIdle)
+    }
+
+    // Performance regression: AntigravityReader throttles full conversations/ directory scans
+    // across 1s ticks while still detecting newly created DBs immediately via directory stamp.
+    func testAntigravityReaderThrottlesDirectoryScansAndDetectsNewFilesImmediately() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TokSpeedAgDirThrottle-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let convDir = root.appendingPathComponent("conversations", isDirectory: true)
+        try FileManager.default.createDirectory(at: convDir, withIntermediateDirectories: true)
+
+        func exec(_ db: OpaquePointer?, _ sql: String) throws {
+            guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+                throw NSError(domain: "AntigravityThrottleFixture", code: 1)
+            }
+        }
+        let summaryPath = root.appendingPathComponent("conversation_summaries.db").path
+        var summaryDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(summaryPath, &summaryDB), SQLITE_OK)
+        try exec(summaryDB, "CREATE TABLE conversation_summaries (conversation_id TEXT, status TEXT, last_modified_time INTEGER);")
+        sqlite3_close_v2(summaryDB)
+
+        let reader = AntigravityReader(root: root.path)
+        let base = Date(timeIntervalSince1970: 1_780_000_000)
+
+        // Five 1-second ticks with unchanged directory -> only 1 full directory scan.
+        for offset in 0..<5 {
+            reader.poll(forceScan: false, now: base.addingTimeInterval(Double(offset)))
+        }
+        XCTAssertEqual(reader.fullDirectoryScanCount, 1,
+                       "Unchanged conversations/ directory must not be re-enumerated on every 1s tick")
+
+        // Creating a new conversation DB updates directory mtime -> immediate full scan on next tick.
+        let newID = "20000000-0000-4000-8000-000000000001"
+        let newPath = convDir.appendingPathComponent("\(newID).db").path
+        var convDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(newPath, &convDB), SQLITE_OK)
+        try exec(convDB, "CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB, step_type INTEGER, status INTEGER); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);")
+        sqlite3_close_v2(convDB)
+
+        reader.poll(forceScan: false, now: base.addingTimeInterval(5))
+        XCTAssertEqual(reader.fullDirectoryScanCount, 2,
+                       "New file in conversations/ must trigger an immediate directory rescan")
+
+        // Advancing 30s triggers the periodic safety rescan.
+        reader.poll(forceScan: false, now: base.addingTimeInterval(36))
+        XCTAssertEqual(reader.fullDirectoryScanCount, 3,
+                       "Periodic 30s interval must trigger a directory rescan")
+    }
 }

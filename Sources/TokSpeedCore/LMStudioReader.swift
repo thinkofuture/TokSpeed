@@ -802,7 +802,7 @@ final class LMStudioUsageCollector: UsageSourceCollector {
                   cp.complete else {
                 return true
             }
-            return cp.progress != file.stamp.fingerprint
+            return !file.stamp.matches(savedFingerprint: cp.progress)
         }.sorted { lhs, rhs in
             if lhs.modifiedAt != rhs.modifiedAt { return lhs.modifiedAt > rhs.modifiedAt }
             return lhs.path < rhs.path
@@ -955,7 +955,7 @@ final class LMStudioSpeedBackfiller: SpeedBackfillSource {
                   cp.complete else {
                 return true
             }
-            return cp.progress != file.stamp.fingerprint
+            return !file.stamp.matches(savedFingerprint: cp.progress)
         }.sorted { lhs, rhs in
             if lhs.modifiedAt != rhs.modifiedAt { return lhs.modifiedAt > rhs.modifiedAt }
             return lhs.path < rhs.path

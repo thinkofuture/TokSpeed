@@ -1130,7 +1130,7 @@ final class QwenUsageCollector: UsageSourceCollector {
             let checkpoint = savedCheckpoints[path]
             let upToDate = checkpoint?.parserVersion == Self.legacyParserVersion
                 && checkpoint?.complete == true
-                && checkpoint?.progress == stamp.fingerprint
+                && checkpoint.map { stamp.matches(savedFingerprint: $0.progress) } == true
             legacyFilesList.append((path, date, stamp, !upToDate))
         }
 

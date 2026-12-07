@@ -297,11 +297,55 @@ final class HistoryStore {
 
     let path: String
     let readQueue = DispatchQueue(label: "io.github.thinkofuture.tokspeed.history-read", qos: .userInitiated)
-    private let lock = NSLock()
+    private let writeLock = NSLock()
+    private let readLock = NSLock()
+    private let openCountLock = NSLock()
+    private var writeDB: OpaquePointer?
+    private var readDB: OpaquePointer?
+    private var _connectionOpenCount = 0
+    private var _commitCount = 0
+
+    /// Total number of underlying SQLite connections opened by this store instance.
+    /// Exposed internally so tests can assert persistent connection reuse.
+    var connectionOpenCount: Int {
+        openCountLock.lock()
+        defer { openCountLock.unlock() }
+        return _connectionOpenCount
+    }
+
+    /// Total number of successful `commit(_:)` transactions executed by this store.
+    /// Exposed internally so tests can assert batching and zero-write idle passes.
+    var commitCount: Int {
+        openCountLock.lock()
+        defer { openCountLock.unlock() }
+        return _commitCount
+    }
 
     init(path: String = HistoryStore.defaultPath()) {
         self.path = path
         createSchema()
+    }
+
+    deinit {
+        close()
+    }
+
+    /// Closes persistent read/write SQLite connections cleanly so WAL checkpoints
+    /// once on shutdown instead of on every individual query or transaction.
+    func close() {
+        readLock.lock()
+        if let db = readDB {
+            sqlite3_close_v2(db)
+            readDB = nil
+        }
+        readLock.unlock()
+
+        writeLock.lock()
+        if let db = writeDB {
+            sqlite3_close_v2(db)
+            writeDB = nil
+        }
+        writeLock.unlock()
     }
 
     func readAsync<T>(deliverOn: DispatchQueue = .main,
@@ -326,16 +370,47 @@ final class HistoryStore {
         }
     }
 
-    private func open() -> OpaquePointer? {
+    private func openConnection() -> OpaquePointer? {
         let directory = (path as NSString).deletingLastPathComponent
         try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
         var db: OpaquePointer?
-        guard sqlite3_open(path, &db) == SQLITE_OK else {
+        guard sqlite3_open(path, &db) == SQLITE_OK, let db else {
             if let db { sqlite3_close_v2(db) }
             return nil
         }
         sqlite3_busy_timeout(db, 2000)
+        // WAL mode persists in the DB header, but synchronous, autocheckpoint,
+        // journal size limit, and temp_store are per-connection settings.
+        _ = exec("""
+            PRAGMA synchronous=NORMAL;
+            PRAGMA wal_autocheckpoint=1000;
+            PRAGMA journal_size_limit=16777216;
+            PRAGMA temp_store=MEMORY;
+            """, on: db)
+        openCountLock.lock()
+        _connectionOpenCount += 1
+        openCountLock.unlock()
         return db
+    }
+
+    private func withWriteConnection<T>(fallback: T, _ body: (OpaquePointer) -> T) -> T {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        if writeDB == nil {
+            writeDB = openConnection()
+        }
+        guard let db = writeDB else { return fallback }
+        return body(db)
+    }
+
+    private func withReadConnection<T>(fallback: T, _ body: (OpaquePointer) -> T) -> T {
+        readLock.lock()
+        defer { readLock.unlock() }
+        if readDB == nil {
+            readDB = openConnection()
+        }
+        guard let db = readDB else { return fallback }
+        return body(db)
     }
 
     private func exec(_ sql: String, on db: OpaquePointer) -> Bool {
@@ -343,111 +418,129 @@ final class HistoryStore {
     }
 
     private func createSchema() {
-        guard let db = open() else { return }
-        defer { sqlite3_close_v2(db) }
-        let schema = """
-            PRAGMA journal_mode=WAL;
-            PRAGMA synchronous=NORMAL;
-            CREATE TABLE IF NOT EXISTS speed_samples (
-                source TEXT NOT NULL,
-                sample_id TEXT NOT NULL,
-                completed_at REAL NOT NULL,
-                output_tokens INTEGER NOT NULL,
-                duration_seconds REAL NOT NULL,
-                tokens_per_second REAL NOT NULL,
-                basis TEXT NOT NULL,
-                model TEXT NOT NULL,
-                first_token_seconds REAL,
-                PRIMARY KEY (source, sample_id)
-            );
-            CREATE INDEX IF NOT EXISTS speed_samples_by_time ON speed_samples(completed_at);
-            CREATE INDEX IF NOT EXISTS speed_samples_by_source ON speed_samples(source, completed_at);
-            CREATE INDEX IF NOT EXISTS speed_samples_by_source_model_time ON speed_samples(source, model, completed_at DESC);
-            CREATE INDEX IF NOT EXISTS speed_samples_by_basis_time ON speed_samples(basis, completed_at DESC);
-            CREATE INDEX IF NOT EXISTS speed_samples_by_model_time ON speed_samples(model, completed_at DESC);
-            CREATE TABLE IF NOT EXISTS usage_buckets (
-                source TEXT NOT NULL,
-                scope TEXT NOT NULL,
-                model TEXT NOT NULL,
-                bucket_kind TEXT NOT NULL,
-                bucket_start REAL NOT NULL,
-                input_tokens INTEGER NOT NULL DEFAULT 0,
-                input_reported INTEGER NOT NULL DEFAULT 1,
-                cached_input_tokens INTEGER,
-                output_tokens INTEGER NOT NULL DEFAULT 0,
-                reasoning_tokens INTEGER NOT NULL DEFAULT 0,
-                total_tokens INTEGER NOT NULL DEFAULT 0,
-                complete INTEGER NOT NULL DEFAULT 1,
-                quality INTEGER NOT NULL DEFAULT 0,
-                project TEXT,
-                PRIMARY KEY (source, scope, model, bucket_kind, bucket_start)
-            );
-            CREATE INDEX IF NOT EXISTS usage_buckets_by_time ON usage_buckets(bucket_start);
-            CREATE INDEX IF NOT EXISTS usage_buckets_by_source_time ON usage_buckets(source, bucket_start DESC);
-            CREATE INDEX IF NOT EXISTS usage_buckets_by_source_model_time ON usage_buckets(source, model, bucket_start DESC);
-            CREATE INDEX IF NOT EXISTS usage_buckets_by_model_time ON usage_buckets(model, bucket_start DESC);
-            CREATE TABLE IF NOT EXISTS ingest_checkpoints (
-                source TEXT NOT NULL,
-                location TEXT NOT NULL,
-                progress TEXT NOT NULL,
-                parser_version TEXT NOT NULL,
-                complete INTEGER NOT NULL DEFAULT 1,
-                updated_at REAL NOT NULL,
-                PRIMARY KEY (source, location)
-            );
-            """
-        _ = exec(schema, on: db)
-        // Inspect existing columns once so legacy databases receive additive
-        // migrations before creating any index referencing new columns.
-        var hasInputReported = false
-        var hasQuality = false
-        var hasProject = false
-        var columns: OpaquePointer?
-        if sqlite3_prepare_v2(db, "PRAGMA table_info(usage_buckets)", -1, &columns, nil) == SQLITE_OK {
-            while sqlite3_step(columns) == SQLITE_ROW {
-                if let name = sqlite3_column_text(columns, 1) {
-                    switch String(cString: name) {
-                    case "input_reported": hasInputReported = true
-                    case "quality": hasQuality = true
-                    case "project": hasProject = true
-                    default: break
+        withWriteConnection(fallback: ()) { db in
+            let schema = """
+                PRAGMA journal_mode=WAL;
+                PRAGMA synchronous=NORMAL;
+                CREATE TABLE IF NOT EXISTS speed_samples (
+                    source TEXT NOT NULL,
+                    sample_id TEXT NOT NULL,
+                    completed_at REAL NOT NULL,
+                    output_tokens INTEGER NOT NULL,
+                    duration_seconds REAL NOT NULL,
+                    tokens_per_second REAL NOT NULL,
+                    basis TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    first_token_seconds REAL,
+                    PRIMARY KEY (source, sample_id)
+                );
+                CREATE INDEX IF NOT EXISTS speed_samples_by_time ON speed_samples(completed_at);
+                CREATE INDEX IF NOT EXISTS speed_samples_by_source ON speed_samples(source, completed_at);
+                CREATE INDEX IF NOT EXISTS speed_samples_by_source_model_time ON speed_samples(source, model, completed_at DESC);
+                CREATE INDEX IF NOT EXISTS speed_samples_by_basis_time ON speed_samples(basis, completed_at DESC);
+                CREATE INDEX IF NOT EXISTS speed_samples_by_model_time ON speed_samples(model, completed_at DESC);
+                CREATE TABLE IF NOT EXISTS usage_buckets (
+                    source TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    bucket_kind TEXT NOT NULL,
+                    bucket_start REAL NOT NULL,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    input_reported INTEGER NOT NULL DEFAULT 1,
+                    cached_input_tokens INTEGER,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    complete INTEGER NOT NULL DEFAULT 1,
+                    quality INTEGER NOT NULL DEFAULT 0,
+                    project TEXT,
+                    PRIMARY KEY (source, scope, model, bucket_kind, bucket_start)
+                );
+                CREATE INDEX IF NOT EXISTS usage_buckets_by_time ON usage_buckets(bucket_start);
+                CREATE INDEX IF NOT EXISTS usage_buckets_by_source_time ON usage_buckets(source, bucket_start DESC);
+                CREATE INDEX IF NOT EXISTS usage_buckets_by_source_model_time ON usage_buckets(source, model, bucket_start DESC);
+                CREATE INDEX IF NOT EXISTS usage_buckets_by_model_time ON usage_buckets(model, bucket_start DESC);
+                CREATE TABLE IF NOT EXISTS ingest_checkpoints (
+                    source TEXT NOT NULL,
+                    location TEXT NOT NULL,
+                    progress TEXT NOT NULL,
+                    parser_version TEXT NOT NULL,
+                    complete INTEGER NOT NULL DEFAULT 1,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (source, location)
+                );
+                """
+            _ = exec(schema, on: db)
+            // Inspect existing columns once so legacy databases receive additive
+            // migrations before creating any index referencing new columns.
+            var hasInputReported = false
+            var hasQuality = false
+            var hasProject = false
+            var columns: OpaquePointer?
+            if sqlite3_prepare_v2(db, "PRAGMA table_info(usage_buckets)", -1, &columns, nil) == SQLITE_OK {
+                while sqlite3_step(columns) == SQLITE_ROW {
+                    if let name = sqlite3_column_text(columns, 1) {
+                        switch String(cString: name) {
+                        case "input_reported": hasInputReported = true
+                        case "quality": hasQuality = true
+                        case "project": hasProject = true
+                        default: break
+                        }
                     }
                 }
             }
+            sqlite3_finalize(columns)
+            if !hasInputReported {
+                _ = exec("ALTER TABLE usage_buckets ADD COLUMN input_reported INTEGER NOT NULL DEFAULT 1", on: db)
+            }
+            if !hasQuality {
+                _ = exec("ALTER TABLE usage_buckets ADD COLUMN quality INTEGER NOT NULL DEFAULT 0", on: db)
+            }
+            if !hasProject {
+                _ = exec("ALTER TABLE usage_buckets ADD COLUMN project TEXT", on: db)
+            }
+            _ = exec(
+                "CREATE INDEX IF NOT EXISTS usage_buckets_by_project_time ON usage_buckets(project, bucket_start DESC)",
+                on: db
+            )
         }
-        sqlite3_finalize(columns)
-        if !hasInputReported {
-            _ = exec("ALTER TABLE usage_buckets ADD COLUMN input_reported INTEGER NOT NULL DEFAULT 1", on: db)
-        }
-        if !hasQuality {
-            _ = exec("ALTER TABLE usage_buckets ADD COLUMN quality INTEGER NOT NULL DEFAULT 0", on: db)
-        }
-        if !hasProject {
-            _ = exec("ALTER TABLE usage_buckets ADD COLUMN project TEXT", on: db)
-        }
-        _ = exec(
-            "CREATE INDEX IF NOT EXISTS usage_buckets_by_project_time ON usage_buckets(project, bucket_start DESC)",
-            on: db
-        )
     }
 
-    /// Runs the supplied statements in one transaction, so data and its
-    /// checkpoint can never diverge after an interrupted scan.
+    /// Runs the supplied statements in one transaction on the persistent write
+    /// connection, so data and checkpoints can never diverge after an interrupted
+    /// scan and committing does not trigger a close-time WAL checkpoint storm.
     func commit(_ statements: [(OpaquePointer) -> Bool]) -> Bool {
         guard !statements.isEmpty else { return true }
-        lock.lock()
-        defer { lock.unlock() }
-        guard let db = open() else { return false }
-        defer { sqlite3_close_v2(db) }
-        guard exec("BEGIN IMMEDIATE", on: db) else { return false }
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        if writeDB == nil {
+            writeDB = openConnection()
+        }
+        guard let db = writeDB else { return false }
+        func rollbackAndRecover() {
+            if sqlite3_get_autocommit(db) == 0 {
+                _ = exec("ROLLBACK", on: db)
+                if sqlite3_get_autocommit(db) == 0 {
+                    sqlite3_close_v2(db)
+                    writeDB = nil
+                }
+            }
+        }
+        guard exec("BEGIN IMMEDIATE", on: db) else {
+            rollbackAndRecover()
+            return false
+        }
         for statement in statements where !statement(db) {
-            _ = exec("ROLLBACK", on: db)
+            rollbackAndRecover()
             return false
         }
         guard exec("COMMIT", on: db) else {
-            _ = exec("ROLLBACK", on: db)
+            rollbackAndRecover()
             return false
         }
+        openCountLock.lock()
+        _commitCount += 1
+        openCountLock.unlock()
         return true
     }
 
@@ -485,6 +578,31 @@ final class HistoryStore {
         saveSpeedCommitCount(samples, checkpoint: checkpoint).committed
     }
 
+    /// Atomically writes speed samples and checkpoints for multiple sources/sessions
+    /// in a single `BEGIN IMMEDIATE` transaction, amortizing WAL write overhead.
+    func saveSpeedBatches(_ batches: [(samples: [SpeedHistorySample], checkpoint: IngestCheckpoint)])
+        -> (committed: Bool, inserted: Int) {
+        guard !batches.isEmpty else { return (true, 0) }
+        let inserted = UsageWriteCount()
+        var validSamples: [SpeedHistorySample] = []
+        var seen = Set<String>()
+        var checkpoints: [IngestCheckpoint] = []
+        checkpoints.reserveCapacity(batches.count)
+        for batch in batches {
+            for sample in batch.samples where sample.isValid {
+                let key = "\(sample.source.rawValue):\(sample.sampleID)"
+                if seen.insert(key).inserted {
+                    validSamples.append(sample)
+                }
+            }
+            checkpoints.append(batch.checkpoint)
+        }
+        var statements = speedSampleStatements(validSamples, inserted: inserted)
+        statements.append(saveCheckpointsStatement(checkpoints))
+        let committed = commit(statements)
+        return (committed, committed ? inserted.value : 0)
+    }
+
     private func speedSampleStatements(_ valid: [SpeedHistorySample],
                                        inserted: UsageWriteCount) -> [(OpaquePointer) -> Bool] {
         guard !valid.isEmpty else { return [] }
@@ -516,23 +634,23 @@ final class HistoryStore {
     }
 
     func speedSamples(query: SpeedHistoryQuery = .init()) -> [SpeedHistorySample] {
-        guard let db = open() else { return [] }
-        defer { sqlite3_close_v2(db) }
-        let (whereClause, bindings) = speedWhereClause(for: query)
-        let sql = """
-            SELECT source, sample_id, completed_at, output_tokens, duration_seconds,
-                   tokens_per_second, basis, model, first_token_seconds
-            FROM speed_samples\(whereClause) ORDER BY completed_at ASC
-            """
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(statement) }
-        guard bind(bindings, to: statement) else { return [] }
-        var result: [SpeedHistorySample] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
-            if let sample = readSpeedSample(statement) { result.append(sample) }
+        withReadConnection(fallback: []) { db in
+            let (whereClause, bindings) = speedWhereClause(for: query)
+            let sql = """
+                SELECT source, sample_id, completed_at, output_tokens, duration_seconds,
+                       tokens_per_second, basis, model, first_token_seconds
+                FROM speed_samples\(whereClause) ORDER BY completed_at ASC
+                """
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(statement) }
+            guard bind(bindings, to: statement) else { return [] }
+            var result: [SpeedHistorySample] = []
+            while sqlite3_step(statement) == SQLITE_ROW {
+                if let sample = readSpeedSample(statement) { result.append(sample) }
+            }
+            return result
         }
-        return result
     }
 
     func speedStats(query: SpeedHistoryQuery = .init()) -> SpeedHistoryStats {
@@ -540,342 +658,342 @@ final class HistoryStore {
     }
 
     func speedSummary(query: SpeedHistoryQuery = .init()) -> SpeedHistorySummary {
-        guard let db = open() else { return .empty }
-        defer { sqlite3_close_v2(db) }
-        let (whereClause, bindings) = speedWhereClause(for: query)
+        withReadConnection(fallback: .empty) { db in
+            let (whereClause, bindings) = speedWhereClause(for: query)
 
-        let overallSQL = """
-            WITH filtered AS (
-                SELECT tokens_per_second,
-                       \(Self.basisGroupCaseSQL) AS basis_group
-                FROM speed_samples\(whereClause)
-            ),
-            ranked AS (
-                SELECT tokens_per_second,
-                       ROW_NUMBER() OVER (ORDER BY tokens_per_second ASC) AS rn,
-                       COUNT(*) OVER () AS cnt
-                FROM filtered
-                WHERE basis_group IS NOT NULL
-            )
-            SELECT COUNT(*),
-                   AVG(tokens_per_second),
-                   MAX(CASE WHEN rn = (cnt + 1) / 2 THEN tokens_per_second END),
-                   MAX(CASE WHEN rn = (cnt * 9 + 9) / 10 THEN tokens_per_second END)
-            FROM ranked
-            """
-        var overallStmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, overallSQL, -1, &overallStmt, nil) == SQLITE_OK else { return .empty }
-        defer { sqlite3_finalize(overallStmt) }
-        guard bind(bindings, to: overallStmt), sqlite3_step(overallStmt) == SQLITE_ROW else { return .empty }
-        let totalCount = Int(sqlite3_column_int64(overallStmt, 0))
-        guard totalCount > 0 else { return .empty }
-        let overallMean = optionalDouble(overallStmt, 1)
-        let overallMedian = optionalDouble(overallStmt, 2)
-        let overallP90 = optionalDouble(overallStmt, 3)
+            let overallSQL = """
+                WITH filtered AS (
+                    SELECT tokens_per_second,
+                           \(Self.basisGroupCaseSQL) AS basis_group
+                    FROM speed_samples\(whereClause)
+                ),
+                ranked AS (
+                    SELECT tokens_per_second,
+                           ROW_NUMBER() OVER (ORDER BY tokens_per_second ASC) AS rn,
+                           COUNT(*) OVER () AS cnt
+                    FROM filtered
+                    WHERE basis_group IS NOT NULL
+                )
+                SELECT COUNT(*),
+                       AVG(tokens_per_second),
+                       MAX(CASE WHEN rn = (cnt + 1) / 2 THEN tokens_per_second END),
+                       MAX(CASE WHEN rn = (cnt * 9 + 9) / 10 THEN tokens_per_second END)
+                FROM ranked
+                """
+            var overallStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, overallSQL, -1, &overallStmt, nil) == SQLITE_OK else { return .empty }
+            defer { sqlite3_finalize(overallStmt) }
+            guard bind(bindings, to: overallStmt), sqlite3_step(overallStmt) == SQLITE_ROW else { return .empty }
+            let totalCount = Int(sqlite3_column_int64(overallStmt, 0))
+            guard totalCount > 0 else { return .empty }
+            let overallMean = optionalDouble(overallStmt, 1)
+            let overallMedian = optionalDouble(overallStmt, 2)
+            let overallP90 = optionalDouble(overallStmt, 3)
 
-        let overallTTFTSQL = """
-            WITH filtered AS (
-                SELECT first_token_seconds,
-                       \(Self.basisGroupCaseSQL) AS basis_group
-                FROM speed_samples\(whereClause)
-            ),
-            ranked_ttft AS (
-                SELECT first_token_seconds,
-                       ROW_NUMBER() OVER (ORDER BY first_token_seconds ASC) AS rn,
-                       COUNT(*) OVER () AS cnt
-                FROM filtered
-                WHERE basis_group IS NOT NULL
-                  AND first_token_seconds IS NOT NULL
-                  AND first_token_seconds >= 0
-            )
-            SELECT AVG(first_token_seconds), COALESCE(MAX(cnt), 0)
-            FROM ranked_ttft
-            WHERE rn IN ((cnt + 1) / 2, (cnt + 2) / 2)
-            """
-        var overallTTFTStmt: OpaquePointer?
-        var overallMedianFirstToken: Double?
-        var overallFirstTokenCount = 0
-        if sqlite3_prepare_v2(db, overallTTFTSQL, -1, &overallTTFTStmt, nil) == SQLITE_OK {
-            defer { sqlite3_finalize(overallTTFTStmt) }
-            if bind(bindings, to: overallTTFTStmt), sqlite3_step(overallTTFTStmt) == SQLITE_ROW {
-                overallMedianFirstToken = optionalDouble(overallTTFTStmt, 0)
-                overallFirstTokenCount = Int(sqlite3_column_int64(overallTTFTStmt, 1))
+            let overallTTFTSQL = """
+                WITH filtered AS (
+                    SELECT first_token_seconds,
+                           \(Self.basisGroupCaseSQL) AS basis_group
+                    FROM speed_samples\(whereClause)
+                ),
+                ranked_ttft AS (
+                    SELECT first_token_seconds,
+                           ROW_NUMBER() OVER (ORDER BY first_token_seconds ASC) AS rn,
+                           COUNT(*) OVER () AS cnt
+                    FROM filtered
+                    WHERE basis_group IS NOT NULL
+                      AND first_token_seconds IS NOT NULL
+                      AND first_token_seconds >= 0
+                )
+                SELECT AVG(first_token_seconds), COALESCE(MAX(cnt), 0)
+                FROM ranked_ttft
+                WHERE rn IN ((cnt + 1) / 2, (cnt + 2) / 2)
+                """
+            var overallTTFTStmt: OpaquePointer?
+            var overallMedianFirstToken: Double?
+            var overallFirstTokenCount = 0
+            if sqlite3_prepare_v2(db, overallTTFTSQL, -1, &overallTTFTStmt, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(overallTTFTStmt) }
+                if bind(bindings, to: overallTTFTStmt), sqlite3_step(overallTTFTStmt) == SQLITE_ROW {
+                    overallMedianFirstToken = optionalDouble(overallTTFTStmt, 0)
+                    overallFirstTokenCount = Int(sqlite3_column_int64(overallTTFTStmt, 1))
+                }
             }
-        }
 
-        let byBasisSQL = "SELECT basis, COUNT(*) FROM speed_samples\(whereClause) GROUP BY basis"
-        var byBasis: [SpeedHistorySample.Basis: Int] = [:]
-        var byBasisStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, byBasisSQL, -1, &byBasisStmt, nil) == SQLITE_OK {
-            defer { sqlite3_finalize(byBasisStmt) }
-            if bind(bindings, to: byBasisStmt) {
-                while sqlite3_step(byBasisStmt) == SQLITE_ROW {
-                    if let raw = text(byBasisStmt, 0),
-                       let basis = SpeedHistorySample.Basis(rawValue: raw) {
-                        byBasis[basis] = Int(sqlite3_column_int64(byBasisStmt, 1))
+            let byBasisSQL = "SELECT basis, COUNT(*) FROM speed_samples\(whereClause) GROUP BY basis"
+            var byBasis: [SpeedHistorySample.Basis: Int] = [:]
+            var byBasisStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, byBasisSQL, -1, &byBasisStmt, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(byBasisStmt) }
+                if bind(bindings, to: byBasisStmt) {
+                    while sqlite3_step(byBasisStmt) == SQLITE_ROW {
+                        if let raw = text(byBasisStmt, 0),
+                           let basis = SpeedHistorySample.Basis(rawValue: raw) {
+                            byBasis[basis] = Int(sqlite3_column_int64(byBasisStmt, 1))
+                        }
                     }
                 }
             }
-        }
 
-        let byGroupSQL = """
-            WITH filtered AS (
-                SELECT tokens_per_second,
-                       first_token_seconds,
-                       \(Self.basisGroupCaseSQL) AS basis_group
-                FROM speed_samples\(whereClause)
-            ),
-            ranked AS (
-                SELECT basis_group,
-                       tokens_per_second,
-                       ROW_NUMBER() OVER (PARTITION BY basis_group ORDER BY tokens_per_second ASC) AS rn,
-                       COUNT(*) OVER (PARTITION BY basis_group) AS cnt
-                FROM filtered
-                WHERE basis_group IS NOT NULL
-            ),
-            speed_agg AS (
-                SELECT basis_group,
+            let byGroupSQL = """
+                WITH filtered AS (
+                    SELECT tokens_per_second,
+                           first_token_seconds,
+                           \(Self.basisGroupCaseSQL) AS basis_group
+                    FROM speed_samples\(whereClause)
+                ),
+                ranked AS (
+                    SELECT basis_group,
+                           tokens_per_second,
+                           ROW_NUMBER() OVER (PARTITION BY basis_group ORDER BY tokens_per_second ASC) AS rn,
+                           COUNT(*) OVER (PARTITION BY basis_group) AS cnt
+                    FROM filtered
+                    WHERE basis_group IS NOT NULL
+                ),
+                speed_agg AS (
+                    SELECT basis_group,
+                           COUNT(*) AS sample_count,
+                           AVG(tokens_per_second) AS mean_speed,
+                           MAX(CASE WHEN rn = (cnt + 1) / 2 THEN tokens_per_second END) AS median_speed,
+                           MAX(CASE WHEN rn = (cnt * 9 + 9) / 10 THEN tokens_per_second END) AS p90_speed
+                    FROM ranked
+                    GROUP BY basis_group
+                ),
+                ranked_ttft AS (
+                    SELECT basis_group,
+                           first_token_seconds,
+                           ROW_NUMBER() OVER (PARTITION BY basis_group ORDER BY first_token_seconds ASC) AS rn,
+                           COUNT(*) OVER (PARTITION BY basis_group) AS cnt
+                    FROM filtered
+                    WHERE basis_group IS NOT NULL
+                      AND first_token_seconds IS NOT NULL
+                      AND first_token_seconds >= 0
+                ),
+                ttft_agg AS (
+                    SELECT basis_group,
+                           AVG(first_token_seconds) AS median_first_token,
+                           MAX(cnt) AS first_token_count
+                    FROM ranked_ttft
+                    WHERE rn IN ((cnt + 1) / 2, (cnt + 2) / 2)
+                    GROUP BY basis_group
+                )
+                SELECT s.basis_group,
+                       s.sample_count,
+                       s.mean_speed,
+                       s.median_speed,
+                       s.p90_speed,
+                       t.median_first_token,
+                       COALESCE(t.first_token_count, 0)
+                FROM speed_agg s
+                LEFT JOIN ttft_agg t ON t.basis_group = s.basis_group
+                """
+            var byBasisGroup: [SpeedBasisGroup: SpeedBasisSummary] = [:]
+            var byGroupStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, byGroupSQL, -1, &byGroupStmt, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(byGroupStmt) }
+                if bind(bindings, to: byGroupStmt) {
+                    while sqlite3_step(byGroupStmt) == SQLITE_ROW {
+                        guard let raw = text(byGroupStmt, 0),
+                              let group = SpeedBasisGroup(rawValue: raw),
+                              let mean = optionalDouble(byGroupStmt, 2),
+                              let median = optionalDouble(byGroupStmt, 3),
+                              let p90 = optionalDouble(byGroupStmt, 4) else { continue }
+                        byBasisGroup[group] = SpeedBasisSummary(
+                            group: group,
+                            count: Int(sqlite3_column_int64(byGroupStmt, 1)),
+                            mean: mean,
+                            median: median,
+                            p90: p90,
+                            medianFirstToken: optionalDouble(byGroupStmt, 5),
+                            firstTokenCount: Int(sqlite3_column_int64(byGroupStmt, 6))
+                        )
+                    }
+                }
+            }
+
+            return SpeedHistorySummary(
+                count: totalCount,
+                mean: overallMean,
+                median: overallMedian,
+                p90: overallP90,
+                medianFirstToken: overallMedianFirstToken,
+                firstTokenCount: overallFirstTokenCount,
+                byBasis: byBasis,
+                byBasisGroup: byBasisGroup
+            )
+        }
+    }
+
+    func speedDaily(query: SpeedHistoryQuery = .init(),
+                    calendar: Calendar = .current) -> [SpeedDailyPoint] {
+        withReadConnection(fallback: []) { db in
+            let (whereClause, bindings) = speedWhereClause(for: query)
+            let sql = """
+                WITH filtered AS (
+                    SELECT strftime('%Y-%m-%d', completed_at, 'unixepoch', 'localtime') AS day_key,
+                           tokens_per_second,
+                           \(Self.basisGroupCaseSQL) AS basis_group
+                    FROM speed_samples\(whereClause)
+                ),
+                ranked AS (
+                    SELECT day_key,
+                           basis_group,
+                           tokens_per_second,
+                           ROW_NUMBER() OVER (PARTITION BY day_key, basis_group ORDER BY tokens_per_second ASC) AS rn,
+                           COUNT(*) OVER (PARTITION BY day_key, basis_group) AS cnt
+                    FROM filtered
+                    WHERE day_key IS NOT NULL AND basis_group IS NOT NULL
+                )
+                SELECT day_key,
+                       basis_group,
                        COUNT(*) AS sample_count,
                        AVG(tokens_per_second) AS mean_speed,
                        MAX(CASE WHEN rn = (cnt + 1) / 2 THEN tokens_per_second END) AS median_speed,
                        MAX(CASE WHEN rn = (cnt * 9 + 9) / 10 THEN tokens_per_second END) AS p90_speed
                 FROM ranked
-                GROUP BY basis_group
-            ),
-            ranked_ttft AS (
-                SELECT basis_group,
-                       first_token_seconds,
-                       ROW_NUMBER() OVER (PARTITION BY basis_group ORDER BY first_token_seconds ASC) AS rn,
-                       COUNT(*) OVER (PARTITION BY basis_group) AS cnt
-                FROM filtered
-                WHERE basis_group IS NOT NULL
-                  AND first_token_seconds IS NOT NULL
-                  AND first_token_seconds >= 0
-            ),
-            ttft_agg AS (
-                SELECT basis_group,
-                       AVG(first_token_seconds) AS median_first_token,
-                       MAX(cnt) AS first_token_count
-                FROM ranked_ttft
-                WHERE rn IN ((cnt + 1) / 2, (cnt + 2) / 2)
-                GROUP BY basis_group
-            )
-            SELECT s.basis_group,
-                   s.sample_count,
-                   s.mean_speed,
-                   s.median_speed,
-                   s.p90_speed,
-                   t.median_first_token,
-                   COALESCE(t.first_token_count, 0)
-            FROM speed_agg s
-            LEFT JOIN ttft_agg t ON t.basis_group = s.basis_group
-            """
-        var byBasisGroup: [SpeedBasisGroup: SpeedBasisSummary] = [:]
-        var byGroupStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, byGroupSQL, -1, &byGroupStmt, nil) == SQLITE_OK {
-            defer { sqlite3_finalize(byGroupStmt) }
-            if bind(bindings, to: byGroupStmt) {
-                while sqlite3_step(byGroupStmt) == SQLITE_ROW {
-                    guard let raw = text(byGroupStmt, 0),
-                          let group = SpeedBasisGroup(rawValue: raw),
-                          let mean = optionalDouble(byGroupStmt, 2),
-                          let median = optionalDouble(byGroupStmt, 3),
-                          let p90 = optionalDouble(byGroupStmt, 4) else { continue }
-                    byBasisGroup[group] = SpeedBasisSummary(
-                        group: group,
-                        count: Int(sqlite3_column_int64(byGroupStmt, 1)),
-                        mean: mean,
-                        median: median,
-                        p90: p90,
-                        medianFirstToken: optionalDouble(byGroupStmt, 5),
-                        firstTokenCount: Int(sqlite3_column_int64(byGroupStmt, 6))
-                    )
-                }
+                GROUP BY day_key, basis_group
+                ORDER BY day_key ASC,
+                         CASE basis_group WHEN 'streaming' THEN 0 WHEN 'endToEnd' THEN 1 ELSE 2 END ASC
+                """
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(statement) }
+            guard bind(bindings, to: statement) else { return [] }
+            var result: [SpeedDailyPoint] = []
+            while sqlite3_step(statement) == SQLITE_ROW {
+                guard let dayKey = text(statement, 0),
+                      let day = Self.date(fromDayKey: dayKey, calendar: calendar),
+                      let rawGroup = text(statement, 1),
+                      let basisGroup = SpeedBasisGroup(rawValue: rawGroup),
+                      let mean = optionalDouble(statement, 3),
+                      let median = optionalDouble(statement, 4),
+                      let p90 = optionalDouble(statement, 5) else { continue }
+                result.append(SpeedDailyPoint(
+                    day: day,
+                    dayKey: dayKey,
+                    basisGroup: basisGroup,
+                    count: Int(sqlite3_column_int64(statement, 2)),
+                    mean: mean,
+                    median: median,
+                    p90: p90
+                ))
             }
+            return result
         }
-
-        return SpeedHistorySummary(
-            count: totalCount,
-            mean: overallMean,
-            median: overallMedian,
-            p90: overallP90,
-            medianFirstToken: overallMedianFirstToken,
-            firstTokenCount: overallFirstTokenCount,
-            byBasis: byBasis,
-            byBasisGroup: byBasisGroup
-        )
-    }
-
-    func speedDaily(query: SpeedHistoryQuery = .init(),
-                    calendar: Calendar = .current) -> [SpeedDailyPoint] {
-        guard let db = open() else { return [] }
-        defer { sqlite3_close_v2(db) }
-        let (whereClause, bindings) = speedWhereClause(for: query)
-        let sql = """
-            WITH filtered AS (
-                SELECT strftime('%Y-%m-%d', completed_at, 'unixepoch', 'localtime') AS day_key,
-                       tokens_per_second,
-                       \(Self.basisGroupCaseSQL) AS basis_group
-                FROM speed_samples\(whereClause)
-            ),
-            ranked AS (
-                SELECT day_key,
-                       basis_group,
-                       tokens_per_second,
-                       ROW_NUMBER() OVER (PARTITION BY day_key, basis_group ORDER BY tokens_per_second ASC) AS rn,
-                       COUNT(*) OVER (PARTITION BY day_key, basis_group) AS cnt
-                FROM filtered
-                WHERE day_key IS NOT NULL AND basis_group IS NOT NULL
-            )
-            SELECT day_key,
-                   basis_group,
-                   COUNT(*) AS sample_count,
-                   AVG(tokens_per_second) AS mean_speed,
-                   MAX(CASE WHEN rn = (cnt + 1) / 2 THEN tokens_per_second END) AS median_speed,
-                   MAX(CASE WHEN rn = (cnt * 9 + 9) / 10 THEN tokens_per_second END) AS p90_speed
-            FROM ranked
-            GROUP BY day_key, basis_group
-            ORDER BY day_key ASC,
-                     CASE basis_group WHEN 'streaming' THEN 0 WHEN 'endToEnd' THEN 1 ELSE 2 END ASC
-            """
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(statement) }
-        guard bind(bindings, to: statement) else { return [] }
-        var result: [SpeedDailyPoint] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
-            guard let dayKey = text(statement, 0),
-                  let day = Self.date(fromDayKey: dayKey, calendar: calendar),
-                  let rawGroup = text(statement, 1),
-                  let basisGroup = SpeedBasisGroup(rawValue: rawGroup),
-                  let mean = optionalDouble(statement, 3),
-                  let median = optionalDouble(statement, 4),
-                  let p90 = optionalDouble(statement, 5) else { continue }
-            result.append(SpeedDailyPoint(
-                day: day,
-                dayKey: dayKey,
-                basisGroup: basisGroup,
-                count: Int(sqlite3_column_int64(statement, 2)),
-                mean: mean,
-                median: median,
-                p90: p90
-            ))
-        }
-        return result
     }
 
     func speedComparison(query: SpeedHistoryQuery = .init(),
                          sort: SpeedComparisonSort = .init(),
                          minSamples: Int = 1) -> [SpeedComparisonRow] {
-        guard let db = open() else { return [] }
-        defer { sqlite3_close_v2(db) }
-        let (whereClause, queryBindings) = speedWhereClause(for: query)
-        let dir = sort.direction == .ascending ? "ASC" : "DESC"
-        let primaryOrder: String
-        switch sort.column {
-        case .source: primaryOrder = "s.source \(dir)"
-        case .model: primaryOrder = "s.model \(dir)"
-        case .basisGroup:
-            primaryOrder = "CASE s.basis_group WHEN 'streaming' THEN 0 WHEN 'endToEnd' THEN 1 ELSE 2 END \(dir)"
-        case .count: primaryOrder = "s.sample_count \(dir)"
-        case .mean: primaryOrder = "s.mean_speed \(dir)"
-        case .median: primaryOrder = "s.median_speed \(dir)"
-        case .p90: primaryOrder = "s.p90_speed \(dir)"
-        case .firstToken: primaryOrder = "t.median_first_token \(dir) NULLS LAST"
+        withReadConnection(fallback: []) { db in
+            let (whereClause, queryBindings) = speedWhereClause(for: query)
+            let dir = sort.direction == .ascending ? "ASC" : "DESC"
+            let primaryOrder: String
+            switch sort.column {
+            case .source: primaryOrder = "s.source \(dir)"
+            case .model: primaryOrder = "s.model \(dir)"
+            case .basisGroup:
+                primaryOrder = "CASE s.basis_group WHEN 'streaming' THEN 0 WHEN 'endToEnd' THEN 1 ELSE 2 END \(dir)"
+            case .count: primaryOrder = "s.sample_count \(dir)"
+            case .mean: primaryOrder = "s.mean_speed \(dir)"
+            case .median: primaryOrder = "s.median_speed \(dir)"
+            case .p90: primaryOrder = "s.p90_speed \(dir)"
+            case .firstToken: primaryOrder = "t.median_first_token \(dir) NULLS LAST"
+            }
+            let sql = """
+                WITH filtered AS (
+                    SELECT source,
+                           model,
+                           tokens_per_second,
+                           first_token_seconds,
+                           \(Self.basisGroupCaseSQL) AS basis_group
+                    FROM speed_samples\(whereClause)
+                ),
+                ranked AS (
+                    SELECT source,
+                           model,
+                           basis_group,
+                           tokens_per_second,
+                           ROW_NUMBER() OVER (PARTITION BY source, model, basis_group ORDER BY tokens_per_second ASC) AS rn,
+                           COUNT(*) OVER (PARTITION BY source, model, basis_group) AS cnt
+                    FROM filtered
+                    WHERE basis_group IS NOT NULL
+                ),
+                speed_agg AS (
+                    SELECT source,
+                           model,
+                           basis_group,
+                           COUNT(*) AS sample_count,
+                           AVG(tokens_per_second) AS mean_speed,
+                           MAX(CASE WHEN rn = (cnt + 1) / 2 THEN tokens_per_second END) AS median_speed,
+                           MAX(CASE WHEN rn = (cnt * 9 + 9) / 10 THEN tokens_per_second END) AS p90_speed
+                    FROM ranked
+                    GROUP BY source, model, basis_group
+                    HAVING COUNT(*) >= ?
+                ),
+                ranked_ttft AS (
+                    SELECT source,
+                           model,
+                           basis_group,
+                           first_token_seconds,
+                           ROW_NUMBER() OVER (PARTITION BY source, model, basis_group ORDER BY first_token_seconds ASC) AS rn,
+                           COUNT(*) OVER (PARTITION BY source, model, basis_group) AS cnt
+                    FROM filtered
+                    WHERE basis_group IS NOT NULL
+                      AND first_token_seconds IS NOT NULL
+                      AND first_token_seconds >= 0
+                ),
+                ttft_agg AS (
+                    SELECT source,
+                           model,
+                           basis_group,
+                           AVG(first_token_seconds) AS median_first_token,
+                           MAX(cnt) AS first_token_count
+                    FROM ranked_ttft
+                    WHERE rn IN ((cnt + 1) / 2, (cnt + 2) / 2)
+                    GROUP BY source, model, basis_group
+                )
+                SELECT s.source,
+                       s.model,
+                       s.basis_group,
+                       s.sample_count,
+                       s.mean_speed,
+                       s.median_speed,
+                       s.p90_speed,
+                       t.median_first_token,
+                       COALESCE(t.first_token_count, 0) AS first_token_count
+                FROM speed_agg s
+                LEFT JOIN ttft_agg t
+                       ON t.source = s.source AND t.model = s.model AND t.basis_group = s.basis_group
+                ORDER BY \(primaryOrder), s.median_speed DESC, s.sample_count DESC, s.source ASC, s.model ASC, s.basis_group ASC
+                """
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(statement) }
+            let bindings = queryBindings + [.integer(Int64(max(1, minSamples)))]
+            guard bind(bindings, to: statement) else { return [] }
+            var result: [SpeedComparisonRow] = []
+            while sqlite3_step(statement) == SQLITE_ROW {
+                guard let source = text(statement, 0).flatMap(SourceMode.init(rawValue:)),
+                      let rawGroup = text(statement, 2),
+                      let basisGroup = SpeedBasisGroup(rawValue: rawGroup),
+                      let mean = optionalDouble(statement, 4),
+                      let median = optionalDouble(statement, 5),
+                      let p90 = optionalDouble(statement, 6) else { continue }
+                result.append(SpeedComparisonRow(
+                    source: source,
+                    model: text(statement, 1) ?? "",
+                    basisGroup: basisGroup,
+                    count: Int(sqlite3_column_int64(statement, 3)),
+                    mean: mean,
+                    median: median,
+                    p90: p90,
+                    medianFirstToken: optionalDouble(statement, 7),
+                    firstTokenCount: Int(sqlite3_column_int64(statement, 8))
+                ))
+            }
+            return result
         }
-        let sql = """
-            WITH filtered AS (
-                SELECT source,
-                       model,
-                       tokens_per_second,
-                       first_token_seconds,
-                       \(Self.basisGroupCaseSQL) AS basis_group
-                FROM speed_samples\(whereClause)
-            ),
-            ranked AS (
-                SELECT source,
-                       model,
-                       basis_group,
-                       tokens_per_second,
-                       ROW_NUMBER() OVER (PARTITION BY source, model, basis_group ORDER BY tokens_per_second ASC) AS rn,
-                       COUNT(*) OVER (PARTITION BY source, model, basis_group) AS cnt
-                FROM filtered
-                WHERE basis_group IS NOT NULL
-            ),
-            speed_agg AS (
-                SELECT source,
-                       model,
-                       basis_group,
-                       COUNT(*) AS sample_count,
-                       AVG(tokens_per_second) AS mean_speed,
-                       MAX(CASE WHEN rn = (cnt + 1) / 2 THEN tokens_per_second END) AS median_speed,
-                       MAX(CASE WHEN rn = (cnt * 9 + 9) / 10 THEN tokens_per_second END) AS p90_speed
-                FROM ranked
-                GROUP BY source, model, basis_group
-                HAVING COUNT(*) >= ?
-            ),
-            ranked_ttft AS (
-                SELECT source,
-                       model,
-                       basis_group,
-                       first_token_seconds,
-                       ROW_NUMBER() OVER (PARTITION BY source, model, basis_group ORDER BY first_token_seconds ASC) AS rn,
-                       COUNT(*) OVER (PARTITION BY source, model, basis_group) AS cnt
-                FROM filtered
-                WHERE basis_group IS NOT NULL
-                  AND first_token_seconds IS NOT NULL
-                  AND first_token_seconds >= 0
-            ),
-            ttft_agg AS (
-                SELECT source,
-                       model,
-                       basis_group,
-                       AVG(first_token_seconds) AS median_first_token,
-                       MAX(cnt) AS first_token_count
-                FROM ranked_ttft
-                WHERE rn IN ((cnt + 1) / 2, (cnt + 2) / 2)
-                GROUP BY source, model, basis_group
-            )
-            SELECT s.source,
-                   s.model,
-                   s.basis_group,
-                   s.sample_count,
-                   s.mean_speed,
-                   s.median_speed,
-                   s.p90_speed,
-                   t.median_first_token,
-                   COALESCE(t.first_token_count, 0) AS first_token_count
-            FROM speed_agg s
-            LEFT JOIN ttft_agg t
-                   ON t.source = s.source AND t.model = s.model AND t.basis_group = s.basis_group
-            ORDER BY \(primaryOrder), s.median_speed DESC, s.sample_count DESC, s.source ASC, s.model ASC, s.basis_group ASC
-            """
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(statement) }
-        let bindings = queryBindings + [.integer(Int64(max(1, minSamples)))]
-        guard bind(bindings, to: statement) else { return [] }
-        var result: [SpeedComparisonRow] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
-            guard let source = text(statement, 0).flatMap(SourceMode.init(rawValue:)),
-                  let rawGroup = text(statement, 2),
-                  let basisGroup = SpeedBasisGroup(rawValue: rawGroup),
-                  let mean = optionalDouble(statement, 4),
-                  let median = optionalDouble(statement, 5),
-                  let p90 = optionalDouble(statement, 6) else { continue }
-            result.append(SpeedComparisonRow(
-                source: source,
-                model: text(statement, 1) ?? "",
-                basisGroup: basisGroup,
-                count: Int(sqlite3_column_int64(statement, 3)),
-                mean: mean,
-                median: median,
-                p90: p90,
-                medianFirstToken: optionalDouble(statement, 7),
-                firstTokenCount: Int(sqlite3_column_int64(statement, 8))
-            ))
-        }
-        return result
     }
 
     func speedPage(query: SpeedHistoryQuery = .init(),
@@ -883,86 +1001,85 @@ final class HistoryStore {
                    page: HistoryPageRequest = .init()) -> HistoryPageResult<SpeedHistorySample> {
         let limit = max(0, page.limit)
         let offset = max(0, page.offset)
-        guard let db = open() else {
-            return HistoryPageResult(items: [], offset: offset, limit: limit, hasMore: false)
+        let emptyPage = HistoryPageResult<SpeedHistorySample>(items: [], offset: offset, limit: limit, hasMore: false)
+        return withReadConnection(fallback: emptyPage) { db in
+            let (whereClause, queryBindings) = speedWhereClause(for: query)
+            let dir = sort.direction == .ascending ? "ASC" : "DESC"
+            let orderBy: String
+            switch sort.column {
+            case .time:
+                orderBy = "completed_at \(dir), source ASC, sample_id ASC"
+            case .source:
+                orderBy = "source \(dir), completed_at DESC, sample_id ASC"
+            case .model:
+                orderBy = "model \(dir), completed_at DESC, source ASC, sample_id ASC"
+            case .output:
+                orderBy = "output_tokens \(dir), completed_at DESC, source ASC, sample_id ASC"
+            case .duration:
+                orderBy = "duration_seconds \(dir), completed_at DESC, source ASC, sample_id ASC"
+            case .speed:
+                orderBy = "tokens_per_second \(dir), completed_at DESC, source ASC, sample_id ASC"
+            case .basis:
+                orderBy = "basis \(dir), completed_at DESC, source ASC, sample_id ASC"
+            case .firstToken:
+                orderBy = "first_token_seconds \(dir) NULLS LAST, completed_at DESC, source ASC, sample_id ASC"
+            }
+            let sql = """
+                SELECT source, sample_id, completed_at, output_tokens, duration_seconds,
+                       tokens_per_second, basis, model, first_token_seconds
+                FROM speed_samples\(whereClause)
+                ORDER BY \(orderBy)
+                LIMIT ? OFFSET ?
+                """
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+                return emptyPage
+            }
+            defer { sqlite3_finalize(statement) }
+            let bindings = queryBindings + [.integer(Int64(limit + 1)), .integer(Int64(offset))]
+            guard bind(bindings, to: statement) else {
+                return emptyPage
+            }
+            var rows: [SpeedHistorySample] = []
+            while sqlite3_step(statement) == SQLITE_ROW {
+                if let sample = readSpeedSample(statement) { rows.append(sample) }
+            }
+            let hasMore = rows.count > limit
+            let items = hasMore ? Array(rows.prefix(limit)) : rows
+            return HistoryPageResult(items: items, offset: offset, limit: limit, hasMore: hasMore)
         }
-        defer { sqlite3_close_v2(db) }
-        let (whereClause, queryBindings) = speedWhereClause(for: query)
-        let dir = sort.direction == .ascending ? "ASC" : "DESC"
-        let orderBy: String
-        switch sort.column {
-        case .time:
-            orderBy = "completed_at \(dir), source ASC, sample_id ASC"
-        case .source:
-            orderBy = "source \(dir), completed_at DESC, sample_id ASC"
-        case .model:
-            orderBy = "model \(dir), completed_at DESC, source ASC, sample_id ASC"
-        case .output:
-            orderBy = "output_tokens \(dir), completed_at DESC, source ASC, sample_id ASC"
-        case .duration:
-            orderBy = "duration_seconds \(dir), completed_at DESC, source ASC, sample_id ASC"
-        case .speed:
-            orderBy = "tokens_per_second \(dir), completed_at DESC, source ASC, sample_id ASC"
-        case .basis:
-            orderBy = "basis \(dir), completed_at DESC, source ASC, sample_id ASC"
-        case .firstToken:
-            orderBy = "first_token_seconds \(dir) NULLS LAST, completed_at DESC, source ASC, sample_id ASC"
-        }
-        let sql = """
-            SELECT source, sample_id, completed_at, output_tokens, duration_seconds,
-                   tokens_per_second, basis, model, first_token_seconds
-            FROM speed_samples\(whereClause)
-            ORDER BY \(orderBy)
-            LIMIT ? OFFSET ?
-            """
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
-            return HistoryPageResult(items: [], offset: offset, limit: limit, hasMore: false)
-        }
-        defer { sqlite3_finalize(statement) }
-        let bindings = queryBindings + [.integer(Int64(limit + 1)), .integer(Int64(offset))]
-        guard bind(bindings, to: statement) else {
-            return HistoryPageResult(items: [], offset: offset, limit: limit, hasMore: false)
-        }
-        var rows: [SpeedHistorySample] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
-            if let sample = readSpeedSample(statement) { rows.append(sample) }
-        }
-        let hasMore = rows.count > limit
-        let items = hasMore ? Array(rows.prefix(limit)) : rows
-        return HistoryPageResult(items: items, offset: offset, limit: limit, hasMore: hasMore)
     }
 
     func allSpeedSampleKeys() -> Set<String> {
-        guard let db = open() else { return [] }
-        defer { sqlite3_close_v2(db) }
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT source, sample_id FROM speed_samples", -1, &statement, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(statement) }
-        var keys: Set<String> = []
-        while sqlite3_step(statement) == SQLITE_ROW {
-            guard let source = text(statement, 0), let id = text(statement, 1) else { continue }
-            keys.insert(source + ":" + id)
+        withReadConnection(fallback: []) { db in
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "SELECT source, sample_id FROM speed_samples", -1, &statement, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(statement) }
+            var keys: Set<String> = []
+            while sqlite3_step(statement) == SQLITE_ROW {
+                guard let source = text(statement, 0), let id = text(statement, 1) else { continue }
+                keys.insert(source + ":" + id)
+            }
+            return keys
         }
-        return keys
     }
 
     func distinctModels(sources: Set<SourceMode>? = nil,
                         from: Date? = nil,
                         to: Date? = nil) -> [String] {
-        guard let db = open() else { return [] }
-        defer { sqlite3_close_v2(db) }
-        let (whereClause, bindings) = speedWhereClause(for: SpeedHistoryQuery(sources: sources, from: from, to: to))
-        let sql = "SELECT DISTINCT model FROM speed_samples\(whereClause) ORDER BY model"
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(statement) }
-        guard bind(bindings, to: statement) else { return [] }
-        var result: [String] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
-            if let model = text(statement, 0), !model.isEmpty { result.append(model) }
+        withReadConnection(fallback: []) { db in
+            let (whereClause, bindings) = speedWhereClause(for: SpeedHistoryQuery(sources: sources, from: from, to: to))
+            let sql = "SELECT DISTINCT model FROM speed_samples\(whereClause) ORDER BY model"
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(statement) }
+            guard bind(bindings, to: statement) else { return [] }
+            var result: [String] = []
+            while sqlite3_step(statement) == SQLITE_ROW {
+                if let model = text(statement, 0), !model.isEmpty { result.append(model) }
+            }
+            return result
         }
-        return result
     }
 
     /// Writes parsed usage and its checkpoint together: an interrupted scan
@@ -1017,6 +1134,26 @@ final class HistoryStore {
             checkpoint: checkpoint,
             deletingScopePrefixes: deletingScopePrefixes
         ).committed
+    }
+
+    /// Atomically writes usage buckets and checkpoints for multiple conversations
+    /// or files in a single `BEGIN IMMEDIATE` transaction, avoiding per-conversation
+    /// WAL commits during batch ingestion.
+    func saveUsageBatches(_ batches: [(buckets: [UsageBucket], checkpoint: IngestCheckpoint)])
+        -> (committed: Bool, written: Int) {
+        guard !batches.isEmpty else { return (true, 0) }
+        let written = UsageWriteCount()
+        var allBuckets: [UsageBucket] = []
+        var checkpoints: [IngestCheckpoint] = []
+        checkpoints.reserveCapacity(batches.count)
+        for batch in batches {
+            allBuckets.append(contentsOf: batch.buckets)
+            checkpoints.append(batch.checkpoint)
+        }
+        var statements = usageStatements(allBuckets, written: written)
+        statements.append(saveCheckpointsStatement(checkpoints))
+        let committed = commit(statements)
+        return (committed, committed ? written.value : 0)
     }
 
     private final class UsageWriteCount { var value = 0 }
@@ -1240,24 +1377,24 @@ final class HistoryStore {
     }
 
     func usageBuckets(query: UsageQuery = .init()) -> [UsageBucket] {
-        guard let db = open() else { return [] }
-        defer { sqlite3_close_v2(db) }
-        let (whereClause, bindings) = usageWhereClause(for: query)
-        let sql = """
-            SELECT source, scope, model, bucket_kind, bucket_start, input_tokens,
-                   input_reported, cached_input_tokens, output_tokens, reasoning_tokens,
-                   total_tokens, complete, project
-            FROM usage_buckets\(whereClause) ORDER BY bucket_start ASC
-            """
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(statement) }
-        guard bind(bindings, to: statement) else { return [] }
-        var result: [UsageBucket] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
-            if let bucket = readUsageBucket(statement) { result.append(bucket) }
+        withReadConnection(fallback: []) { db in
+            let (whereClause, bindings) = usageWhereClause(for: query)
+            let sql = """
+                SELECT source, scope, model, bucket_kind, bucket_start, input_tokens,
+                       input_reported, cached_input_tokens, output_tokens, reasoning_tokens,
+                       total_tokens, complete, project
+                FROM usage_buckets\(whereClause) ORDER BY bucket_start ASC
+                """
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(statement) }
+            guard bind(bindings, to: statement) else { return [] }
+            var result: [UsageBucket] = []
+            while sqlite3_step(statement) == SQLITE_ROW {
+                if let bucket = readUsageBucket(statement) { result.append(bucket) }
+            }
+            return result
         }
-        return result
     }
 
     func usageStats(query: UsageQuery = .init()) -> UsageStats {
@@ -1265,13 +1402,13 @@ final class HistoryStore {
     }
 
     func usageSummary(query: UsageQuery = .init()) -> UsageSummary {
-        guard let db = open() else { return .empty }
-        defer { sqlite3_close_v2(db) }
-        let (whereClause, bindings) = usageWhereClause(for: query)
-        if let summary = queryUsageSummary(db: db, whereClause: whereClause, bindings: bindings, asReal: false) {
-            return summary
+        withReadConnection(fallback: .empty) { db in
+            let (whereClause, bindings) = usageWhereClause(for: query)
+            if let summary = queryUsageSummary(db: db, whereClause: whereClause, bindings: bindings, asReal: false) {
+                return summary
+            }
+            return queryUsageSummary(db: db, whereClause: whereClause, bindings: bindings, asReal: true) ?? .empty
         }
-        return queryUsageSummary(db: db, whereClause: whereClause, bindings: bindings, asReal: true) ?? .empty
     }
 
     private func queryUsageSummary(db: OpaquePointer,
@@ -1328,15 +1465,15 @@ final class HistoryStore {
 
     func usageDaily(query: UsageQuery = .init(),
                     calendar: Calendar = .current) -> [UsageDailyPoint] {
-        guard let db = open() else { return [] }
-        defer { sqlite3_close_v2(db) }
-        let (whereClause, bindings) = usageWhereClause(for: query)
-        if let points = queryUsageDaily(db: db, whereClause: whereClause, bindings: bindings,
-                                        calendar: calendar, asReal: false) {
-            return points
+        withReadConnection(fallback: []) { db in
+            let (whereClause, bindings) = usageWhereClause(for: query)
+            if let points = queryUsageDaily(db: db, whereClause: whereClause, bindings: bindings,
+                                            calendar: calendar, asReal: false) {
+                return points
+            }
+            return queryUsageDaily(db: db, whereClause: whereClause, bindings: bindings,
+                                   calendar: calendar, asReal: true) ?? []
         }
-        return queryUsageDaily(db: db, whereClause: whereClause, bindings: bindings,
-                               calendar: calendar, asReal: true) ?? []
     }
 
     private func queryUsageDaily(db: OpaquePointer,
@@ -1388,15 +1525,15 @@ final class HistoryStore {
     func usageDailyBreakdown(query: UsageQuery = .init(),
                              groupBy: UsageDailyGroupBy,
                              calendar: Calendar = .current) -> [UsageDailySeriesPoint] {
-        guard let db = open() else { return [] }
-        defer { sqlite3_close_v2(db) }
-        let (whereClause, bindings) = usageWhereClause(for: query)
-        if let points = queryUsageDailyBreakdown(db: db, whereClause: whereClause, bindings: bindings,
-                                                 groupBy: groupBy, calendar: calendar, asReal: false) {
-            return points
+        withReadConnection(fallback: []) { db in
+            let (whereClause, bindings) = usageWhereClause(for: query)
+            if let points = queryUsageDailyBreakdown(db: db, whereClause: whereClause, bindings: bindings,
+                                                     groupBy: groupBy, calendar: calendar, asReal: false) {
+                return points
+            }
+            return queryUsageDailyBreakdown(db: db, whereClause: whereClause, bindings: bindings,
+                                            groupBy: groupBy, calendar: calendar, asReal: true) ?? []
         }
-        return queryUsageDailyBreakdown(db: db, whereClause: whereClause, bindings: bindings,
-                                        groupBy: groupBy, calendar: calendar, asReal: true) ?? []
     }
 
     private func queryUsageDailyBreakdown(db: OpaquePointer,
@@ -1478,13 +1615,13 @@ final class HistoryStore {
     }
 
     func usageBySource(query: UsageQuery = .init()) -> [UsageSourceSummary] {
-        guard let db = open() else { return [] }
-        defer { sqlite3_close_v2(db) }
-        let (whereClause, bindings) = usageWhereClause(for: query)
-        if let rows = queryUsageBySource(db: db, whereClause: whereClause, bindings: bindings, asReal: false) {
-            return rows
+        withReadConnection(fallback: []) { db in
+            let (whereClause, bindings) = usageWhereClause(for: query)
+            if let rows = queryUsageBySource(db: db, whereClause: whereClause, bindings: bindings, asReal: false) {
+                return rows
+            }
+            return queryUsageBySource(db: db, whereClause: whereClause, bindings: bindings, asReal: true) ?? []
         }
-        return queryUsageBySource(db: db, whereClause: whereClause, bindings: bindings, asReal: true) ?? []
     }
 
     private func queryUsageBySource(db: OpaquePointer,
@@ -1537,13 +1674,13 @@ final class HistoryStore {
     }
 
     func usageByProject(query: UsageQuery = .init()) -> [UsageProjectSummary] {
-        guard let db = open() else { return [] }
-        defer { sqlite3_close_v2(db) }
-        let (whereClause, bindings) = usageWhereClause(for: query)
-        if let rows = queryUsageByProject(db: db, whereClause: whereClause, bindings: bindings, asReal: false) {
-            return rows
+        withReadConnection(fallback: []) { db in
+            let (whereClause, bindings) = usageWhereClause(for: query)
+            if let rows = queryUsageByProject(db: db, whereClause: whereClause, bindings: bindings, asReal: false) {
+                return rows
+            }
+            return queryUsageByProject(db: db, whereClause: whereClause, bindings: bindings, asReal: true) ?? []
         }
-        return queryUsageByProject(db: db, whereClause: whereClause, bindings: bindings, asReal: true) ?? []
     }
 
     private func queryUsageByProject(db: OpaquePointer,
@@ -1597,15 +1734,15 @@ final class HistoryStore {
 
     func usageCostGroups(query: UsageQuery = .init(),
                          groupBy: UsageCostGroupBy = .none) -> [UsageCostGroup] {
-        guard let db = open() else { return [] }
-        defer { sqlite3_close_v2(db) }
-        let (whereClause, bindings) = usageWhereClause(for: query)
-        if let rows = queryUsageCostGroups(db: db, whereClause: whereClause, bindings: bindings,
-                                           groupBy: groupBy, asReal: false) {
-            return rows
+        withReadConnection(fallback: []) { db in
+            let (whereClause, bindings) = usageWhereClause(for: query)
+            if let rows = queryUsageCostGroups(db: db, whereClause: whereClause, bindings: bindings,
+                                               groupBy: groupBy, asReal: false) {
+                return rows
+            }
+            return queryUsageCostGroups(db: db, whereClause: whereClause, bindings: bindings,
+                                        groupBy: groupBy, asReal: true) ?? []
         }
-        return queryUsageCostGroups(db: db, whereClause: whereClause, bindings: bindings,
-                                    groupBy: groupBy, asReal: true) ?? []
     }
 
     private func queryUsageCostGroups(db: OpaquePointer,
@@ -1678,10 +1815,17 @@ final class HistoryStore {
                    page: HistoryPageRequest = .init()) -> HistoryPageResult<UsageBucket> {
         let limit = max(0, page.limit)
         let offset = max(0, page.offset)
-        guard let db = open() else {
-            return HistoryPageResult(items: [], offset: offset, limit: limit, hasMore: false)
+        let emptyPage = HistoryPageResult<UsageBucket>(items: [], offset: offset, limit: limit, hasMore: false)
+        return withReadConnection(fallback: emptyPage) { db in
+            queryUsagePage(db: db, query: query, sort: sort, limit: limit, offset: offset)
         }
-        defer { sqlite3_close_v2(db) }
+    }
+
+    private func queryUsagePage(db: OpaquePointer,
+                                query: UsageQuery,
+                                sort: UsageSort,
+                                limit: Int,
+                                offset: Int) -> HistoryPageResult<UsageBucket> {
         let (whereClause, queryBindings) = usageWhereClause(for: query)
         let dir = sort.direction == .ascending ? "ASC" : "DESC"
         let orderBy: String
@@ -1747,26 +1891,26 @@ final class HistoryStore {
     }
 
     func availableSources() -> AvailableSources {
-        guard let db = open() else { return .empty }
-        defer { sqlite3_close_v2(db) }
-        func readSources(table: String) -> Set<SourceMode> {
-            var statement: OpaquePointer?
-            guard sqlite3_prepare_v2(db, "SELECT DISTINCT source FROM \(table)", -1, &statement, nil) == SQLITE_OK else {
-                return []
-            }
-            defer { sqlite3_finalize(statement) }
-            var sources: Set<SourceMode> = []
-            while sqlite3_step(statement) == SQLITE_ROW {
-                if let source = text(statement, 0).flatMap(SourceMode.init(rawValue:)), source != .auto {
-                    sources.insert(source)
+        withReadConnection(fallback: .empty) { db in
+            func readSources(table: String) -> Set<SourceMode> {
+                var statement: OpaquePointer?
+                guard sqlite3_prepare_v2(db, "SELECT DISTINCT source FROM \(table)", -1, &statement, nil) == SQLITE_OK else {
+                    return []
                 }
+                defer { sqlite3_finalize(statement) }
+                var sources: Set<SourceMode> = []
+                while sqlite3_step(statement) == SQLITE_ROW {
+                    if let source = text(statement, 0).flatMap(SourceMode.init(rawValue:)), source != .auto {
+                        sources.insert(source)
+                    }
+                }
+                return sources
             }
-            return sources
+            return AvailableSources(
+                speed: readSources(table: "speed_samples"),
+                usage: readSources(table: "usage_buckets")
+            )
         }
-        return AvailableSources(
-            speed: readSources(table: "speed_samples"),
-            usage: readSources(table: "usage_buckets")
-        )
     }
 
     func databaseStats() -> DatabaseStats {
@@ -1774,193 +1918,197 @@ final class HistoryStore {
             let attributes = try? FileManager.default.attributesOfItem(atPath: filePath)
             return (attributes?[.size] as? NSNumber)?.int64Value ?? 0
         }
-        // Measure file sizes before opening SQLite so WAL/SHM bytes are observed
-        // without triggering a close-time checkpoint.
+        // Measure file sizes before querying SQLite so WAL/SHM bytes are observed accurately.
         let mainBytes = fileBytes(path)
         let walBytes = fileBytes(path + "-wal")
         let shmBytes = fileBytes(path + "-shm")
 
-        guard let db = open() else {
+        let fallback = DatabaseStats(
+            path: path,
+            mainFileBytes: mainBytes,
+            walFileBytes: walBytes,
+            shmFileBytes: shmBytes,
+            speedSampleCount: 0,
+            usageBucketCount: 0,
+            checkpointCount: 0,
+            earliestSpeedAt: nil,
+            latestSpeedAt: nil,
+            earliestUsageAt: nil,
+            latestUsageAt: nil
+        )
+
+        return withReadConnection(fallback: fallback) { db in
+            func readTableSpan(_ sql: String) -> (count: Int, earliest: Date?, latest: Date?) {
+                var statement: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+                    return (0, nil, nil)
+                }
+                defer { sqlite3_finalize(statement) }
+                guard sqlite3_step(statement) == SQLITE_ROW else { return (0, nil, nil) }
+                let count = Int(sqlite3_column_int64(statement, 0))
+                guard count > 0 else { return (0, nil, nil) }
+                let earliest = optionalDouble(statement, 1).map { Date(timeIntervalSince1970: $0) }
+                let latest = optionalDouble(statement, 2).map { Date(timeIntervalSince1970: $0) }
+                return (count, earliest, latest)
+            }
+
+            let speed = readTableSpan("SELECT COUNT(*), MIN(completed_at), MAX(completed_at) FROM speed_samples")
+            let usage = readTableSpan("SELECT COUNT(*), MIN(bucket_start), MAX(bucket_start) FROM usage_buckets")
+            var checkpointCount = 0
+            var cpStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM ingest_checkpoints", -1, &cpStmt, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(cpStmt) }
+                if sqlite3_step(cpStmt) == SQLITE_ROW {
+                    checkpointCount = Int(sqlite3_column_int64(cpStmt, 0))
+                }
+            }
+
             return DatabaseStats(
                 path: path,
                 mainFileBytes: mainBytes,
                 walFileBytes: walBytes,
                 shmFileBytes: shmBytes,
-                speedSampleCount: 0,
-                usageBucketCount: 0,
-                checkpointCount: 0,
-                earliestSpeedAt: nil,
-                latestSpeedAt: nil,
-                earliestUsageAt: nil,
-                latestUsageAt: nil
+                speedSampleCount: speed.count,
+                usageBucketCount: usage.count,
+                checkpointCount: checkpointCount,
+                earliestSpeedAt: speed.earliest,
+                latestSpeedAt: speed.latest,
+                earliestUsageAt: usage.earliest,
+                latestUsageAt: usage.latest
             )
         }
-        defer { sqlite3_close_v2(db) }
-
-        func readTableSpan(_ sql: String) -> (count: Int, earliest: Date?, latest: Date?) {
-            var statement: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
-                return (0, nil, nil)
-            }
-            defer { sqlite3_finalize(statement) }
-            guard sqlite3_step(statement) == SQLITE_ROW else { return (0, nil, nil) }
-            let count = Int(sqlite3_column_int64(statement, 0))
-            guard count > 0 else { return (0, nil, nil) }
-            let earliest = optionalDouble(statement, 1).map { Date(timeIntervalSince1970: $0) }
-            let latest = optionalDouble(statement, 2).map { Date(timeIntervalSince1970: $0) }
-            return (count, earliest, latest)
-        }
-
-        let speed = readTableSpan("SELECT COUNT(*), MIN(completed_at), MAX(completed_at) FROM speed_samples")
-        let usage = readTableSpan("SELECT COUNT(*), MIN(bucket_start), MAX(bucket_start) FROM usage_buckets")
-        var checkpointCount = 0
-        var cpStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM ingest_checkpoints", -1, &cpStmt, nil) == SQLITE_OK {
-            defer { sqlite3_finalize(cpStmt) }
-            if sqlite3_step(cpStmt) == SQLITE_ROW {
-                checkpointCount = Int(sqlite3_column_int64(cpStmt, 0))
-            }
-        }
-
-        return DatabaseStats(
-            path: path,
-            mainFileBytes: mainBytes,
-            walFileBytes: walBytes,
-            shmFileBytes: shmBytes,
-            speedSampleCount: speed.count,
-            usageBucketCount: usage.count,
-            checkpointCount: checkpointCount,
-            earliestSpeedAt: speed.earliest,
-            latestSpeedAt: speed.latest,
-            earliestUsageAt: usage.earliest,
-            latestUsageAt: usage.latest
-        )
     }
 
     func checkpointSummaries() -> [SourceCheckpointSummary] {
-        guard let db = open() else { return [] }
-        defer { sqlite3_close_v2(db) }
-        let sql = """
-            SELECT source,
-                   COUNT(*),
-                   SUM(CASE WHEN complete != 0 THEN 1 ELSE 0 END),
-                   SUM(CASE WHEN complete = 0 THEN 1 ELSE 0 END),
-                   MAX(updated_at)
-            FROM ingest_checkpoints
-            GROUP BY source
-            ORDER BY source ASC
-            """
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(statement) }
-        var result: [SourceCheckpointSummary] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
-            guard let source = text(statement, 0) else { continue }
-            result.append(SourceCheckpointSummary(
-                source: source,
-                totalCount: Int(sqlite3_column_int64(statement, 1)),
-                completeCount: Int(sqlite3_column_int64(statement, 2)),
-                incompleteCount: Int(sqlite3_column_int64(statement, 3)),
-                latestUpdatedAt: optionalDouble(statement, 4).map { Date(timeIntervalSince1970: $0) }
-            ))
+        withReadConnection(fallback: []) { db in
+            let sql = """
+                SELECT source,
+                       COUNT(*),
+                       SUM(CASE WHEN complete != 0 THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN complete = 0 THEN 1 ELSE 0 END),
+                       MAX(updated_at)
+                FROM ingest_checkpoints
+                GROUP BY source
+                ORDER BY source ASC
+                """
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(statement) }
+            var result: [SourceCheckpointSummary] = []
+            while sqlite3_step(statement) == SQLITE_ROW {
+                guard let source = text(statement, 0) else { continue }
+                result.append(SourceCheckpointSummary(
+                    source: source,
+                    totalCount: Int(sqlite3_column_int64(statement, 1)),
+                    completeCount: Int(sqlite3_column_int64(statement, 2)),
+                    incompleteCount: Int(sqlite3_column_int64(statement, 3)),
+                    latestUpdatedAt: optionalDouble(statement, 4).map { Date(timeIntervalSince1970: $0) }
+                ))
+            }
+            return result
         }
-        return result
     }
 
     func distinctUsageProjects(sources: Set<SourceMode>? = nil,
                                from: Date? = nil,
                                to: Date? = nil,
                                model: String? = nil) -> (projects: [String], hasUnclassified: Bool) {
-        guard let db = open() else { return ([], false) }
-        defer { sqlite3_close_v2(db) }
-        let (whereClause, bindings) = usageWhereClause(
-            for: UsageQuery(sources: sources, from: from, to: to, model: model)
-        )
-        let sql = "SELECT DISTINCT NULLIF(project, '') AS proj_key FROM usage_buckets\(whereClause) ORDER BY proj_key ASC NULLS LAST"
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return ([], false) }
-        defer { sqlite3_finalize(statement) }
-        guard bind(bindings, to: statement) else { return ([], false) }
-        var projects: [String] = []
-        var hasUnclassified = false
-        while sqlite3_step(statement) == SQLITE_ROW {
-            if sqlite3_column_type(statement, 0) == SQLITE_NULL {
-                hasUnclassified = true
-            } else if let project = text(statement, 0), !project.isEmpty {
-                projects.append(project)
+        withReadConnection(fallback: ([], false)) { db in
+            let (whereClause, bindings) = usageWhereClause(
+                for: UsageQuery(sources: sources, from: from, to: to, model: model)
+            )
+            let sql = "SELECT DISTINCT NULLIF(project, '') AS proj_key FROM usage_buckets\(whereClause) ORDER BY proj_key ASC NULLS LAST"
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return ([], false) }
+            defer { sqlite3_finalize(statement) }
+            guard bind(bindings, to: statement) else { return ([], false) }
+            var projects: [String] = []
+            var hasUnclassified = false
+            while sqlite3_step(statement) == SQLITE_ROW {
+                if sqlite3_column_type(statement, 0) == SQLITE_NULL {
+                    hasUnclassified = true
+                } else if let project = text(statement, 0), !project.isEmpty {
+                    projects.append(project)
+                }
             }
+            return (projects, hasUnclassified)
         }
-        return (projects, hasUnclassified)
     }
 
     func distinctUsageModels(sources: Set<SourceMode>? = nil,
                              from: Date? = nil,
                              to: Date? = nil,
                              projectFilter: UsageProjectFilter = .all) -> [String] {
-        guard let db = open() else { return [] }
-        defer { sqlite3_close_v2(db) }
-        let (whereClause, bindings) = usageWhereClause(
-            for: UsageQuery(sources: sources, from: from, to: to, projectFilter: projectFilter)
-        )
-        let sql = "SELECT DISTINCT model FROM usage_buckets\(whereClause) ORDER BY model"
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(statement) }
-        guard bind(bindings, to: statement) else { return [] }
-        var result: [String] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
-            if let model = text(statement, 0), !model.isEmpty { result.append(model) }
+        withReadConnection(fallback: []) { db in
+            let (whereClause, bindings) = usageWhereClause(
+                for: UsageQuery(sources: sources, from: from, to: to, projectFilter: projectFilter)
+            )
+            let sql = "SELECT DISTINCT model FROM usage_buckets\(whereClause) ORDER BY model"
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(statement) }
+            guard bind(bindings, to: statement) else { return [] }
+            var result: [String] = []
+            while sqlite3_step(statement) == SQLITE_ROW {
+                if let model = text(statement, 0), !model.isEmpty { result.append(model) }
+            }
+            return result
         }
-        return result
     }
 
     func checkpoints(source: String) -> [String: IngestCheckpoint] {
-        guard let db = open() else { return [:] }
-        defer { sqlite3_close_v2(db) }
-        var statement: OpaquePointer?
-        let sql = """
-            SELECT location, progress, parser_version, complete, updated_at
-            FROM ingest_checkpoints
-            WHERE source = ?
-            """
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [:] }
-        defer { sqlite3_finalize(statement) }
-        guard bind([.text(source)], to: statement) else { return [:] }
-        var result: [String: IngestCheckpoint] = [:]
-        while sqlite3_step(statement) == SQLITE_ROW {
-            guard let location = text(statement, 0) else { continue }
-            result[location] = IngestCheckpoint(
-                source: source,
-                location: location,
-                progress: text(statement, 1) ?? "",
-                parserVersion: text(statement, 2) ?? "",
-                complete: sqlite3_column_int(statement, 3) != 0,
-                updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 4))
-            )
+        withReadConnection(fallback: [:]) { db in
+            var statement: OpaquePointer?
+            let sql = """
+                SELECT location, progress, parser_version, complete, updated_at
+                FROM ingest_checkpoints
+                WHERE source = ?
+                """
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [:] }
+            defer { sqlite3_finalize(statement) }
+            guard bind([.text(source)], to: statement) else { return [:] }
+            var result: [String: IngestCheckpoint] = [:]
+            while sqlite3_step(statement) == SQLITE_ROW {
+                guard let location = text(statement, 0) else { continue }
+                result[location] = IngestCheckpoint(
+                    source: source,
+                    location: location,
+                    progress: text(statement, 1) ?? "",
+                    parserVersion: text(statement, 2) ?? "",
+                    complete: sqlite3_column_int(statement, 3) != 0,
+                    updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 4))
+                )
+            }
+            return result
         }
-        return result
     }
 
     func checkpoint(source: String, location: String) -> IngestCheckpoint? {
-        guard let db = open() else { return nil }
-        defer { sqlite3_close_v2(db) }
-        var statement: OpaquePointer?
-        let sql = """
-            SELECT progress, parser_version, complete, updated_at FROM ingest_checkpoints
-            WHERE source = ? AND location = ?
-            """
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return nil }
-        defer { sqlite3_finalize(statement) }
-        guard bind([.text(source), .text(location)], to: statement), sqlite3_step(statement) == SQLITE_ROW else { return nil }
-        return IngestCheckpoint(source: source, location: location,
-            progress: text(statement, 0) ?? "", parserVersion: text(statement, 1) ?? "",
-            complete: sqlite3_column_int(statement, 2) != 0,
-            updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 3)))
+        withReadConnection(fallback: nil) { db in
+            var statement: OpaquePointer?
+            let sql = """
+                SELECT progress, parser_version, complete, updated_at FROM ingest_checkpoints
+                WHERE source = ? AND location = ?
+                """
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return nil }
+            defer { sqlite3_finalize(statement) }
+            guard bind([.text(source), .text(location)], to: statement), sqlite3_step(statement) == SQLITE_ROW else { return nil }
+            return IngestCheckpoint(source: source, location: location,
+                progress: text(statement, 0) ?? "", parserVersion: text(statement, 1) ?? "",
+                complete: sqlite3_column_int(statement, 2) != 0,
+                updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 3)))
+        }
     }
 
     /// Intended to be passed to `commit(_:)` together with the parsed data.
     func saveCheckpointStatement(_ checkpoint: IngestCheckpoint) -> (OpaquePointer) -> Bool {
+        saveCheckpointsStatement([checkpoint])
+    }
+
+    /// Reuses a single prepared statement to upsert a batch of checkpoints in one transaction.
+    func saveCheckpointsStatement(_ checkpoints: [IngestCheckpoint]) -> (OpaquePointer) -> Bool {
         { db in
+            guard !checkpoints.isEmpty else { return true }
             var statement: OpaquePointer?
             let sql = """
                 INSERT OR REPLACE INTO ingest_checkpoints
@@ -1969,10 +2117,15 @@ final class HistoryStore {
                 """
             guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return false }
             defer { sqlite3_finalize(statement) }
-            let values: [Bind] = [.text(checkpoint.source), .text(checkpoint.location),
-                .text(checkpoint.progress), .text(checkpoint.parserVersion),
-                .integer(checkpoint.complete ? 1 : 0), .real(checkpoint.updatedAt.timeIntervalSince1970)]
-            return self.bind(values, to: statement) && sqlite3_step(statement) == SQLITE_DONE
+            for checkpoint in checkpoints {
+                sqlite3_reset(statement)
+                sqlite3_clear_bindings(statement)
+                let values: [Bind] = [.text(checkpoint.source), .text(checkpoint.location),
+                    .text(checkpoint.progress), .text(checkpoint.parserVersion),
+                    .integer(checkpoint.complete ? 1 : 0), .real(checkpoint.updatedAt.timeIntervalSince1970)]
+                guard self.bind(values, to: statement) && sqlite3_step(statement) == SQLITE_DONE else { return false }
+            }
+            return true
         }
     }
 

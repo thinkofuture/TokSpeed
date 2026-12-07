@@ -299,6 +299,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    func applicationWillTerminate(_ note: Notification) {
+        timer?.invalidate()
+        timer = nil
+        stopStatusSpinner()
+        historyStore.close()
+    }
+
     private func registerPowerObservers() {
         let center = NSWorkspace.shared.notificationCenter
         let sleepNames: [Notification.Name] = [

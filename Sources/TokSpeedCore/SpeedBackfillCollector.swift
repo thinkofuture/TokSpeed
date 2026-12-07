@@ -582,7 +582,7 @@ final class OpenCodeSpeedBackfiller: SpeedBackfillSource {
         if checkpoint?.parserVersion == opencodeSpeedParserVersion &&
            checkpoint?.complete == true &&
            !cursor.stableStamp.isEmpty &&
-           cursor.stableStamp == beforeStamp.fingerprint {
+           beforeStamp.matches(savedFingerprint: cursor.stableStamp) {
             return .completed(written: 0, reachedEnd: true)
         }
 
@@ -695,11 +695,11 @@ final class OpenCodeSpeedBackfiller: SpeedBackfillSource {
         let v2UpToDate = v2CP?.parserVersion == opencodeSpeedParserVersion &&
             v2CP?.complete == true &&
             !v2Cursor.stableStamp.isEmpty &&
-            v2Cursor.stableStamp == beforeStamp.fingerprint
+            beforeStamp.matches(savedFingerprint: v2Cursor.stableStamp)
         let v1UpToDate = v1CP?.parserVersion == opencodeSpeedParserVersion &&
             v1CP?.complete == true &&
             !v1Cursor.stableStamp.isEmpty &&
-            v1Cursor.stableStamp == beforeStamp.fingerprint
+            beforeStamp.matches(savedFingerprint: v1Cursor.stableStamp)
         if v2UpToDate && v1UpToDate {
             return SourceCollectReport(speedBackfillPhase: .ok, speedSamplesWritten: 0)
         }
@@ -833,7 +833,7 @@ final class AntigravitySpeedBackfiller: SpeedBackfillSource {
 
         var foundAnyRootArtifact = false
         var visitedPaths = Set<String>()
-        var pending: [(path: String, id: String, stamp: SQLiteDatabaseStamp, fileKey: String, previousRowID: Int64)] = []
+        var pending: [(path: String, id: String, stamp: SQLiteDatabaseStamp, fileKey: String, previousRowID: Int64, checkpoint: IngestCheckpoint?)] = []
 
         for root in rootsProvider() {
             let summaryPath = "\(root)/conversation_summaries.db"
@@ -856,10 +856,10 @@ final class AntigravitySpeedBackfiller: SpeedBackfillSource {
                 if checkpoint?.parserVersion == antigravitySpeedParserVersion &&
                    checkpoint?.complete == true &&
                    !decoded.stableStamp.isEmpty &&
-                   decoded.stableStamp == stamp.fingerprint {
+                   stamp.matches(savedFingerprint: decoded.stableStamp) {
                     continue
                 }
-                pending.append((path, id, stamp, fileKey, decoded.previousRowID))
+                pending.append((path, id, stamp, fileKey, decoded.previousRowID, checkpoint))
             }
         }
 
@@ -881,6 +881,20 @@ final class AntigravitySpeedBackfiller: SpeedBackfillSource {
         var totalWritten = 0
         var errorCount = 0
         var firstError: String?
+        var commitBuffer: [(samples: [SpeedHistorySample], checkpoint: IngestCheckpoint)] = []
+        commitBuffer.reserveCapacity(min(batch.count, 50))
+
+        func flushBuffer() {
+            guard !commitBuffer.isEmpty else { return }
+            let result = store.saveSpeedBatches(commitBuffer)
+            if result.committed {
+                totalWritten += result.inserted
+            } else {
+                errorCount += commitBuffer.count
+                if firstError == nil { firstError = "Failed to commit Antigravity speed batch" }
+            }
+            commitBuffer.removeAll(keepingCapacity: true)
+        }
 
         for item in batch {
             guard let db = openReadOnly(item.path) else {
@@ -921,14 +935,18 @@ final class AntigravitySpeedBackfiller: SpeedBackfillSource {
                 complete: !stableStamp.isEmpty,
                 updatedAt: now
             )
-            let committed = commitSpeedSamples(samples, checkpoint: cp, store: store)
-            if committed.ok {
-                totalWritten += committed.written
-            } else {
-                errorCount += 1
-                if firstError == nil { firstError = "Failed to commit Antigravity speed batch for \(item.id)" }
+            if samples.isEmpty &&
+               item.checkpoint?.progress == cp.progress &&
+               item.checkpoint?.parserVersion == cp.parserVersion &&
+               item.checkpoint?.complete == cp.complete {
+                continue
+            }
+            commitBuffer.append((samples: samples, checkpoint: cp))
+            if commitBuffer.count >= 50 {
+                flushBuffer()
             }
         }
+        flushBuffer()
 
         let detail = pending.count > batch.count
             ? "Backfilled \(batch.count) of \(pending.count) pending Antigravity conversations"

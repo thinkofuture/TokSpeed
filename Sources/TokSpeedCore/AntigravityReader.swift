@@ -108,19 +108,28 @@ final class AntigravityReader: SpeedSourceReader {
     private(set) var inFlightMeasurement: AntigravitySample?
     private var inFlightActivity: Date?
     private(set) var databaseReadCount = 0
+    private(set) var fullDirectoryScanCount = 0
     private(set) var sessions: [SessionSummary] = []
     private var cachedCallIntervals: [CallInterval] = []
     private var cachedCompletedSamples: [SpeedHistorySample] = []
     private static let pendingActiveTimeoutSeconds: TimeInterval = 5 * 60
     private static let idleRunningTimeoutSeconds: TimeInterval = 2 * 60
+    private static let fullDirectoryScanIntervalSeconds: TimeInterval = 30
     var available: Bool { !samples.isEmpty }
     var activityDate: Date { inFlightActivity ?? samples.last?.completedAt ?? .distantPast }
     var currentTPS: Double? { inFlightMeasurement?.measurement.tps }
     var hasOnceData: Bool { available || inFlightStart != nil }
 
+    private struct DirectoryScanCache {
+        var dirStamp: LocalDirectoryStamp
+        var lastFullScan: Date
+        var recentIDs: Set<String>
+    }
+
     private let rootsProvider: () -> [String]
     private var summaryCaches: [String: SQLiteDatabaseCache<[Candidate]>] = [:]
     private var conversationCaches: [String: SQLiteDatabaseCache<Conversation>] = [:]
+    private var directoryScanCaches: [String: DirectoryScanCache] = [:]
 
     static func defaultRoots(home: String = NSHomeDirectory(),
                              environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -271,10 +280,14 @@ final class AntigravityReader: SpeedSourceReader {
     }
 
     func poll(forceScan: Bool, now: Date) {
-        poll(now: now)
+        poll(now: now, forceDirectoryScan: forceScan)
     }
 
     func poll(now: Date = Date()) {
+        poll(now: now, forceDirectoryScan: false)
+    }
+
+    private func poll(now: Date, forceDirectoryScan: Bool) {
         inFlightStart = nil
         inFlightMeasurement = nil
         inFlightActivity = nil
@@ -306,14 +319,45 @@ final class AntigravityReader: SpeedSourceReader {
             let directory = "\(root)/conversations"
             // If summaries lag or do not include a conversation yet, its own
             // recently written DB/WAL can still supply authoritative step status.
-            let files = (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? []
-            let recentIDs = Set(files.compactMap { name -> String? in
-                guard name.hasSuffix(".db") else { return nil }
-                let id = String(name.dropLast(3))
-                guard UUID(uuidString: id) != nil,
-                      let stamp = SQLiteDatabaseStamp("\(directory)/\(name)"), recentFile(stamp.lastWrite) else { return nil }
-                return id
-            })
+            // Avoid enumerating and stat'ing thousands of historical DBs every
+            // second: only run a full directory scan when forced, when the
+            // directory stamp changes (files/WALs added or removed), or every
+            // 30 seconds; on intermediate ticks only re-stat previously recent IDs.
+            let recentIDs: Set<String>
+            if let dirStamp = LocalDirectoryStamp(directory) {
+                let cached = directoryScanCaches[root]
+                let needsFullScan = forceDirectoryScan ||
+                    cached == nil ||
+                    cached?.dirStamp != dirStamp ||
+                    abs(now.timeIntervalSince(cached!.lastFullScan)) >= Self.fullDirectoryScanIntervalSeconds
+                if needsFullScan {
+                    fullDirectoryScanCount += 1
+                    let files = (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? []
+                    let scanned = Set(files.compactMap { name -> String? in
+                        guard name.hasSuffix(".db") else { return nil }
+                        let id = String(name.dropLast(3))
+                        guard UUID(uuidString: id) != nil,
+                              let stamp = SQLiteDatabaseStamp("\(directory)/\(name)"), recentFile(stamp.lastWrite) else { return nil }
+                        return id
+                    })
+                    directoryScanCaches[root] = DirectoryScanCache(
+                        dirStamp: dirStamp,
+                        lastFullScan: now,
+                        recentIDs: scanned
+                    )
+                    recentIDs = scanned
+                } else {
+                    let stillRecent = Set((cached?.recentIDs ?? []).filter { id in
+                        guard let stamp = SQLiteDatabaseStamp("\(directory)/\(id).db") else { return false }
+                        return recentFile(stamp.lastWrite)
+                    })
+                    directoryScanCaches[root]?.recentIDs = stillRecent
+                    recentIDs = stillRecent
+                }
+            } else {
+                directoryScanCaches.removeValue(forKey: root)
+                recentIDs = []
+            }
             func inspect(_ id: String, running: Bool, title: String) -> Bool {
                 let path = "\(directory)/\(id).db"
                 guard visited.insert(path).inserted else { return false }
@@ -453,6 +497,7 @@ final class AntigravityReader: SpeedSourceReader {
         }
         let activeRoots = Set(roots)
         summaryCaches = summaryCaches.filter { activeRoots.contains($0.key) }
+        directoryScanCaches = directoryScanCaches.filter { activeRoots.contains($0.key) }
         conversationCaches = conversationCaches.filter { visited.contains($0.key) }
         sessions = Array(collectedSessions.values)
         cachedCallIntervals = collectedIntervals

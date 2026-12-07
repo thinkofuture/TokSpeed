@@ -471,19 +471,8 @@ func skipOversizedJSONLLine(handle: FileHandle, from startOffset: Int64,
 
 private func commitUsageBuckets(_ buckets: [UsageBucket], checkpoint: IngestCheckpoint,
                                 store: HistoryStore) -> (written: Int, ok: Bool) {
-    if buckets.isEmpty {
-        let ok = store.saveUsageCommit([], checkpoint: checkpoint)
-        return (0, ok)
-    }
-    let written = store.saveUsage(buckets, checkpoint: checkpoint)
-    if written > 0 {
-        return (written, true)
-    }
-    let landed = store.checkpoint(source: checkpoint.source, location: checkpoint.location)
-    let ok = landed?.progress == checkpoint.progress &&
-        landed?.parserVersion == checkpoint.parserVersion &&
-        landed?.complete == checkpoint.complete
-    return (0, ok)
+    let result = store.saveUsageCommitCount(buckets, checkpoint: checkpoint)
+    return (result.written, result.committed)
 }
 
 @discardableResult
@@ -1276,6 +1265,7 @@ final class OpenCodeUsageCollector: UsageSourceCollector {
 
     private let path: String
     private let batchLimit: Int
+    private var lastIdleCheck: (stamp: SQLiteDatabaseStamp, progress: String)?
 
     init(path: String = OpenCodeReader.dbPath, batchLimit: Int = OpenCodeUsageCollector.defaultBatchLimit) {
         self.path = path
@@ -1360,15 +1350,24 @@ final class OpenCodeUsageCollector: UsageSourceCollector {
     }
 
     func collectWithReport(store: HistoryStore, now: Date) -> SourceCollectReport {
-        guard FileManager.default.fileExists(atPath: path) else {
+        guard let beforeStamp = SQLiteDatabaseStamp(path) else {
+            lastIdleCheck = nil
             return SourceCollectReport(usagePhase: .idle)
+        }
+        let checkpoint = store.checkpoint(source: "opencode", location: path)
+        if let checkpoint,
+           checkpoint.parserVersion == Self.parserVersion,
+           checkpoint.complete,
+           let lastIdleCheck,
+           lastIdleCheck.stamp == beforeStamp,
+           lastIdleCheck.progress == checkpoint.progress {
+            return SourceCollectReport(usagePhase: .ok, usageRecordsWritten: 0)
         }
         guard let db = openReadOnly(path) else {
             return SourceCollectReport(usagePhase: .error, usageError: "Unable to open OpenCode database")
         }
         defer { sqlite3_close_v2(db) }
 
-        let checkpoint = store.checkpoint(source: "opencode", location: path)
         let previous: (v2: TableCursor, v1: TableCursor)
         if checkpoint?.parserVersion == Self.parserVersion {
             previous = Self.parseProgress(checkpoint?.progress)
@@ -1507,13 +1506,22 @@ final class OpenCodeUsageCollector: UsageSourceCollector {
         let buckets = merged.values.sorted { $0.start < $1.start }
         let progress = "v2:\(Self.encodeTableCursor(latestV2));v1:\(Self.encodeTableCursor(latestV1))"
         let complete = v2ReachedEnd && v1ReachedEnd
+        let afterStamp = SQLiteDatabaseStamp(path)
         if buckets.isEmpty && checkpoint?.progress == progress &&
             checkpoint?.parserVersion == Self.parserVersion && checkpoint?.complete == complete {
+            if complete && afterStamp == beforeStamp {
+                lastIdleCheck = (beforeStamp, progress)
+            }
             return SourceCollectReport(usagePhase: .ok, usageRecordsWritten: 0)
         }
         let cp = IngestCheckpoint(source: "opencode", location: path, progress: progress,
             parserVersion: Self.parserVersion, complete: complete, updatedAt: now)
         let committed = commitUsageBuckets(buckets, checkpoint: cp, store: store)
+        if committed.ok && complete && afterStamp == beforeStamp {
+            lastIdleCheck = (beforeStamp, progress)
+        } else {
+            lastIdleCheck = nil
+        }
         return committed.ok
             ? SourceCollectReport(usagePhase: .ok, usageRecordsWritten: committed.written)
             : SourceCollectReport(usagePhase: .error, usageError: "Failed to commit OpenCode usage batch")
@@ -1539,11 +1547,13 @@ final class AntigravityUsageCollector: UsageSourceCollector {
 
     let source: SourceMode = .antigravity
     private let rootsProvider: () -> [String]
+    private let batchLimit: Int
     private var summaryCaches: [String: SQLiteDatabaseCache<[ConversationSummaryRow]>] = [:]
     private(set) var databaseReadCount = 0
 
-    init(roots: (() -> [String])? = nil) {
+    init(roots: (() -> [String])? = nil, batchLimit: Int = 100) {
         self.rootsProvider = roots ?? { AntigravityReader.defaultRoots() }
+        self.batchLimit = max(1, batchLimit)
     }
 
     private func conversationSummaries(_ path: String) -> [ConversationSummaryRow]? {
@@ -1683,25 +1693,37 @@ final class AntigravityUsageCollector: UsageSourceCollector {
         return shift == 0 ? result : nil
     }
 
-    private func collect(conversation path: String, id: String, project: String?, store: HistoryStore, now: Date,
-                         existingCheckpoint: IngestCheckpoint?? = nil) -> (written: Int, error: String?) {
-        guard let before = SQLiteDatabaseStamp(path) else { return (0, nil) }
+    private struct PendingConversation {
+        let path: String
+        let id: String
+        let project: String?
+        let stamp: SQLiteDatabaseStamp
         let checkpoint: IngestCheckpoint?
-        if let existingCheckpoint {
-            checkpoint = existingCheckpoint
-        } else {
-            checkpoint = store.checkpoint(source: "antigravity", location: path)
-        }
-        var previous: Int64 = -1
-        if let checkpoint, checkpoint.parserVersion == Self.parserVersion {
-            let parts = checkpoint.progress.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
-            if let savedLatest = Int64(parts[0]) { previous = savedLatest }
-            if parts.count == 2, checkpoint.complete, !parts[1].isEmpty,
-               String(parts[1]) == before.fingerprint {
-                return (0, nil)
-            }
-        }
+        let previousGenRowID: Int64
+    }
 
+    private enum ConversationReadResult {
+        case commit(buckets: [UsageBucket], checkpoint: IngestCheckpoint)
+        case unchanged
+        case error(String)
+    }
+
+    private static func decodeCheckpoint(_ checkpoint: IngestCheckpoint?, stamp: SQLiteDatabaseStamp)
+        -> (previousRowID: Int64, upToDate: Bool) {
+        guard let checkpoint, checkpoint.parserVersion == Self.parserVersion else {
+            return (-1, false)
+        }
+        let parts = checkpoint.progress.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
+        let previous = Int64(parts[0]) ?? -1
+        let upToDate = parts.count == 2 &&
+            checkpoint.complete &&
+            !parts[1].isEmpty &&
+            stamp.matches(savedFingerprint: String(parts[1]))
+        return (previous, upToDate)
+    }
+
+    private func readConversation(_ item: PendingConversation, now: Date) -> ConversationReadResult {
+        let previous = item.previousGenRowID
         var merged: [String: UsageBucket] = [:]
         var latest = previous
 
@@ -1719,13 +1741,13 @@ final class AntigravityUsageCollector: UsageSourceCollector {
 
         var readSucceeded = true
         do {
-            guard let db = openReadOnly(path) else {
-                return (0, "Unable to open Antigravity conversation database \(id)")
+            guard let db = openReadOnly(item.path) else {
+                return .error("Unable to open Antigravity conversation database \(item.id)")
             }
             databaseReadCount += 1
             defer { sqlite3_close_v2(db) }
             guard let steps = steps(db) else {
-                return (0, "Failed to read Antigravity steps table for \(id)")
+                return .error("Failed to read Antigravity steps table for \(item.id)")
             }
 
             // Older builds write usage into gen_metadata; newer ones keep it in
@@ -1756,11 +1778,11 @@ final class AntigravityUsageCollector: UsageSourceCollector {
                                 .flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0)) : nil }
                             let at = created ?? stepIndex.flatMap { steps[$0]?.start } ?? now
                             let model = Self.text(chat, 19) ?? Self.text(chat, 21) ?? ""
-                            let fallback = "call:\(id):\(rowID):\(stepIndex.map(String.init) ?? "-")"
+                            let fallback = "call:\(item.id):\(rowID):\(stepIndex.map(String.init) ?? "-")"
                             keep(bucket(usage, scope: Self.identity(usage, fallback: fallback),
-                                        model: model, start: at, project: project))
+                                        model: model, start: at, project: item.project))
                             for (n, retry) in Self.retryUsages(chat, field: 17).enumerated() {
-                                keep(bucket(retry, scope: "\(fallback):retry:\(n)", model: model, start: at, project: project))
+                                keep(bucket(retry, scope: "\(fallback):retry:\(n)", model: model, start: at, project: item.project))
                             }
                         } else if stepStatus == SQLITE_DONE {
                             break
@@ -1775,14 +1797,14 @@ final class AntigravityUsageCollector: UsageSourceCollector {
             }
             if readSucceeded {
                 for (index, step) in steps {
-                    let scope = "step:\(id):\(index)"
+                    let scope = "step:\(item.id):\(index)"
                     if let usage = step.usage {
                         keep(bucket(usage, scope: Self.identity(usage, fallback: scope),
-                                    model: step.model, start: step.start, project: project))
+                                    model: step.model, start: step.start, project: item.project))
                     }
                     for (n, retry) in step.retries.enumerated() {
                         keep(bucket(retry, scope: "\(scope):retry:\(n)",
-                                    model: step.model, start: step.start, project: project))
+                                    model: step.model, start: step.start, project: item.project))
                     }
                 }
             }
@@ -1790,16 +1812,21 @@ final class AntigravityUsageCollector: UsageSourceCollector {
         // Any transient SQLite error (such as SQLITE_BUSY / SQLITE_LOCKED) must
         // never advance the checkpoint or cache a stable stamp; retry next run.
         guard readSucceeded else {
-            return (0, "Transient SQLite error while reading Antigravity conversation \(id)")
+            return .error("Transient SQLite error while reading Antigravity conversation \(item.id)")
         }
-        let after = SQLiteDatabaseStamp(path)
-        let stableStamp = (after == before) ? before.fingerprint : ""
+        let after = SQLiteDatabaseStamp(item.path)
+        let stableStamp = (after == item.stamp) ? item.stamp.fingerprint : ""
         let buckets = merged.values.sorted { $0.start < $1.start }
-        let cp = IngestCheckpoint(source: "antigravity", location: path,
+        let cp = IngestCheckpoint(source: "antigravity", location: item.path,
             progress: "\(latest);\(stableStamp)",
             parserVersion: Self.parserVersion, complete: !stableStamp.isEmpty, updatedAt: now)
-        let committed = commitUsageBuckets(buckets, checkpoint: cp, store: store)
-        return (committed.written, committed.ok ? nil : "Failed to commit Antigravity usage batch")
+        if buckets.isEmpty &&
+           item.checkpoint?.progress == cp.progress &&
+           item.checkpoint?.parserVersion == cp.parserVersion &&
+           item.checkpoint?.complete == cp.complete {
+            return .unchanged
+        }
+        return .commit(buckets: buckets, checkpoint: cp)
     }
 
     func collect(store: HistoryStore, now: Date) {
@@ -1809,9 +1836,9 @@ final class AntigravityUsageCollector: UsageSourceCollector {
     func collectWithReport(store: HistoryStore, now: Date) -> SourceCollectReport {
         let savedCheckpoints = store.checkpoints(source: "antigravity")
         var foundSummaryDB = false
-        var totalWritten = 0
-        var attempts = 0
-        var errorCount = 0
+        var visitedPaths = Set<String>()
+        var pending: [PendingConversation] = []
+        var summaryErrors = 0
         var firstError: String?
 
         for root in rootsProvider() {
@@ -1819,41 +1846,100 @@ final class AntigravityUsageCollector: UsageSourceCollector {
             guard FileManager.default.fileExists(atPath: summaryPath) else { continue }
             foundSummaryDB = true
             guard let summaries = summaryCaches[root, default: .init()].read(summaryPath, load: conversationSummaries) else {
-                attempts += 1
-                errorCount += 1
+                summaryErrors += 1
                 if firstError == nil { firstError = "Failed to read Antigravity conversation_summaries.db" }
                 continue
             }
             for summary in summaries where UUID(uuidString: summary.id) != nil {
                 let conversationPath = "\(root)/conversations/\(summary.id).db"
-                guard FileManager.default.fileExists(atPath: conversationPath) else { continue }
-                attempts += 1
-                let result = collect(conversation: conversationPath, id: summary.id, project: summary.project,
-                                     store: store, now: now,
-                                     existingCheckpoint: .some(savedCheckpoints[conversationPath]))
-                totalWritten += result.written
-                if let error = result.error {
-                    errorCount += 1
-                    if firstError == nil { firstError = error }
-                }
+                guard visitedPaths.insert(conversationPath).inserted,
+                      let stamp = SQLiteDatabaseStamp(conversationPath) else { continue }
+                let existingCP = savedCheckpoints[conversationPath]
+                let decoded = Self.decodeCheckpoint(existingCP, stamp: stamp)
+                if decoded.upToDate { continue }
+                pending.append(PendingConversation(
+                    path: conversationPath,
+                    id: summary.id,
+                    project: summary.project,
+                    stamp: stamp,
+                    checkpoint: existingCP,
+                    previousGenRowID: decoded.previousRowID
+                ))
             }
         }
 
         guard foundSummaryDB else {
             return SourceCollectReport(usagePhase: .idle)
         }
+        guard !pending.isEmpty else {
+            let phase: CollectorPhase = summaryErrors == 0 ? .ok : (visitedPaths.isEmpty ? .error : .warning)
+            return SourceCollectReport(
+                usagePhase: phase,
+                usageRecordsWritten: 0,
+                usageError: firstError
+            )
+        }
+
+        // Prioritize newest conversations so active sessions are always ingested first
+        // while large historical backlogs drain cleanly in bounded batches.
+        pending.sort { lhs, rhs in
+            if lhs.stamp.lastWrite != rhs.stamp.lastWrite {
+                return lhs.stamp.lastWrite > rhs.stamp.lastWrite
+            }
+            return lhs.path < rhs.path
+        }
+
+        let batch = Array(pending.prefix(batchLimit))
+        var totalWritten = 0
+        var errorCount = summaryErrors
+        let attempts = summaryErrors + batch.count
+        var commitBuffer: [(buckets: [UsageBucket], checkpoint: IngestCheckpoint)] = []
+        commitBuffer.reserveCapacity(min(batch.count, 50))
+
+        func flushBuffer() {
+            guard !commitBuffer.isEmpty else { return }
+            let result = store.saveUsageBatches(commitBuffer)
+            if result.committed {
+                totalWritten += result.written
+            } else {
+                errorCount += commitBuffer.count
+                if firstError == nil { firstError = "Failed to commit Antigravity usage batch" }
+            }
+            commitBuffer.removeAll(keepingCapacity: true)
+        }
+
+        for item in batch {
+            switch readConversation(item, now: now) {
+            case .commit(let buckets, let checkpoint):
+                commitBuffer.append((buckets: buckets, checkpoint: checkpoint))
+                if commitBuffer.count >= 50 {
+                    flushBuffer()
+                }
+            case .unchanged:
+                break
+            case .error(let message):
+                errorCount += 1
+                if firstError == nil { firstError = message }
+            }
+        }
+        flushBuffer()
+
         let phase: CollectorPhase
         if errorCount == 0 {
             phase = .ok
-        } else if attempts > 0 && errorCount == attempts {
+        } else if attempts > 0 && errorCount >= attempts {
             phase = .error
         } else {
             phase = .warning
         }
+        let detail = pending.count > batch.count
+            ? "Scanned \(batch.count) of \(pending.count) pending Antigravity conversations"
+            : nil
         return SourceCollectReport(
             usagePhase: phase,
             usageRecordsWritten: totalWritten,
-            usageError: firstError
+            usageError: firstError,
+            detail: detail
         )
     }
 }
